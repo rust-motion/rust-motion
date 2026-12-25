@@ -1,685 +1,720 @@
-# Agent-first 3D: truthful pixels, an intent layer, and math as input
+# Rust Motion 3D art: words in, path-traced film out
 
-Status: **proposed, not approved**. Date: 2026-12-25. Code references are to commit `ce282127`.
+Status: **proposed, not approved**. Date: 2026-12-25. Code references are to `main` at `a04a14af`.
+This file and [the vocabulary](2026-12-25-agent-first-3d-vocabulary.md) replace the earlier rasterization-first proposal; the rules
+kept from it are in the vocabulary.
+Nothing here is implemented in the engine, and no document below has been parsed by one.
 
-Statements marked "exists" describe current behaviour. Everything else is to be built: nothing
-in this design has been implemented or benchmarked. Related issues: #193 (roadmap), #249
-(agent 3D), #200 (real-time 3D), #202 (animation).
+Companion files (`vocabulary.md` is committed beside this one; the others are evidence kept in
+`$S/design2`, outside the repository):
+
+| File | Content |
+|---|---|
+| `vocabulary.md` (`2026-12-25-agent-first-3d-vocabulary.md`) | Normative: every word, value set, constant, owning milestone, acceptance document |
+| `check_vocabulary.py` | Checks those documents against the `M` columns (15 documents, 0 failures; not an engine parser) |
+| `fixtures/logo-lockup.svg` | Original SVG with ids `wordmark` and `ring` for the M8 document |
+| `references.sha256` | Hashes of the reference stills and prototype source trees |
+| `spike/out/compare_*.png` | Approved stills beside the same scenes with non-physical terms removed |
+
+`$S` is the scratch directory of the session that produced the evidence, outside the repository.
+**`$S` is temporary storage.** Making it durable is a stop point before M1 (open decision 5).
+
+Evidence labels: **checked** (read or run while writing this), **measured** (a log or measurement
+file in `$S`), **reported** (from the task brief, not verifiable), **calc** (arithmetic), **(p)**
+proposed number with no measurement behind it.
 
 ## 1. Intent
 
-Rust Motion should become a 3D rendering engine that an AI agent can drive to good results
-without doing the math. The agent states what is in a scene, how the parts relate, what happens
-over time and, for mathematical content, the formulas. The engine computes the numbers, renders
-them with a deterministic CPU reference renderer and a matching GPU path, and reports facts
-measured by the same rasterization code that draws the picture.
+An agent says what is in a picture, how the parts relate, what moves and which style it has. The
+engine supplies positions, shapes, character design, materials, light and camera, renders with
+its own path tracer and composites the result into the 2D timeline. There is no format that
+positions primitives: an agent writes no x, y, z positions, path data, rotation triples or shader
+code. It may write sizes, fractions of a face, direction angles, counts and seconds. It supplies
+no visual asset except an SVG that already exists.
 
-This reads "math-heavy 3D animation is hard for agents" as: coordinates, rotations, camera math
-and timing are what agents get wrong. Formula-driven visualisation is included as a second,
-smaller part (see decision 1 in section 17).
+## 2. Maintainer decisions (2026-12-25)
 
-The work extends the existing #249 scene document. It is not a second scene format or solver.
+1. "Math-heavy is hard for agents" means an agent must not hand-compute coordinates, as in SVG
+   path data. This covers shapes too.
+2. Lifting existing SVG into 3D is in scope.
+3. Quality bar: (a) modern glossy 3D art (inflated hearts, iridescent jelly, dispersive glass,
+   toy-like characters, candy clusters, paper quilling); (b) surreal layered collage (radial
+   op-art sky converging on an eye, rocky landform, dense flower meadow, vintage print grade).
+4. All visual material is generated from code. Agents supply no image, texture, mesh or font file.
+5. Film-style offline rendering comes first, with a fast preview; near-real-time later if possible.
+6. The engine, not the agent's skill, carries character design quality.
+7. The prototype path tracer goes into the engine. Speed optimisation can come later.
+8. Out of scope: camera tracking and compositing onto real footage.
 
-## 2. Starting point
+## 3. Evidence and its limits
 
-Exists: `Scene3D` (scene graph, camera, lights, materials, instancing), a versioned JSON scene
-document with `place.on`, `place.next_to`, `camera.frame`, `inspect`, atomic patches, typed
-errors, three MCP tool handlers, and `Scene3DEmitter` (Rust only).
+| Finding | Label | Limit |
+|---|---|---|
+| Agents writing raw coordinates scored 58/60, relation documents 56/60 | reported | Five simple objects, a ceiling. Failures: ambiguous "lean", no grouping |
+| Three prototype path tracers (Rust CPU; WGSL compute on Metal; SDF and mesh) reached 7-8/10 next to the quality bar | reported | No score sheet found. Hand-written scenes, tuned numbers, faked effects, no comparison with any renderer |
+| The six final prototype images and the collage image each read as their intended subject | checked | One viewer, not blind, not the maintainer. The collage shows a moth, not the eye of maintainer decision 3b |
+| Jelly and glass re-rendered with every non-physical boost removed (section 7.3), also with an energy-conserving Airy film: glass and the jelly body look materially the same as the stills; the black floor turns brown (it now reflects the lights) and the cherry loses its hand-lit glow | checked | `spike/out/compare_{jelly,glass}.png`; one viewer. Pixel RMSE against the stills: glass 6.9, jelly body 28 |
+| Hearts without the 0.025 glow term, same seed, 128 spp: RMSE 1.25 levels, 0.1% of pixels differ by more than 8 | measured | `spike/out/`; not visible by eye |
+| Jelly loop, 48 frames at 540x675, 256 spp: 144.3 s on an Apple M4 Pro | measured | Hand-written motion (`$S/anim-spike/frames/jelly.log`) |
+| SDF creature loop at the same size: 681.8 s for 48 frames, 14.2 s/frame (6.5-23.1) | measured | Loaded machine; frame times on disk give about 14.5 s; a later re-run 7-10 s |
+| That jelly loop closes: mean change across the wrap 5.14 levels against a median step 5.09 | checked | `loopcheck.py`; nothing about noise |
+| CPU and GPU, same sample sequence: 8-bit RMSE 0.027-0.14 at 16-1024 spp (256x192), 0.046-0.078 at 128x96; two seeds 2.4-4.9 | measured | Apple M4 Pro Metal only; 51-sphere probe, no mesh (`measure/twin*.txt`, `measure/ci-size/`) |
+| Denoiser: at 256 spp worst 16x16 block error 0.97-1.00 raw, 2.5-4.1 denoised; worst pixel 33-39 raw, 53-68 denoised; RMSE lower denoised (2.0-2.6 against 2.7-2.8). At 1024 RMSE is 1.50 raw, 1.79 denoised (creature) and 1.46, 1.42 (cluster) | measured | `measure/toys_errors.txt`; 512 spp never measured denoised |
+| A character grammar draws 24 consistent, finished-looking toys from seeds | checked | Drawn by a **ray marcher** (AO, soft shadows, rim, sheen), never path traced |
+| On five requests, grammar outputs look better finished; raw-primitive outputs contain the requested features (robot, cloud, armour) far better | checked | `$S/characters/out-grammar` against `out-primitives`; my own unblinded reading |
+| The collage still is drawn by a 1,187-line script with five `shader()` calls, hand-typed arch (41 points) and opening (13), a hand-drawn moth and no eye | checked | GPU only: the CPU backend draws a placeholder (ADR 0008) |
+| Three prototype copies differ: `examples/3d-art` is a cleaned copy of `$S/render-spike`; `$S/polish` is a richer, different variant (its hearts image is a cream height field with sockets and bead clusters) | checked | The stills below come from `render-spike` |
 
-A probe rendered the document path with the software renderer. Defects that shape the plan:
+The contact sheet `$S/characters/preview/seeds1to24.png` comes from a 2D Python preview, not from
+the generator, so its accessory collisions are not evidence about the generator.
 
-| Defect | Where |
-|---|---|
-| Painter's sort by average face depth, no depth buffer. A table top paints over the objects standing on it, while `inspect` reports them in frame. | `scene3d/software_render.rs:185-190` |
-| A face with any vertex behind the near plane is dropped. A 5 m floor draws nothing; a 4 m floor draws. | `software_render.rs:112-137` |
-| `metallic` and `roughness` change no pixels. `Unlit` materials are lit. Every face gets a dark outline. | `software_render.rs:162-178, 238` |
-| Faces smaller than a fixed threshold get a fake normal, which matters for meter-sized scenes. | `mesh3d.rs:52` |
-| An out-of-range face index panics the renderer. | `software_render.rs:123` |
-| No animation, preview image or video for a document through the CLI, MCP or scripting. The Rust API can emit a resolved scene with a turntable. | `composition/src/scene3d.rs` |
-| The MCP server cannot be launched by a user: the crate is `publish = false`, has no binary and no CLI subcommand. | `crates/mcp/Cargo.toml` |
-| The document version is checked after the strict parse, so a newer document that uses new fields fails as `parse`. | `scene3d/document/resolve.rs:582` |
+### 3.1 Defects in the current 3D code
 
-The GPU path repeats the same painter algorithm (`wgpu_backend/compile/nodes.rs`, from line
-967). It is unreleased: v1.3.0 has no `Scene3D` code there.
+Re-checked: painter's sort by mean face depth (`scene3d/software_render.rs:185-190`); a face with a
+clipped vertex is dropped (`:119-129`); an out-of-range face index panics (`:123`); the document
+version is checked after the strict parse (`scene3d/document/resolve.rs:582`); the MCP crate is
+`publish = false`. Carried from the previous design, not re-checked: `metallic` and `roughness`
+change no pixels, `Unlit` is lit, every face gets a dark outline, small faces get a fake normal
+(`mesh3d.rs:52`), no video or preview of a 3D document from any front end, and the GPU backend
+repeats the painter algorithm.
 
-## 3. Goals, non-goals, anti-goals
+### 3.2 Reference stills
+
+"Approved" in section 10 means the maintainer compares the render with the named still. Full
+hashes are in `references.sha256`.
+
+| Subject | File under `$S` | sha256 prefix |
+|---|---|---|
+| hearts | `render-spike/inflate/out/hearts_final.png` | `814aab7d` |
+| quilling | `render-spike/inflate/out/quill_final.png` | `ca72dad4` |
+| candy cluster | `render-spike/toys/out/final_cluster_512spp.png` | `4df6da87` |
+| creature | `render-spike/toys/out/final_creature_512spp.png` | `97295cb7` |
+| jelly | `render-spike/jelly/out/jelly_final.png` | `02ae9c1f` |
+| glass | `render-spike/jelly/out/glass_final.png` | `85ff0098` |
+| collage (sky, landform, meadow, grade only) | `collage/procedural-r2/still.png` | `364f2681` |
+| character sheet (ray marched) | `characters/gen/out/ex_sheet24.png` | `5a3a5483` |
+
+The `$S/polish` variants are not targets. An eye still does not exist yet (M10 entry gate).
+
+## 4. Goals, non-goals, anti-goals
 
 Goals:
 
-1. Correct pixels, and facts that agree with them.
-2. One document that covers time: shots, relational actions, expectations.
-3. A good-looking result without numeric art direction.
-4. Geometry from formulas, with labels and equations tied to it.
-5. PNG and MP4 output from the CLI, MCP and Rust.
-6. A measured GPU route toward 8K and high frame rates.
-7. A measured benefit for agents, including against tools they already write well.
+1. Documents made of words produce the seven quality-bar subjects.
+2. Character quality comes from engine rules; a seed and a few words are enough.
+3. An existing SVG becomes an inflated, extruded or tubed 3D object.
+4. Film-quality offline stills and video, and a preview fast enough to iterate.
+5. A deterministic CPU reference, with the GPU checked against it.
+6. Facts and diagnostics measured by the same intersection code that draws the picture.
+7. 3D composes with the 2D timeline, from CLI, Rust and Rhai.
 
-Non-goals: CAD and B-Rep (#193), an interactive editor or modelling tool, a general constraint
-solver, physics, rigging and IK (#202), a node graph (#198), a geometry kernel (#194) and path
-tracing (#201). The frame plan of section 7 is where the last four can attach later.
+Non-goals: camera tracking and footage compositing; CAD and B-Rep; an interactive editor; physics,
+rigging and IK; a general constraint solver; formula visualisation; a near-real-time mode (later,
+its own record); path-tracer optimisation beyond what milestones need; neural denoisers;
+hardware ray tracing; subsurface scattering in this programme.
 
 Anti-goals, any of which makes the result a failure:
 
-- Facts and pixels computed by different projection or coverage code.
-- Silent defaults, clamps or placeholders (today unsupported geometry draws a 100-unit cube).
-- Changing what the author asked for in order to pass a check.
-- A speed or efficiency claim without a reproducible measurement.
-- Font, texture or HDRI files in the repository.
-- A general scripting language inside the document.
+- Facts and pixels from different geometry or projection code.
+- Silent defaults, clamps, placeholders, fallbacks or quality-tier changes.
+- Changing what the author wrote so that a check passes.
+- A positioned-primitive or shader escape hatch as the route to quality.
+- Scene-specific shader code or undeclared non-physical material terms inside the engine.
+- A speed, quality or agent-benefit claim without a measurement.
+- Font, texture, mesh or HDRI files in the repository.
 
-## 4. Constraints
+## 5. Constraints
 
-- The CPU reference renderer defines correct output ([ADR 0001](../../adr/0001-cpu-reference-renderer-is-the-test-oracle.md)).
-- Same bytes on the three CI operating systems, and under random seek.
-- MIT or Apache compatible dependencies (`deny.toml`). wgpu stays the GPU layer. MSRV 1.92.
-  The wasm32 check keeps passing.
-- `Unreleased` already contains breaking changes, so the next release is major. The 3D public
-  types released in 1.3.0 are exhaustive structs and enums.
-- The CLI exit-code contract and the legacy screen-space Rhai 3D functions do not change.
+- The CPU renderer defines correct output (ADR 0001); built-in assets are generated by code (ADR
+  0006); shader source written by users is outside the oracle (ADR 0008).
+- Correctness must not depend on wall clock or thread scheduling; fixed seeds (AGENTS.md).
+- `main` has 2.0.0 prepared (version and changelog) but not published: there is no `v2.0.0` tag and
+  crates.io serves 1.3.0 (checked 2026-12-25). `SceneNode`, `RasterError`, `FrameConfig`,
+  `BackendRenderStats` and the released 3D types are exhaustive there, so publishing 2.0.0 as it is
+  makes the break list of section 7.7 wait for 3.0.0.
+- wgpu 22, MIT/Apache-compatible dependencies (`deny.toml`), wasm32 `cargo check` keeps passing.
+- MSRV 1.92 is claimed only in documentation; CI builds with 1.100.0, so it is unverified.
+- CI has no hardware GPU: lavapipe on Linux, WARP on Windows; the macOS GPU job does not require
+  an adapter, so its GPU tests can skip.
+- Vendored or ported code is not checked by `cargo deny`. The prototypes follow published code:
+  Quilez (MIT), Khronos PBR Neutral (Apache-2.0), pbrt-v2 (BSD-2, `sobol_y`), PCG (MIT), and
+  listings from JCGT papers by Burley and Heitz whose documents are CC BY-ND 3.0
+  (`hearts-quill/src/rng.rs`, `render.rs`).
 
-## 5. What other tools and studies show
+## 6. Approaches considered
 
-Ideas are reimplemented. No engine becomes a dependency.
-
-| Source (license) | Idea taken |
-|---|---|
-| Manim CE, Motion Canvas (MIT) | functions as geometry, draw-on, sequence and relative timing |
-| model-viewer (Apache-2.0), drei `Stage` (MIT) | intent framing, stable orbit distance, contact shadow, default stage |
-| three.js `RoomEnvironment` (MIT) | studio environment generated in code |
-| Filament (Apache-2.0) | metallic-roughness shading and exposure |
-| Khronos PBR Neutral (Apache-2.0) | tone mapping |
-| BOSL2 (BSD-2-Clause) | named anchors |
-| MoVer (Apache-2.0) | checkable motion predicates, and the controls needed to measure feedback |
-
-GSAP, Cinemachine and ToricCam are not permissively licensed: ideas only, no code.
-
-Findings from the literature that drive the design. Each is the authors' own evaluation. Only
-VibePrevisBench evaluates 4D scenes with camera moves, and it measures the reproduction of
-reference videos:
-
-- Relations solved by the engine beat model-written coordinates (Holodeck: layout MRR 0.706
-  against 0.364).
-- A model reviewing its own renders is unreliable. In VibePrevisBench, runs that claimed a
-  match were no more accurate.
-- Structured diagnostics help, but less than headline numbers suggest. On MoVer's 2D tasks,
-  retrying without feedback reached 71.0%, pass/fail feedback 77.9% and detailed reports 93.6%.
-- Camera intent drifts to the common case: in VibePrevisBench only 4% of reference orbits
-  stayed orbits.
-
-## 6. Approaches
-
-Four designs were written independently and scored by three reviewers (agent success,
-engineering, picture and performance).
-
-| Approach | What it gives | What it costs | Scores |
+| Approach | For | Against | Verdict |
 |---|---|---|---|
-| Authoring first: timeline and verdicts on the document, minimal renderer fixes | Attacks the measured agent failures; early video | Output stays flat for most of the plan | 7.5, 7.5, 4 |
-| Renderer first: tiled CPU renderer with PBR and shadows, then time | Best picture soonest; strong CPU/GPU parity | Agent features arrive late | 5.5, 6, 8 |
-| One vertical slice (parts explainer) | Very testable | A genre compiler, not a 3D engine | 6, 5.5, 5.5 |
-| Geometry kernel and node graph first (#194, #198) | Follows the roadmap's critical path | About 11-12k lines before a good picture, by its own estimate | 4.5, 4.5, 3.5 |
+| A. Previous design: tiled rasterizer with a studio PBR look, path tracing postponed | Simple determinism; cheap frames expected | No honest route to dispersion, deep glass or glowing jelly; contradicts maintainer decision 7 | Rejected |
+| B. Path tracer in the engine: CPU reference plus GPU twin | One light model for the quality bar; exact goldens; per-pixel GPU check | Two kernels; CPU finals are slow | **Recommended** |
+| C. GPU path tracer only, statistical tests | Half the kernel code | No exact reference; contradicts ADR 0001; no render without a GPU | Rejected |
+| D. Drive Blender, Bevy or three.js | Mature | Contradicts maintainer decisions 4 and 7 and the oracle | Comparison only |
+| E. Move the prototypes in as they are | Fastest pictures | Three renderers, hand-tuned scene code; fails maintainer decisions 1 and 6 | Rejected; reuse parts |
 
-A fifth option, rendering through an existing engine (Bevy, three.js in a browser, a Blender
-bridge), was not prototyped. It breaks the CPU oracle and cross-OS determinism, and facts would
-not come from the code that draws the pixels. It stays only as a comparison arm in section 15.
-
-**Recommended: one frame plan, two tracks.** Fix the release window and the pixels first, then
-run an agent track (A) and a pixel track (P) over the same document and the same frame plan.
-It combines the two highest-scoring designs, which are complementary.
+Authoring: raw coordinates violate maintainer decision 1; relations alone are a convenience that the test
+could not separate from coordinates; **words for shapes, arrangements, materials, looks and
+characters, with relations for layout**, is recommended. It carries the craft, and its risk is
+coverage (section 11).
 
 ## 7. Architecture
 
-```text
- front ends   JSON file + CLI `scene3d`      MCP scene3d_*      Rust API
-                          \                       |               /
- intent          Scene3DDocument v1 | v2   <---  atomic patch ops
-                          |  validate, resolve relations, build static geometry
- shot            CompiledScene   (immutable: meshes, tracks, camera track, schedule)
-                          |  sample(t): pure, any order
- frame           Scene3D (existing type)  +  2D overlay nodes (labels, equations)
-                          |  lower
- plan            FramePlan   (crate-private: draws, lights, shadow view, camera, display)
-                        /                       \
- pixels        CPU raster (reference)        wgpu 3D pass (compared with CPU)
-                  |          \
-                  |           ids + coverage -> facts -> diagnostics -> report
-                  v
-            premultiplied layer -> existing 2D compositor -> existing PNG / MP4 encoders
-```
-
-Lowering boundaries:
-
-1. **Document to `CompiledScene`.** Ids, relations and verbs end here. Every failure is a typed
-   error naming the id and the field.
-2. **`CompiledScene` to `Scene3D` at time t.** Numbers only. No state is carried between frames.
-   Formula shapes travel as a new indexed triangle-mesh variant with normals
-   (`Geometry3D::TriMesh`), shared by `Arc` between frames.
-3. **`Scene3D` to `FramePlan`.** The only projection code. Both backends consume it, which
-   removes today's duplicate. #194 and #201 plug in here later.
-
-Modules, with no new crate:
+### 7.1 Crates and pipeline
 
 ```text
-crates/rasterizer/src/scene3d/
-  mesh.rs, plan.rs            new: TriMesh, lowering
-  raster/                     new: clip, tile, shade, display, shadow, probe
-  software_render.rs          keeps the public signature, becomes an adapter
-  document/                   existing schema, resolve, patch, inspect (extended)
-    timeline.rs, shapes.rs, expr.rs, check.rs, overlay.rs   new
-crates/rasterizer/src/wgpu_backend/scene3d/     new (P1)
-crates/composition/src/scene3d.rs               + document emitter
-crates/cli/src/scene3d.rs                       new
-crates/mcp                                      + tools, + a way to launch it
+crates/raytrace (new: rust-motion-raytrace; rayon, libm, bytemuck, serde, thiserror;
+        ^        feature gpu: wgpu, pollster; no internal dependencies)
+crates/rasterizer   documents v2, SVG lift, character grammar, art generators, scene nodes
+        ^
+composition, cli, mcp, wasm, python
 ```
 
-The code stays in `rasterizer` because it needs `Vec3`, `Mat4`, `Color` and rayon; a lower crate
-would force a type move and a release-order change. Its imports stay narrow so #169 or #194 can
-extract it.
+A separate crate keeps the build and test loop small, lets one `clippy.toml` ban platform math,
+and gives fuzzable geometry. The cost is a public SemVer surface; keep it small. It goes before
+`rust-motion-rasterizer` in `.github/release-crates.txt`, with `benches/micro.rs` and
+`tests/common/mod.rs`. `wgpu` moves to `[workspace.dependencies]`.
 
-## 8. Document format
+```text
+document v2 / Rust builder
+   | resolve words and relations, expand grammar, lift SVG         (rasterizer::scene3d)
+raytrace::Scene   one instant, parametric, serde; optional shutter-close transforms
+   | prepare: flatten outlines, tessellate, inflate/extrude, BVH, SDF bounds, light CDF
+   | integrate: CPU (reference) or GPU, in bands and fixed sample batches
+Film              linear premultiplied HDR + albedo, normal, depth, object id, luminance moment
+   | denoise (preview, or on request) -> develop: exposure, bloom, tone map, grade, dither
+Layer             premultiplied RGBA8 or GPU texture -> 2D compositor -> PNG / MP4
+```
 
-Version 1 documents keep their meaning: same transforms, same camera, same plain look. New
-fields are accepted only with `"version": 2`. Version 2 grows additively by milestone. The
-version is read before the strict parse, and an unknown field in a v2 document is reported as
-`unsupported_field` with the field name and the engine version.
+Facts come from three queries on the same prepared scene (definitions and thresholds in
+`vocabulary.md` section 10): **probe** (primary rays: ids, coverage, depth, visibility),
+**contact** (closest-point gap and penetration on prepared geometry, tested against an all-pairs
+brute force) and **measure** (a small fixed-seed CPU render: clipping and separation). Modules:
+`scene`, `geom/{outline,inflate,extrude,ribbon,revolve,sdf,bvh}`, `material`, `light`,
+`sampler`, `cpu/`, `gpu/`, `denoise`, `develop`, `query`, `service`.
 
-### 8.1 Relational example
+### 7.2 Scene representation
 
-"Carry the saucer and its cup from the left of the table onto the book, without hitting the
-vase. A wide shot, then a closer one that drifts around the cup." The author writes sizes,
-insets, times and view angles, and no positions.
+The IR describes parametric shapes, not triangles, so it stays small (the GPU plan cache
+serialises the whole 2D scene, `render_ir/cache.rs:71`). It has no mesh variant, so no version 2
+document and no serialised `Render3D` scene can carry agent triangles. The `Scene3D` adapter passes meshes through a
+separate Rust-only `prepare` entry, keyed by content hash.
+
+```text
+Scene    { camera, backdrop, lights, materials, geometries, objects, look }
+Object   { geometry, material, transform, transform_close?, warp?, paint, decals, visibility }
+Geometry (non_exhaustive, all parametric)
+  Primitive  sphere, ellipsoid, rounded box, capsule, round cone, torus, disc, plane
+  Blend      primitives with union, smooth union, subtract, each with modifiers
+  Revolve    { profile }                       (cylinder, cone, hollow cone, lathe)
+  Inflate    { contours with holes, puff, back, cells }           (hearts, lifted SVG)
+  Extrude    { contours, depth, bevel }
+  Ribbon     { curve, height, thickness }                         (quilling)
+  Tube       { curve, radius }
+  Gem { facets }    Mould { flutes, twist, foot }
+Modifiers on a Blend part
+  superellipsoid exponents, torus arc, per-axis squash, up to two rounded half-space clips,
+  twist, radial flutes, ring waves, mirror, bounded relief (plush, clay, knit);
+  every one states its distance (Lipschitz) bound
+Paint      regions of colour in object space (belly, blush, spots)
+```
+
+Other shape words expand into these (flowers and candies into blends, coil and torus knot into
+tubes, lathe into revolve, fluted sphere and twisted bar into modified blend parts). The modifiers
+carry what the grammar and the glass prototype need and primitives lack. The prototype's fake dome normal becomes a real clipped cap. Features
+placed by marching the body's distance field stay a deterministic fixed-step loop in the grammar.
+
+**Deformation** has exactly two mechanisms. A **warp** `{height, shear x, shear z, squash}` with
+weight `clamp(y/height, 0, 1.3)^2`, from the jelly animation spike: the SDF is evaluated at the
+exactly inverted rest point with a distance bound, and meshes are warped in `prepare`. A
+**rebuild** regenerates a character's parts per frame (pose, wave, blink, hop). Neither gets
+motion blur; only rigid motion does. No skinning, no curve animation (`unfurl` is dropped).
+
+Outlines are typed curve segments. Intersection is two-level: a sequentially built binned-SAH
+tree over objects, whose leaves are a triangle BVH, a sphere-traced blend group or an analytic
+shape. **Overlapping dielectrics** follow a priority rule (the higher-priority medium owns the
+overlap; lower interfaces inside it are ignored), with fixtures; the cluster needs it at M5.
+
+Every limit is a named constant with a typed error: outline points, inflation cells, triangles,
+blend parts, objects, pixels, samples, bounces, geometry bytes. The IR is untrusted input once
+`SceneNode` can deserialise it, so `prepare` validates everything.
+
+### 7.3 Materials, light and develop
+
+One closed material model: metallic-roughness base, coat, sheen, dielectric transmission with IOR
+and dispersion, energy-conserving thin film, medium (absorption, scattering, emission, density
+noise, particles), surface emission, procedural colour and normal patterns, projected decals.
+Presets are named values of this model. There is **no translucency or subsurface lobe**.
+
+The spikes' non-physical terms are not ported:
+
+| Term in the prototype | Replaced by |
+|---|---|
+| thin film times 2.4 (jelly) and 2.6 (glass), Fresnel +0.10, reflection times 1.5, added sheen, pearl and rim film boosts | the energy-conserving film |
+| floor reflectance times 3.2 clamped, painted floor light pool | plain Fresnel |
+| floor bounce sees the lights at 0.012 | declared: `black_mirror` excludes lights from floor reflections |
+| cherry glow and toned reflections | surface `emission` under the coat |
+| hand-shaped jelly core, base and veil glow | heterogeneous emission with density noise |
+| analytic air halo | declared camera-only `halo` |
+| hearts rim glow 0.025 | nothing |
+
+Declared stylisations that stay, printed by `explain`, and switched off in furnace, closed-form
+and estimator tests: reflection-only cards, camera-only backdrop and halo, floor light exclusion,
+straight-line transparent shadows until caustics exist, painted catch lights, the pearl view tint,
+exaggerated dispersion, bloom and glints, radiance clamping only where a look or document asks.
+
+Lights are softboxes and strips over procedural backdrops. Rigs are defined by direction and
+size in units of the stage radius, so a look has a **fixed exposure** and there is no metering.
+
+### 7.4 Execution
+
+| Tier | Resolution | Samples | Denoise | Command |
+|---|---|---|---|---|
+| sketch | long side at most 480 | 1 primary ray, flat colours | none | `sketch` |
+| preview | 0.5 scale by default | 32, same bounces as final | on | `preview` |
+| final | full | fixed: 512 unless the look or caller says otherwise | off unless asked | `render` |
+
+The tier is a host setting, never stored in a document, and is printed with device and samples.
+Without settings (a Rust or Rhai composition as it is), a `Render3D` node renders at the final tier.
+
+- `service.rs` owns one thread and its own rayon pool and serves one request at a time. Video
+  frames already run as jobs on a pool (`render/pipe.rs:261-266`); tracing there would multiply
+  film memory and risks a lock-steal deadlock (analysis, not reproduced). On wasm32 it is inline.
+- **Host settings** reach the node through `TinySkiaBackend::with_render3d(settings)` and
+  `WgpuBackend::with_render3d(settings)`: tier, samples, preview scale, denoise, noise, device,
+  a `RenderCancellationToken` and an optional layer cache. `render3d_report()` returns per node
+  the tier, device, adapter, samples, fallback reason, estimate, elapsed time and cache hit.
+- Samples per dispatch is a constant. Band (and GPU tile) height may shrink with adapter limits or
+  measured dispatch time, to stay under OS watchdogs; output is invariant to it, and a test says
+  so. Cancellation is checked between bands and batches. Device loss is a typed error.
+- Film is 48 bytes per pixel in the toys spike: 70 MB at 1080x1350 and 1.59 GB at 8K (calc), so
+  large frames use bands. Bloom is global, so developed HDR stays whole (531 MB at 8K, calc).
+- **Layer cache** (only with `--resume`, M6): `<output>.3dcache/`, atomic writes, 10 GiB default
+  budget (p), least recently used first. Key: crate version, `GOLDEN_DIGEST` (section 8), scene at
+  that frame, settings, device class (`cpu-<arch>` or backend, adapter and driver).
+
+### 7.5 Timeline integration
+
+```rust
+SceneNode::Render3D { x, y, w, h, scene: Arc<rust_motion_raytrace::Scene>, opacity }
+```
+
+It is rendered lazily by the backend (a composition may be evaluated for every frame just to find
+audio, so emission must stay cheap). CPU: a new arm that calls the integrator and `draw_pixmap`.
+wgpu: a new pass writing a storage texture, composited like `FractalNoise`. A missing GPU feature
+falls back to the CPU with a reported reason and fails under `--strict-gpu`; the native Metal
+executor reports the node unsupported. Under a scaled group, trace at device resolution.
+
+`rust-motion render` defaults to `--backend native` (`cli/src/args.rs:297`), which would trace a
+composition's 3D layers on the CPU for hours without being asked. Proposed (open decision 7): when a
+composition holds `Render3D` nodes and no `--backend gpu`, `metal` or `native` was given (`auto`
+picks the CPU rasterizer for such content), it exits 2 naming the choices. `scene3d render`
+is a new command and defaults to a hardware GPU when one exists, printed.
+
+Alpha is camera coverage. Glow outside a silhouette raises alpha to the largest colour channel.
+Each backdrop type states its geometry, shadows and alpha (`vocabulary.md` section 7): `flat`
+is a real ground plane that receives shadows, as in the hearts prototype; `none` leaves alpha as
+coverage, with an optional shadow catcher so objects sit on a 2D picture. Glass over a transparent
+background does not refract the 2D layers beneath, and two nodes share no depth.
+
+### 7.6 Layered 2.5D pictures
+
+A document with `layers` lowers to ordinary 2D nodes, `Render3D` nodes and one new
+`SceneNode::Artwork { rect, art: Arc<ArtSpec>, opacity }` for the generators. Each generator is a
+per-pixel kernel written twice: Rust (reference) and WGSL. Parallax is a per-frame 2D offset from
+layer depth. Blend modes, masks, mattes, vignette and grading already exist in the 2D scene types.
+No `shader()`.
+
+### 7.7 API, SemVer, targets, `Scene3D`
+
+`raytrace` exposes `Scene` builders, `RenderSettings`, `Renderer::{cpu, gpu(device, queue)}`,
+`render`, the three queries, `Film`, `Layer`, `Error`; all public types are `non_exhaustive`.
+Exposing `wgpu` types means a `wgpu` major is a major here; a second device would forbid texture
+sharing. Document v2 uses separate types, so released v1 types need no field changes. The release
+semver job skips crates not yet on crates.io. wasm gets the CPU kernel (no threads, no clock):
+the preview tier at best, unbenchmarked. If the measured binary growth is too high, a default-on
+feature whose absence makes `Render3D` an error.
+
+**Break list (M2), which `cargo semver-checks` must match exactly:** `SceneNode`, `RasterError`
+and `BackendRenderStats` become `non_exhaustive` (existing `SceneNode` variants keep struct-literal
+construction; new variants get constructors); the released `Geometry3D`, `Material3D`,
+`Scene3DBackground` and `Light3DType` enums and the public structs and enums of `scene3d` and
+`scene3d::document` (with `ShapeSpec`, `LightSpec`, `PatchOp`, `DocumentError`) become
+`non_exhaustive` with constructors, to use the window once. `FrameConfig` is unchanged.
+
+**Adapter (M11).** `Scene3D` keeps its API and is drawn by a direct-light kernel on **both** CPU and
+GPU (today's wgpu path compiles `Scene3D` natively, so a CPU-only adapter would break
+`--strict-gpu`): primary rays with fixed antialiasing; ambient, directional, point and spot lights
+with today's range and decay (`evaluate_face_color`); flat face normals; wireframe from
+barycentrics at 1 px; matcap as its tint (textures are ignored today too); unlit colour exact, no
+tone mapping; instancing; no dark face outline; its own `libm` tessellators. Painter paths are
+removed only after both exist and benchmarks are accepted. Pixels change (open decision 9).
+
+### 7.8 Prototype code and licences
+
+| Source (`$S/render-spike` unless noted) | Action |
+|---|---|
+| `inflate`: scrambled Sobol, binned SAH BVH, math, GGX/NEE/MIS integrator, softboxes | Reuse; bound BVH depth, assign dimensions by (bounce, purpose), remove adaptive stopping |
+| `inflate`: Poisson inflation | Reuse the solver; rewrite input (panics on bad paths, one sub-path, no limits) |
+| `toys`: SDF functions, buffer packing, a-trous denoiser | Reuse SDFs; rewrite intersection, studio and denoiser (band-safe, alpha-aware, `libm`) |
+| `jelly`: Fresnel, film, spectral WGSL; `anim-spike/jelly`: warp | Reuse; drop PCG/R4 sampling and scene code |
+| `characters/gen` | Port as a front end that emits IR; ray marcher and wgpu 31 host unused |
+| GPU hosts, scene files | Rewrite on the rasterizer's device; scenes become documents |
+
+The stills came from `render-spike`, so it is the port source; `examples/3d-art` (cleaned copies,
+untracked, the hearts copy is named `hearts-quill`) is not committed. M1 records a licence check:
+listing-derived functions (Owen scrambling, visible-normal sampling, basis) are implemented
+independently from the published equations, the Sobol direction numbers are generated rather
+than copied from pbrt, PCG is not used, and `crates/raytrace/THIRD_PARTY.md` ships the Quilez MIT
+and Khronos Apache-2.0 notices (the Khronos port stays Apache-2.0).
+
+## 8. Oracle and determinism
+
+This becomes **ADR 0010**, extending ADR 0001.
+
+- The CPU path tracer defines the frame for (document, settings, seed, frame index). A feature
+  lands on the CPU first.
+- CPU bytes are equal across CI operating systems, thread counts, band sizes and frame order. From
+  document to pixel use only `+ - * /`, `sqrt` and `libm`. (Measured: `std` and `libm` differ on
+  1-10% of inputs on one Mac.) Enforced in three places: a `clippy.toml` with
+  `disallowed-methods` for the whole `raytrace` crate; in `rasterizer`, which has about 175
+  existing `std` transcendental calls, its own `clippy.toml`, a crate-level allow and a
+  module-level `deny` on every new module (v2 resolution, lift, grammar, art, adapter); and new `libm` tessellators, because
+  `scene3d/geometry.rs`, `instancing.rs` and `mesh3d.rs` use `std` trigonometry.
+- **Stated exception.** usvg and svgtypes compute `rotate` and `skew` with `std`, and kurbo does so
+  for arcs. Lifted outlines are quantised to a 2^-16 grid of the viewBox (p); cross-OS byte
+  equality is claimed for documents and for SVGs without rotate, skew or arcs. Three-OS goldens of
+  rotate, skew, arc and circle fixtures detect a difference in those fixtures only.
+- No estimate instructions, unordered iteration, NaN-bit or signed-zero dependence; `total_cmp`
+  with an index tie-break in sorts.
+- Randomness is an integer function of (seed, noise key, pixel, sample, dimension), identical on
+  CPU and GPU. No pixel-dependent stopping rule.
+- The GPU kernel mirrors the CPU kernel function by function, with constants generated from Rust.
+  GPU pixels are never goldens. Byte reproducibility across machines needs `--backend native`.
+- Shaders never test `x != x`, use compensated summation or rely on subnormals (measured on Metal:
+  fused multiply-add, flushed subnormals). Samples per dispatch is fixed (measured: batch 4
+  against 16 changes pixels by up to one level; band height did not).
+- Before M7, ADR 0010 is amended with the heterogeneous-medium method (ray marching or delta
+  tracking) and the spectral sampling scheme, chosen by measurement.
+
+A CPU/GPU comparison cannot see a mistake both share, so there are both kinds of check:
+
+| Check | Size | Pass rule |
+|---|---|---|
+| Sampler known answers | - | exact |
+| Kernel functions, CPU against GPU | 262,144 inputs | ULP: `+ * floor fract`, conversions 0; `/ sqrt` <= 4; `sin cos exp log` <= 16; `pow` <= 256; `dot normalize` within 1e-5 of input magnitude (p; measured 0, 2, 3-8, 128 on Metal) |
+| Furnace, convex Lambertian | 1024 samples | relative 1e-6 |
+| Furnace, GGX (weak white) and coat | 4096 view and roughness points x 1024 | integral within 0.01 of 1; coat out <= in x (1 + 1e-3) |
+| Furnace, clear glass (M5) | depth 64, 1024 spp | mean within 1e-3 of 1 |
+| Occluder under uniform sky, rectangle light (closed forms) | 4096 points x 1024 spp | per point <= 0.02; relative <= 2e-4; signed mean <= 5e-4 |
+| Brute-force ray caster, no BVH | 64x48, 1 centre ray | same id and depth; pixels whose 3x3 neighbourhood has several ids are excluded, and at most 20% may be |
+| BSDF `sample()` against `pdf()` chi-square; f64 estimator z-test | - | significance 0.01, Sidak-corrected |
+| Goldens, three OSes | 64x48x16 spp | exact bytes |
+| GPU against CPU image | **128x96 at 16 and 64 spp** | RMSE <= 0.3; pixels off by > 2 <= 0.2% (24 px); every 16x16 block mean within 0.25 (48 blocks); mean radiance within 1e-4 |
+| `develop` and denoiser, CPU against GPU | fixed 128x96 film buffers | at most 1 level |
+
+At 128x96 on Metal the probe gives RMSE at most 0.078, 0.016% of pixels off and block 0.027,
+while two seeds give RMSE 2.4 or more and block 0.53 or more, so the gates separate. 64x48 would
+leave 6 pixels and 12 blocks. The limits come from one adapter: they run report-only on lavapipe,
+WARP and Metal until M3's closing PR records five runs per adapter and makes them blocking in
+that PR. When the macOS job has no adapter its GPU tests print **not run**, never passed. A
+hardware run is recorded before a release that changes a kernel.
+
+**Budget.** Tracer tests add at most 60 core-seconds per PR (`raytrace` builds with
+`opt-level = 3` in the dev profile; the estimator was 5.7 times slower in debug). Larger
+statistical runs and the 200-seed character sweep go to `extended.yml`, reported as not run in PRs.
+
+**Cache safety.** `GOLDEN_DIGEST`, a constant digest of all golden files, is part of the layer
+cache key; a test fails when the constant and the files differ. A kernel change that moves no
+golden is not caught, so the crate version is in the key too.
+
+**Denoiser:** a pure function of one frame, defined by its CPU code, in no analytic or statistical
+test. It is biased (section 3), so it is **on for preview and off for finals** unless asked, until
+M3 has compared 512 spp raw and denoised by eye. It has goldens and is the identity at zero
+variance.
+
+**Temporal:** frame n rendered alone equals frame n in sequence; no history. `noise` is `fixed` by
+default; `animated` hashes the frame index into the noise key. Content randomness is keyed by
+node identity, never by frame or insertion order.
+
+## 9. Authoring format
+
+Version 2 JSON; version 1 documents keep their fields and meaning; the version is read before the
+strict parse; unknown names are typed errors listing the nearest valid ones; everything omitted is
+derived from `(seed, node id)`; `explain` prints each resolved constant and its source
+(`authored`, `look`, `preset`, `derived`, `seed`); the engine never changes an authored value.
+
+`vocabulary.md` defines placement, pointing, size, shapes, operations, arrangements, materials
+with constants, character fields, SVG lift, lights and rigs, camera, backdrops, looks, art layers,
+timeline verbs with their formulas and kind (transform, warp, rebuild, grade), diagnostics with
+query and threshold, `expect` checks, patch operations, CLI and MCP, and one acceptance document
+per subject, each tagged with its milestone. The M1 document:
 
 ```json
-{
-  "version": 2,
-  "viewport": { "width": 1920, "height": 1080 },
-  "background": "#dfe6ee",
+{ "version": 2, "viewport": { "width": 1080, "height": 1350 }, "look": "candy_pop",
+  "backdrop": { "type": "flat", "colors": ["#f9d4c2", "#d6c6f4"], "blend": "diagonal" },
+  "camera": { "view": "flat_lay", "tilt": "slight", "lens": "long" },
   "nodes": [
-    { "id": "floor", "shape": { "type": "plane", "width": 4, "depth": 4 },
-      "material": { "color": "#b8b2a8" } },
-    { "id": "table", "shape": { "type": "box", "size": [1.2, 0.75, 0.8] },
-      "material": { "color": "#8b5a2b" }, "place": { "on": "floor" } },
-    { "id": "book", "shape": { "type": "box", "size": [0.24, 0.05, 0.18] },
-      "material": { "color": "#2c3e50" },
-      "place": { "on": "table", "anchor": "right", "inset": 0.18 } },
-    { "id": "vase", "shape": { "type": "cylinder", "radius": 0.06, "height": 0.26 },
-      "material": { "color": "#2e86c1" }, "place": { "on": "table" } },
-    { "id": "saucer", "shape": { "type": "cylinder", "radius": 0.07, "height": 0.012 },
-      "material": { "color": "#ecf0f1" },
-      "place": { "on": "table", "anchor": "left", "inset": 0.18 } },
-    { "id": "cup", "shape": { "type": "cylinder", "radius": 0.045, "height": 0.1 },
-      "material": { "color": "#c0392b" }, "place": { "on": "saucer" } }
-  ],
-  "timeline": {
-    "fps": 30,
-    "shots": [
-      { "id": "wide", "duration_s": 2,
-        "frame": { "targets": ["table", "vase", "saucer", "cup"], "margin": 0.1,
-                   "azimuth_deg": 0, "elevation_deg": 20 } },
-      { "id": "hero", "duration_s": 2, "orbit_deg": 30,
-        "frame": { "targets": ["cup", "saucer", "book"], "margin": 0.2,
-                   "azimuth_deg": 60, "elevation_deg": 20 } }
-    ],
-    "actions": [
-      { "id": "carry", "node": "saucer", "verb": "move", "to": { "on": "book" },
-        "at_s": 0.5, "duration_s": 1.2 }
-    ]
-  },
-  "expect": [
-    { "id": "landed", "check": "on", "node": "saucer", "support": "book",
-      "at": { "end_of": "carry" } },
-    { "id": "cup_seen", "check": "visible", "node": "cup", "min_fraction": 0.9 },
-    { "id": "vase_safe", "check": "clear", "a": "cup", "b": "vase" }
-  ]
-}
+    { "id": "hearts",
+      "shape": { "type": "inflate", "outline": { "name": "heart" }, "puff": "balloon", "back": "shallow" },
+      "material": { "preset": "candy", "colors": { "palette": "candy", "assign": "neighbours_differ" } },
+      "arrange": { "type": "tile", "pattern": "brick", "across": 3, "spacing": "snug",
+                   "jitter": "lively", "bleed": true } } ] }
 ```
 
-The engine derives: the saucer starts at x = -0.35 and ends at (0.3, 0.806, 0). The cup has no
-action of its own; it rides the saucer and ends at y = 0.862. The straight path would pass
-through the vase (top at 1.01 m), so the engine lifts the pair over it and reports that it did.
-
-### 8.2 Formula example
-
-A flat plane bends into a saddle, two cross-sections are drawn on it, a point and an equation
-appear, and the camera orbits.
-
-```json
-{
-  "version": 2,
-  "viewport": { "width": 1920, "height": 1080 },
-  "background": "#101218",
-  "look": "studio",
-  "params": { "a": 0.0 },
-  "nodes": [
-    { "id": "saddle",
-      "shape": { "type": "height", "y": "a*(x^2 - z^2)", "x": [-1, 1], "z": [-1, 1],
-                 "segments": [96, 96] },
-      "material": { "color": "#4682b4", "preset": "satin" },
-      "place": { "on": "ground", "gap": 0.1 } },
-    { "id": "axes", "parent": "saddle",
-      "shape": { "type": "axes", "x": [-1.2, 1.2], "y": [-0.7, 0.7], "z": [-1.2, 1.2],
-                 "tick": 0.5 } },
-    { "id": "up_cut", "parent": "saddle",
-      "shape": { "type": "curve", "x": "s", "y": "a*s^2", "z": "0", "s": [-1, 1],
-                 "radius": 0.012 },
-      "material": { "color": "#ffd700", "preset": "metal" } },
-    { "id": "down_cut", "parent": "saddle",
-      "shape": { "type": "curve", "x": "0", "y": "-a*s^2", "z": "s", "s": [-1, 1],
-                 "radius": 0.012 },
-      "material": { "color": "#ff6347" } },
-    { "id": "point", "shape": { "type": "sphere", "radius": 0.05 },
-      "material": { "color": "white" },
-      "place": { "at": "saddle", "param": [0, 0] } }
-  ],
-  "overlays": [
-    { "id": "equation", "type": "math", "tex": "y = a(x^2 - z^2)", "anchor": "top_left" },
-    { "id": "point_label", "type": "text", "text": "saddle point",
-      "anchor": { "node": "point" } }
-  ],
-  "timeline": {
-    "fps": 30,
-    "shots": [
-      { "id": "build", "duration_s": 5,
-        "frame": { "targets": ["saddle", "axes"], "margin": 0.1,
-                   "azimuth_deg": 35, "elevation_deg": 40 } },
-      { "id": "tour", "duration_s": 5, "orbit_deg": 90,
-        "frame": { "targets": ["saddle", "axes"], "margin": 0.1,
-                   "azimuth_deg": 35, "elevation_deg": 40 } }
-    ],
-    "actions": [
-      { "id": "bend", "verb": "param", "name": "a", "to": 0.6, "at_s": 1, "duration_s": 2 },
-      { "id": "draw_up", "node": "up_cut", "verb": "draw", "after": "bend", "duration_s": 1 },
-      { "id": "draw_down", "node": "down_cut", "verb": "draw", "with": "draw_up",
-        "delay_s": 0.5, "duration_s": 1 },
-      { "id": "mark", "node": "point", "verb": "enter", "style": "grow",
-        "after": "draw_down", "duration_s": 0.4 }
-    ]
-  },
-  "expect": [
-    { "id": "point_seen", "check": "visible", "node": "point", "min_fraction": 0.5,
-      "during": { "shot": "tour" } },
-    { "id": "up_seen", "check": "visible", "node": "up_cut", "min_fraction": 0.5,
-      "during": { "shot": "tour" } },
-    { "id": "down_seen", "check": "visible", "node": "down_cut", "min_fraction": 0.5,
-      "during": { "shot": "tour" } }
-  ]
-}
-```
-
-Derived schedule: `bend` 1.0-3.0 s, `draw_up` 3.0-4.0 s, `draw_down` 3.5-4.5 s, `mark`
-4.5-4.9 s, 300 frames. The lowest the surface reaches is -0.6 m in its own space, so it is
-placed with its origin at y = 0.7 from the first frame and does not jump as it bends.
-
-The elevation matters. Throwaway ray casters over this geometry (not the engine) show that at
-25 degrees the point and `down_cut` are completely hidden during part of the tour (0.00). At 40
-degrees the point is fully visible and the worst fractions of `up_cut` and `down_cut` are about
-0.8 and 0.7. That is the kind of mistake the checks must catch.
-
-### 8.3 Rules
-
-**Ids.** Nodes, overlays, shots, actions and `expect` entries share one namespace, and all of
-them require an id. `ground` is reserved. Unknown ids and fields are errors that list the
-nearest valid names.
-
-**Ground.** The plane y = 0. It is a placement target, not drawn by the `plain` look; the
-`studio` look draws shadows on it.
-
-**Placement.**
-
-- `on`: rest on the top of a node or `ground`. Optional `anchor` (`center` default, `left`,
-  `right`, `front`, `back`, `back_left` and the other corners), `inset` (metres from the named
-  edge to the node's footprint), `gap`, `offset` (as in v1).
-- `next_to`: as in v1.
-- `at`: rest on a curve or surface at `param`, given in the shape's own variables (`s` for a
-  curve, `[x, z]` for a height field, `[u, v]` for a surface). The node's support is along the
-  surface normal, and it follows the surface.
-- `parent`: transform is relative to the parent, which it inherits (translation, rotation,
-  scale). A node with a parent cannot also use `on` or `next_to`. A parent's bounds do not
-  include its children; a framing target includes its descendants.
-- A shape that changes over time is placed by its bounds over the whole timeline.
-- `look_at: "<id or point>"` sets orientation.
-
-**Directions** are world axes. Reports add what the camera sees ("cup is screen-left of vase"),
-and the `screen` check tests it.
-
-**Shapes added:** `height`, `surface` (x, y, z over u, v), `curve` (swept tube), `arrow`, `axes`
-and `repeat` (grid, ring, along a curve). Surfaces are double-sided.
-
-**Expressions** are a closed grammar: numbers; `+ - * / ^` with `^` binding tighter than unary
-minus; parentheses; `sin cos tan asin acos atan atan2 sinh cosh tanh sqrt abs sign exp ln log10
-min max floor ceil round fract clamp mix`; `pi`, `tau`; `params`; the shape variables; `t`
-(seconds); and `i`, `n` inside `repeat`. No assignment, loops or recursion. A non-finite value,
-or `clamp` with `lo > hi`, is a typed error naming node, field and variable values. Normals come
-from forward-mode derivatives; degenerate points (poles) average their neighbours. Tube frames
-are rotation-minimising, seeded from the world axis least parallel to the first tangent.
-
-**Timing.** At most one of `at_s`, `after`, `with`, plus `delay_s` and `duration_s` (default
-0.6 s). `after` and `with` name an action or a shot. With none, an action follows the previous
-one. Times round up to the next frame. The resolved schedule is echoed back; nothing is clamped,
-and an action past the end of the last shot is an error.
-
-**Verbs** (closed set). Easing is `in_out` (cubic) by default; also `linear`, `in`, `out`.
-
-| Verb | Parameters | Notes |
-|---|---|---|
-| `move` | `to`: `{on}`, `{next_to}`, `{at}` or `[x, y, z]`; `path`: `auto`, `straight`, `lift` or `{along: <curve id>}` | A destination is evaluated against the target's pose at that time. `{at}` and `along` arrive with A3 |
-| `turn` | `axis`: `x`, `y` or `z`; `degrees` | Signed; full turns are kept |
-| `scale` | `to`: number or `[x, y, z]` | Factor of the authored size |
-| `fade` | `to`: 0 to 1 | |
-| `enter`, `exit` | `style`: `grow`, `fade` or `drop` | The node is absent before `enter` and after `exit` |
-| `draw` | | Curves, arrows and axes; absent before it starts |
-| `param` | `name`, `to` | Animates a value in `params` |
-
-Two actions writing one property at the same time is an error naming both.
-
-**Shots** are sequential, with hard cuts.
-
-- `frame`: `targets`, `margin`, and either a v1 `view` or `azimuth_deg` and `elevation_deg`.
-  Azimuth 0 puts the camera on +Z, 90 on +X. Elevation is positive above, limited to
-  -85..85. Up is +Y.
-- Or `position` and `target`. `orbit_deg` adds to the azimuth over the shot. `to` gives an end
-  framing: angles interpolate linearly, distance logarithmically, the aim point linearly.
-- With shots present a top-level `camera.frame` or `camera.position` is an error. Without a
-  timeline, a v2 document is a single frame at t = 0 with the v1 camera rules.
-
-**Riders.** A node placed `on` a support is carried rigidly by it until it has its own action
-that moves it. After `move` to `{on: X}` it becomes a rider of X.
-
-**Swept bounds** are boxes swept per time interval or path segment, compared at matching times,
-never one union box over the whole motion (which would make the lifted carry contain the vase).
-
-**Paths.** `auto` takes the straight line unless the swept bounds of the moving group hit a node
-that is not moving during the action (contact with the start and end supports within 0.1 mm does
-not count). It then goes up, across and down, clearing the tallest obstacle in the corridor by
-2 cm, and reports the choice. If the lifted path also hits something, compilation fails with the
-typed error `path_blocked`; there is no fallback. An author who writes `straight` gets that path,
-and any overlap is reported. Simultaneous movers are not planned around each other; their overlap
-is reported.
-
-**Overlays in time.** An overlay anchored to a node inherits the node's presence and opacity. A
-screen-anchored overlay is always shown. There are no overlay actions.
-
-**Schemas named but not detailed here** (`repeat`, `arrow`, `axes`, the `drop` style, overlay
-anchors and text style) are fixed in ADR 0010 and the JSON schema at the milestone that adds
-each. Axes have no numeric tick labels at first.
-
-**Checks** return `ok`, `fail` or `unknown`; `unknown` is not a pass. `during` is `all`
-(default), `{shot}` or `{action}`; `at` is `{start_of}`, `{end_of}` or `{t_s}`.
-
-| Check | Fields | Passes when |
-|---|---|---|
-| `visible` | `node`, `min_fraction` (0.75) | Visible fraction (section 9) is at least the minimum |
-| `in_frame` | `node`, `min_fraction` (1.0) | Enough of the unclipped projection is inside the frame |
-| `on` | `node`, `support` | Gap within 1 mm and footprints overlap |
-| `clear` | `a`, `b`, `min_gap` (0) | Swept bounds never closer than the gap |
-| `screen` | `a`, `b`, `relation`: `left_of`, `right_of`, `above`, `below` | Screen centres satisfy it |
-
-Parent and child, rider and support, and `at` attachments are not reported as overlaps.
-
-**Derived checks** run without being written (A5). A node's own riders and descendants do not
-count as occluding it here, and `axes`, `arrow` and `curve` shapes are exempt from them.
-
-| Code | Fires when | Severity |
-|---|---|---|
-| `target_hidden` | A framing target is less than 0.25 visible during its shot | warning |
-| `target_out_of_frame` | A framing target is partly outside the frame during its shot | warning |
-| `move_unsupported` | A `move` to `{on}` does not end within 1 mm of the support | error |
-| `moving_overlap` | Swept boxes of two non-exempt nodes intersect while either moves | error |
-| `fast_motion` | A node or the camera crosses the frame faster than 3 frame widths per second | warning |
-
-A node resting on nothing is reported as a fact, never as a diagnostic.
-
-## 9. Agent surface
-
-| CLI (`rust-motion scene3d ...`) | MCP | From |
-|---|---|---|
-| `check FILE.json` | `scene3d_create`, `scene3d_apply`, `scene3d_inspect` (exist), `scene3d_check` | M2, A5 |
-| `preview` (stills, then a labelled contact strip) | `scene3d_preview` (image content) | M2, A1 |
-| `render -o out.mp4` | `scene3d_render` | A1 |
-| `schema` | the schema as an MCP resource | M2 |
-
-- The CLI works with any agent that can run a command. Exit codes: 0 the check ran (`ok` is in
-  the JSON), 1 render failed, 2 bad arguments, 4 invalid document, or errors found with
-  `--deny error`. Asset paths resolve from the document's directory under the existing media
-  sandbox. `--fps` overrides the document, and facts are recomputed.
-- MCP rendering writes only inside the media root (no symlinks, no overwrite unless asked,
-  bounded frames and pixels). Above the bound, the error names the CLI command instead.
-- Patch ops extend the seven that exist: `add_action`, `add_shot`, `add_expect`, `set_param`;
-  `set` and `remove` work on any id. `apply` returns cleared, introduced and remaining
-  diagnostics, matched by (code, source, nodes).
-- Reports are small by default: verdict, schedule, shot cameras, grouped diagnostics. Full node
-  facts on request. Today a 688-node scene produces 445 KB.
-- The Rust emitter, and a Rhai `scene3d(document, x, y, w, h, t)` call (A4), place a scene in the
-  2D timeline. A document compiles once, cached by content hash. A rectangle whose aspect does
-  not match the viewport is a typed error, so framing and pixels cannot diverge.
-- `crates/cli/skill/SKILL.md` teaches the loop: write, check, fix, preview, render.
-
-**Visibility.** Probe at 480 pixels on the long side, at every output frame.
-`visible_fraction` = pixels the node owns inside the frame / pixels the node alone would cover,
-unclipped. Overlay boxes are drawn into the id buffer, so a label can hide a node. A surface with
-effective alpha below 0.5 does not occlude; a node with effective alpha below 0.05 is not
-visible. Below 16 probe pixels the result is `unknown`.
-
-A diagnostic for the failing variant of section 8.2 (elevation 25; times are illustrative). A5
-reports the measurement, the blocker and the authored fields involved:
-
-```json
-{ "code": "occluded", "severity": "error", "source": "point_seen", "nodes": ["point"],
-  "by": ["saddle"], "t_s": [6.8, 7.9], "measured": 0.0, "limit": 0.5,
-  "authored": ["tour.frame.elevation_deg", "tour.orbit_deg"] }
-```
-
-**Fix policy (A6).** A6 adds searched patch ops to diagnostics, as `fix` and `options`. A `fix`
-may change only what the author left unset or `auto`, and is returned only after it was applied
-to a copy, rechecked, cleared its diagnostic and added no error. A change to an authored value is
-offered as a labelled `option` and left to the author.
-
-## 10. Renderer (CPU reference)
-
-1. **Mesh.** Indexed `TriMesh` with normals. Primitives and formula shapes have analytic
-   normals; other meshes are welded by position, then angle-weighted with a crease split.
-   Degeneracy is relative to edge length.
-2. **Plan.** Nodes and instances become draws: mesh, model matrix, material, node index; camera,
-   lights, shadow view, display settings.
-3. **Clip.** Sutherland-Hodgman against the frustum with reverse-Z. Output is clipped to the node
-   rectangle. The node's 2D affine transform is applied to projected vertices, so rotated and
-   scaled groups rasterize at device resolution. Shared edges are clipped identically.
-4. **Coverage.** 24.8 fixed-point vertices, `i64` edge functions, top-left rule, 4 samples at the
-   standard Direct3D positions, per-sample `f32` depth, ties kept in submission order. 64x64
-   tiles on rayon. Scratch belongs to the tile task, not a thread-local, because this nests
-   inside frame-parallel rendering.
-5. **Shade.** Per-tile visibility buffer; shade once per (pixel, triangle), attributes from the
-   triangle plane equations so tile size cannot change a bit, evaluated at the first covered
-   sample when the pixel centre is outside.
-6. **Translucency.** After opaque geometry, sorted per triangle back to front, depth-tested
-   without depth writes. A faded opaque node gets its own depth prepass. Intersecting
-   translucent surfaces are reported as approximate.
-7. **Resolve.** Average samples in the look's blend space, premultiplied, then encode. The layer
-   composites once with the node opacity.
-8. **Probe.** The same clip and coverage code, writing ids and per-node coverage.
-9. **Framing.** The existing corner fit extended to any azimuth and elevation, over target
-   bounds sampled at 60 Hz plus action boundaries (the same rule places changing shapes). An
-   orbit uses the largest distance over the sweep, so the camera does not breathe.
-10. **Overlay.** Labels project their anchor into 2D `Text` and `math_typeset` output. One side
-    and offset per shot, so labels do not jump. No overlap is promised only when a candidate
-    placement exists; otherwise `label_overlap` or `label_out_of_frame` is reported.
-
-Two looks:
-
-- **`plain`** (default, and all v1 documents): today's Lambert lighting computed in sRGB space,
-  so existing scenes change only where they were wrong. Curved primitives are shaded smoothly
-  per pixel (faceting counts as a defect), boxes and planes stay flat, and tessellation counts
-  do not change. The difference is shown in the M1a images.
-- **`studio`** (P2, opt-in): linear light; GGX metallic-roughness; a sky and ground gradient plus
-  soft boxes as analytic lobes with a fitted environment term (no cube maps or lookup files);
-  exposure fixed by the rig; PBR Neutral tone mapping; rounded box and cylinder edges at true
-  size; one key shadow map fitted to shot-wide bounds with a fixed PCF kernel; ground shadow
-  catcher and contact shadow; dithering. Flat backgrounds are composited after tone mapping,
-  because PBR Neutral cannot reproduce every display colour.
-  The rig applies when `lights` is absent. Authored lights replace its direct lights and keep its
-  environment; the first directional light casts the key shadow, and with none there is no key
-  shadow, with a warning. Presets are `matte`, `satin`, `gloss` and `metal`; explicit material
-  values override them.
-
-Existing features in the new rasterizer: `Wireframe` draws edges as screen-space quads with a
-depth test; orthographic cameras clip and cull against an orthographic volume; instance colour
-overrides stay; `BlinnPhong` has no colour field and stays white under the lights; `MatCap`
-keeps its flat tint and `Skybox` keeps today's behaviour. The last three warn.
-
-**GPU (P1).** A wgpu pass with its own colour and `Depth32Float` targets, 4x MSAA, meshes cached
-by content hash, instance buffers. It runs as a pre-pass, like custom shaders, so 2D pipelines
-never see depth. The CPU island also covers 3D nodes inside `Group` and `NullObject`.
-
-**8K.** The CPU path holds one output frame (about 133 MB) plus tile buffers per task. On the
-GPU, 4x colour and depth at 8K is about 1.1 GB with 8-bit colour (`plain`) and 1.6 GB with a
-16-bit float target (`studio`), so it renders in bands above a stated budget.
-Readback (about 8 GB/s for RGBA at 60 fps) and encoding are the likely next limits; measure them
-before building GPU colour conversion. The native Metal executor has no 3D path.
-
-## 11. Determinism and oracle
-
-- Every transcendental on the document-to-pixel path uses `libm`, including 3D tessellation,
-  rotation and camera math. The legacy screen-space path keeps its own math. `resolve` and
-  `inspect` switch to the same meshes, and the inspect golden is regenerated with an explanation.
-- No `mul_add`, reciprocal estimates, wall clock, accumulated time or unordered iteration.
-  `t = frame / fps`.
-- Oracles that are not the renderer: hand-computed pixels; a test-only ray caster for hit ids and
-  visible fraction; closed-form vertex and normal checks; white furnace and analytic shadow
-  footprint for `studio`.
-- Invariance tests: 1 against N threads, tile 32 against 64, random seek against sequential,
-  24/30/60 fps.
-- Raw-pixel hashes and reports match on the three CI operating systems. A mismatch is a bug, not
-  a reason to add tolerance. 2D overlay text keeps the existing golden tolerance until CI shows
-  it is exact.
-- ADR 0009 records the raster rules and the GPU tolerance. ADR 0010 records document
-  versioning, the timeline and the expression grammar.
-- Limits, as constants with typed errors: 10,000 nodes after `repeat`, 5 million triangles, 512
-  segments per axis, 512-byte expressions, 120 fps, 600 s, 100 million expression evaluations per
-  compile. Bounds of changing shapes are sampled at 60 Hz plus action boundaries; `sample(t)`
-  returns an error for a non-finite frame. glTF ranges are checked, and the expression parser is
-  fuzzed.
-
-## 12. Crates, dependencies and semver
-
-- No new crate. One new direct dependency, `libm` (MIT, already in `Cargo.lock`). One new
-  internal edge, `rasterizer` to `rust-motion-animation`, which is already published earlier in
-  the release order. SIMD or `unsafe` only after profiling.
-- **M0, before the major release.** `#[non_exhaustive]` on an enum only allows new variants;
-  adding a field to a struct variant still breaks. So mark both the enums and every struct
-  variant that will grow (`ShapeSpec`, `LightSpec`, `PatchOp`, `Geometry3D`, `Material3D`,
-  `Scene3DBackground`, `Light3DType`, `DocumentError`), and every public struct in `scene3d` and
-  `scene3d::document` (including `Scene3D`, `Node3D`, `Transform3D`, the camera, light, material
-  and instancing types, the document, report and resolved types). Add constructors.
-  `ResolvedNode.mesh: Arc<Mesh3D>` becomes `geometry: Geometry3D`, so later mesh types do not
-  break it.
-- `non_exhaustive` does not allow changing a field's type, so M0 also makes `FrameSpec.view` and
-  `NodeSpec.material` optional, with today's defaults applied at resolve time. An omitted view
-  can then give way to azimuth and elevation (A1), and an omitted material on a glTF node can
-  keep the file's materials (P3).
-- `render_scene3d_software` returns `()`. M0 adds a fallible `try_render_scene3d_software` that
-  the backends use; on invalid input the old function draws nothing and logs.
-- `SceneNode` and `Mesh3D` fields do not change.
-- Run `cargo semver-checks` with `--release-type minor` to list the breaks it detects, compare
-  them with the declared list, and review by hand what it cannot detect (changed field and
-  parameter types, for example). Releases 1.2.0 to 1.3.0 will still report a v2 document with
-  new fields as `parse`.
-
-## 13. Milestones
-
-Recommended order: **M0, M1a, M1b, M2, A1, P1, P2a, A2, P2b, A3, A4, A5, P3, A6**. Each is
-shippable on its own and runs L0 and L1. Each has its own committed fixtures; later features are
-never needed to pass an earlier milestone.
-
-| Id | Size | Delivers | Acceptance |
-|---|---|---|---|
-| **M0** Release window and input safety | S | Section 12 M0; version read before parse; validated face indices and glTF ranges | An out-of-range index panics on `main` and returns an error from the fallible entry point; malformed glTF built in code returns errors; a v2 document says `unsupported_version`; the semver list matches the declared list; no pixel change |
-| **M1a** Correct visibility | M | `TriMesh`, clipping, depth, coverage, `Unlit` unlit, no outlines, unsupported geometry draws nothing and warns; `libm` tessellators; GPU painter path removed, 3D becomes a CPU island, with its conformance fixture, the backends doc and `CHANGELOG` updated | Fail on `main`, pass here: a 20 m floor crossing the near plane draws; a cup at the back of a table and a ball on a floor are visible; unlit red is (255,0,0); nothing outside the node rectangle; small triangles keep their normal; ray-caster agreement; before and after images approved |
-| **M1b** Tiled reference renderer | M | MSAA, tiles, translucency, existing material and camera variants | Masked layer with 3D matches on CPU and GPU; thread and tile invariance; equal hashes on three OSes; wasm32 and 1.92 build; benchmarks at 720p to 8K before and after |
-| **M2** Honest facts and eyes | M | Probe facts in `inspect`, floating-node and plane-crossing overlap facts, dropped glTF parts reported; CLI `check`, `preview`, `schema`; launchable MCP with preview; full CSS colour names | The probe's simple document becomes a PNG through CLI and MCP with no Rust; preview equals the reference frame; visible fraction within 0.03 of the ray caster; half-sunk ball reported; summary under 4 KB for the 688-node scene; schema rejects typo fixtures; baseline numbers committed |
-| **A1** Shots and video | M | v2, shots, azimuth and elevation, orbit, `sample(t)`, document emitter, MP4 from CLI and MCP, strip preview; turntable rotates the scene, not each node | An orbit renders to MP4 with the built-in encoder; frame n alone equals frame n in sequence; same camera at 24/30/60 fps; targets stay in frame; bad output paths refused; v1 camera unchanged |
-| **P1** GPU pass | M | The `plain` look on wgpu | 3D conformance fixture Native on lavapipe, WARP and Metal within the ADR tolerance; `--strict-gpu` renders 3D; render, readback and encode times at 1080p, 4K and 8K on a named adapter |
-| **P2a** Studio shading, both backends | L | Linear light, GGX, environment, tone mapping, presets, edges | `metallic` and `roughness` change pixels; furnace bound; per-term CPU/GPU fixtures; maintainer approves a contact sheet of six scenes |
-| **A2** Actions | M | `move` (to `{on}`, `{next_to}`, coordinates; `auto`, `straight`, `lift`), `turn`, `scale`, `fade`, `enter`, `exit`; timing; riders; anchors; `look_at` | Section 8.1 without `expect` renders; hand-computed poses per verb; the carry never overlaps the vase; a 0.1 s pass-through fixture is detected; a blocked-above fixture fails with `path_blocked`; cycle, unknown id, write conflict and overlong timeline give distinct errors |
-| **P2b** Shadows, both backends | M | Key shadow, ground catcher, contact shadow | Sphere shadow matches the analytic footprint; decoded H.264 gradient checked for banding. If objects still look unattached, add analytic sphere and box occlusion |
-| **A3** Math as input | M | Expressions, `params`, `height`, `surface`, `curve`, `arrow`, `axes`, `repeat`, `draw`, `param`, `parent`, `at`, `ground`, `move` to `{at}` and `along` | A committed variant of section 8.2 without `overlays` and `expect` renders; vertices and normals match closed forms; non-finite and over-limit inputs give typed errors; parser fuzzed; a tiled floor is one node |
-| **A4** Labels and composition | M | Text and math overlays, Rhai `scene3d` | Seeded test: every label overlap or exit from the frame is either avoided or reported; one offset per shot; a missing glyph is an error; compile runs once for N frames |
-| **A5** Verdicts | M | `expect`, the derived checks of section 8.3, diagnostic diffs | Sections 8.1 and 8.2 render with zero diagnostics; a defect corpus with one positive and one negative fixture per code; no false alarms on the clean set; equal reports on three OSes |
-| **P3** Real assets | M | glTF node transforms, all primitives, factor materials, authored normals; no textures | A GLB built in code with a hierarchy and two materials renders with correct bounds; interleaved buffers read correctly |
-| **A6** Verified fixes | S | The fix policy; built only if section 15 passes | Every fix clears its diagnostic, adds no error and touches no authored field; search order and cost cap fixed |
-
-## 14. Risks
-
-- #193 names #194 and #198 as the critical path; this spends effort on #249 and #200 first.
-- Missing the major-release window freezes the 3D types until another major.
-- Between M1a and P1, GPU renders draw 3D as a CPU island. That reverses, for a while, recent
-  work that removed CPU fallbacks. The path removed draws wrong pictures and is unreleased.
-- Pixels change for every `Scene3D` user in M1a.
-- The CPU cost of 4x sampling and shadows at 4K and 8K is unknown.
-- GPU parity at silhouettes and coplanar faces needs stated tolerances.
-- An `ok` verdict covers only what was checked. Reports say so, and preview stays in the loop.
-- Bounding-box overlap checks raise false alarms for rings, rotated and concave shapes;
-  diagnostics say when they are bounds only.
-- The expression grammar can creep toward a scripting language; ADR 0010 closes it.
-- Visual quality has no independent reference; the gate is human judgement.
-- The total is large. M0 to A1 already deliver correct pictures, honest facts and video.
-
-## 15. Measurement plan
-
-The agent benefit is a hypothesis (#249).
-
-- At least 20 prompts, frozen before A1 starts: relational animation, camera, look and
-  formulas, with a held-out set, some written by someone outside the implementation.
-- Arms: A screen-space Rhai; B document plus previews; C plus pass/fail only; D plus
-  diagnostics; E plus verified fixes; X what agents already write well (Manim CE for formula
-  prompts, three.js for the rest), run outside the repository.
-- At least 5 trials per prompt and arm, at most 4 revisions, pinned model ids.
-- All arms are graded by a blind human against one written checklist. For document arms a
-  separate script (per-frame transforms plus ray-cast visibility) is a second measure; it must
-  catch injected defects and never uses the engine's checker.
-- Report: pass at first try and within 4 revisions, revisions and tokens (images included) to
-  pass, invalid-document rate, false `ok` and false alarm rates, blind visual preference kept
-  separate from correctness, with confidence intervals.
-- Gate, fixed before running, on arm D: keep investing in checks, and build A6, only if D beats
-  both B and C by 15 points of pass rate, or cuts median tokens-to-pass by 30% with a pass rate
-  no more than 5 points lower, and has a false `ok` rate under 5%. E is measured after A6. If X
-  beats the document arms, publish that and reconsider the format.
-- The evaluation is its own track: it gates A6 and any claim of an agent benefit, not the
-  milestones. Prompts are frozen before A1 starts; baselines (A, B, X) run once M2 exists.
-  M2 itself commits only performance, report-size and ray-caster baselines.
-
-Performance: criterion benches and 3D scenes in `gpu_profile` from M1a; deterministic counters
-(instructions, peak memory, CPU islands) gated by `scripts/ci/check_perf_budget.py`; A/B on one
-machine with spread; frame-parallel video memory at 4K and 8K; GPU numbers from hardware adapters
-only. Budgets are set from recorded baselines.
-
-## 16. Postponed
-
-Depth of field and motion blur (deterministic accumulation, after P2). Cube-map image-based
-lighting, textures, UVs, normal maps, order-independent transparency, screen-space or
-ray-traced occlusion. `align` and `distribute` (`repeat` covers regular layouts). Object-ID mask
-output. Surface-to-surface morphing beyond animated params. Transitions other than cuts, audio
-sync, springs and physics, rigging and IK. Lathe, extrusion and 3D text. A project-file 3D clip,
-Python builders, USD, OTIO and glTF export.
-
-## 17. Open decisions for the maintainer
-
-Each has a default that the plan above assumes.
-
-1. **What "math-heavy" means.** Default: spatial and camera math that agents should not compute,
-   with formula visualisation second. If it mainly means mathematical visualisation, A3 and A4
-   move ahead of A2 and the benchmark prompts change.
-2. **Order against #193.** Default: this goes ahead of #194 and #198.
-3. **What gates the next major release.** Default: M0 and M1a.
-4. **How users get the MCP server.** Default: publish `rust-motion-mcp` (added to
-   `.github/release-crates.txt` before the CLI) and add `rust-motion mcp`. The alternative is a
-   binary built from source only.
-5. **Budget for the LLM evaluation.** Default: not funded until you say so. Without it there is
-   no go/no-go for A6 and no claim of an agent benefit; the other milestones do not depend on it.
-
-## 18. Calls made without asking
-
-- `plain` stays the default look; `studio` is opt-in, so no document changes pixels later.
-- Version 2 grows additively and rejects unknown fields by name.
-- World axes for directions; camera-relative facts in reports.
-- A closed expression grammar instead of embedding Rhai.
-- The legacy screen-space 3D functions are left alone.
-- The GPU pass comes before the studio look, so shading is ported term by term.
+**Characters** have two routes. The grammar carries quality: proportions are compiler constants,
+each field has its own random stream, and new fields (`fin` ears, `holds`, `topper`, `badge`,
+`display`) are never drawn from a seed, so existing seeds do not change. It gains the body plans
+`robot` and `cloud` and the parts `helmet`, `armour`, `shield` and `sword`. The composed route
+(shapes, relations, `blend`) covers the rest; its report says `composed`, and **no quality is
+claimed for it**. Whether fixed body plans satisfy maintainer decision 6 is open decision 10.
+
+**SVG lift** reports every ignored item and never drops one silently. The repository's
+`assets/logo.svg` has no `wordmark` or `ring` ids, hence the fixture. Paths resolve from the
+document's directory, which is the sandbox root.
+
+## 10. Milestones
+
+Sizes are judgement, not measurement: S under 1k changed lines with tests, M 1-3k, L 3-8k. Each
+milestone is shippable, runs L0 and L1, adds micro-benchmarks for new hot paths, updates
+`CHANGELOG.md`, adds its words to `catalog`, gives each new diagnostic code a positive and a
+negative fixture, and records time per frame (machine, load, settings) for its documents.
+
+**Stop points (a human decides; work does not continue past them on a guess):** approval of this
+design; reference stills and durable storage before M1; the look approval of M1, M5, M7, M9a,
+M10; a preview above 10 s at M3; the 512 spp denoise comparison at M3; the grammar path-trace
+review at M5; the noise clips at M6; the five requests at M9b; the eye and landform reference
+before M10; painter removal at M11.
+
+**M1. First light: inflated hearts from a document, through the CLI, CPU only (L).** Needs the
+references confirmed and copied out of `$S`. New crate; opaque and coat integrator, softboxes
+(some reflection-only), thin lens; inflate and the heart outline; `flat` ground with shadows;
+`tile` brick with bleed; `flat_lay`, tilt, long lens; develop with exposure, bloom, tone map,
+saturation, vignette; the minimal parser (the M1 words of `vocabulary.md`); `check`, `render`.
+No denoiser.
+- `scene3d render examples/3d/hearts.json` writes 1080x1350 at 512 spp; a test asserts the
+  document has no position, rotation or path key. Approved against `814aab7d`. This approval is
+  final: a later change that moves the hearts golden says so in its pull request.
+- Same bytes for 1 and 8 threads and two band heights; the golden matches on three OSes.
+- Furnace (Lambertian, GGX, coat), occluder, rectangle-light and ray-caster checks pass.
+- Unknown words and over-limit inputs give typed errors; property tests find no panic.
+
+**M2. Release window and input safety (S).** Needed by M3, which adds a `SceneNode` variant.
+- The break list of section 7.7, and nothing else, in `cargo semver-checks`.
+- `try_render_scene3d_software` returns a typed error for an out-of-range face index (panics
+  today); a newer document says `unsupported_version` (says `parse` today).
+- glTF: an external URI outside the document directory, an oversized buffer, a non-finite vertex,
+  an out-of-range index or too many triangles each give a typed error; the loader is fuzzed.
+- Benchmark scenes `grid_688` and `sphere_field` (1920x1080) committed with current timings.
+- `wgpu` in workspace dependencies; MSRV checked in CI or the claim removed.
+
+**M3. GPU twin, preview and the timeline node (L).** Needs M1, M2. `Render3D`, service, both
+backends, ADR 0010, denoiser, `preview`, host settings and report, Rust builders, Rhai
+`scene3d(document, x, y, w, h)` (the `t` argument arrives with timelines at M6).
+- Kernel differentials pass; image gates go from report-only to blocking in the closing PR.
+- `--strict-gpu` renders the node with no CPU island.
+- A Rhai composition places the hearts inside 2D layers on both backends; `rust-motion render` of
+  it without an explicit `gpu`, `metal` or `native` backend behaves as open decision 7 says, tested.
+- Denoiser: golden on fixed buffers, identity at zero variance, thread-independent; `develop` and
+  denoiser CPU/GPU comparisons pass.
+- Preview gate: `hearts.json` at 540x675 (0.5 scale), 32 spp, denoised, Apple M4 Pro Metal, load
+  below 2, median of five runs at most 10 s (p; the toys prototype needed 18 s for a 1080x1350,
+  64 spp preview on a loaded machine).
+- 512 spp raw and denoised compared by eye and recorded.
+
+**M4. Words to layout, with facts (L).** Needs M3. Primitives (revolve meshes for cylinder and
+hollow cone), placement, pointing, groups, `extent`, camera words, `sweep` and `none`, look
+`studio` at fixed exposure, the three queries, M4 diagnostics, `expect`, patches, `sketch`,
+`explain`, `catalog`, `schema`, ADR 0011 (document format).
+- The grouping document renders. Desk lamp: rod tips within 1 mm of their joins; the shade's mouth
+  axis within 1 degree of the authored direction.
+- Probe visible fraction within 0.03 of a 4x supersampled brute-force caster; contact within
+  max(0.5 mm, 1% of the smaller extent) of all-pairs brute force.
+- `catalog` and the schema come from the parser's own tables; typo fixtures are rejected.
+- `check --summary` is at most 4096 bytes for a 500-node document.
+
+**M5. Opaque art and basic glass (L).** Needs M4. SDF blend groups and modifiers on both devices,
+lathe, quilling ribbon, tube, coil, flowers, swirl candy; paint and patterns; every arrangement
+except `float`; `sheet`, `pin`; smooth dielectric transmission with Beer-Lambert and homogeneous
+emission, the overlap priority rule, straight-line transparent shadows (the cluster's jelly blocks
+need these); materials `paper chrome pearl glass jelly lamp`; looks `paper_craft`, `toy_pastel`.
+- The quilling and cluster documents are approved against `ca72dad4` and `4df6da87`.
+- Arrangements are identical across runs and OSes; a node added elsewhere does not change another
+  node's seeded colours; `arrange_incomplete` fires when a pack cannot be filled.
+- Nested-sphere and overlapping-sphere refraction fixtures match closed forms; glass furnace.
+- CPU/GPU gates pass for blend groups. If they cannot on lavapipe and Metal, or a 1080x1350 512 spp
+  cluster frame takes over 10 minutes on the M4 Pro GPU (p), blend groups are polygonised in
+  `prepare`; the IR does not change.
+- Six grammar seeds, converted by a throwaway tool, are path traced and reviewed before M9a
+  starts (open decision 10).
+
+**M6. Motion and film output (L).** Needs M4. Shots, camera moves, transform verbs, riders, loops,
+motion blur, MP4 with the built-in encoder, `--estimate`, `--resume`, the layer cache, `--strip`,
+`scene3d(..., t)`.
+- Frame n alone equals frame n in sequence; frame N of a loop equals frame 0's scene.
+- A static scene with fixed noise gives identical frames and one trace with `--resume`; an
+  interrupted render resumes without retracing finished layers (counted, not timed).
+- `--estimate` is within 30% of the measured time of a hearts camera move (p).
+- Two clips of one moving scene, fixed and animated noise, are watched and the default recorded.
+
+**M7. Glass and jelly (L).** Needs M5, M6 and the ADR 0010 amendment. Thin film, dispersion,
+heterogeneous media and particles, mould and the glass shapes, `float`, the warp verbs, `springy`,
+surface emission, `halo`, floor light exclusion, glints; looks `jelly_night`, `crystal_night`.
+- Snell, Fresnel, Beer-Lambert and prism-deviation closed forms pass; GPU gates pass for the new
+  kernels; a zero-amplitude warp equals no warp and the inverse warp round-trips within 1e-6.
+- The jelly still and loop and the glass document are approved against `02ae9c1f` and `85ff0098`,
+  allowing only the declared stylisations of section 7.3 (open decision 11).
+
+**M8. SVG lift and extrusion (M).** Needs M5, M6. `lift`, `extrude`, `svg`, text outlines.
+- The logo document renders; meshes are watertight (every edge shared by two triangles of
+  opposite orientation); front faces projected along the depth axis cover the visible outline
+  area within 0.5%; rasters and external references are rejected with their codes.
+- The determinism fixtures of section 8 are golden; a fuzz target covers lifting; every ignored
+  element appears in the report.
+
+**M9a. Character grammar (L).** Needs M5, M6 and the review at M5. The five existing body plans,
+relief, poses and rebuild verbs, fin, topper, badge, swirl candy, `face_hidden`, fit rules,
+`toy_dusk`, string lights, the kitten and monster documents.
+- Per PR, 8 seeds x 8 poses, probe and contact at 120x150; weekly, 200 seeds x every pose:
+  accessory penetration at most 1% of character height outside declared seats, face visible at
+  least 0.95; the same document gives the same character on three OSes.
+- The character document is approved against `97295cb7`; a 24-seed sheet at final quality against
+  `5a3a5483` (a ray-marched sheet: expect lighting differences).
+
+**M9b. Robots, clouds, armour (M).** Needs M9a. `robot`, `cloud`, `display`, `helmet`, `armour`,
+`shield`, `sword`. None of these has a prototype.
+- The maintainer accepts that each of the five request documents shows what was asked.
+- The 24 M9a seed goldens are unchanged.
+
+**M10. Layered collage (L).** Needs M6 and M8. **Entry gate:** a spike of the `eye` generator and a
+parameterised `landform` produces a new reference still with the eye of maintainer decision 3b, approved
+first; generator quality is unproven. Then `layers`, `Artwork`, generators, parallax,
+`vintage_print`, `flow wind drift`.
+- The collage document renders on both backends with no `shader()` and no placeholder; art
+  kernels differ by RMSE at most 0.5, at most 0.5% of pixels by more than 2 (p); offsets increase
+  from `backdrop` to `front` under a camera move; approved against the new still (and `364f2681`
+  for sky, landform, meadow and grade).
+
+**M11. Legacy `Scene3D`, MCP, evaluation (M).** The adapter needs M3 and may ship right after it;
+the MCP tools and the evaluation need M8.
+- Regression tests that fail today pass: a 20 m floor crossing the near plane draws; a cup at the
+  back of a table is visible; unlit red is (255,0,0); nothing draws outside the node.
+- Painter paths are removed only after `grid_688` and `sphere_field` are compared with the M2
+  numbers and accepted.
+- `rust-motion mcp` launches and serves check and preview; one trial of each evaluation arm runs
+  end to end and records every metric of section 12.
+
+## 11. Risks
+
+- **Vocabulary coverage is unproven.** It comes from about seven pictures and five character
+  requests. A request outside it fails. Add a word only with a golden image.
+- **Quality may drop on generalising.** The spikes are tuned per scene. Approval at each look
+  milestone is the only gate. Characters have no path-traced evidence yet; the collage generators
+  and the eye have none at all.
+- **Video is long** (section 12): an SDF character clip is hours on the GPU and days on the CPU.
+  CPU character finals are **not usable** until bounds culling or polygonising is measured.
+- CPU/GPU agreement is unmeasured for meshes, dispersion, thin film, deep glass, other vendors.
+- CPU bit-exactness is unverified on any second OS or CPU.
+- No caustic sampling: glass and jelly on a floor may look wrong or stay noisy.
+- Fixed noise may look like a dirty window on moving objects; animated noise may boil.
+- Delta tracking may cost too much; ray marching a medium is biased.
+- Twelve milestones are a large programme, ahead of #193's critical path (#194, #198).
+- Publishing 2.0.0 without the break list freezes `SceneNode` until 3.0.0.
+- The evidence and the character generator live only in temporary storage.
+
+## 12. Measurement plan
+
+**Performance.** Fixed document set (the acceptance documents); preview and final at 1080x1350,
+final at 4K once; CPU and hardware GPU separately; at least five runs with spread, machine and
+load stated; peak memory and deterministic counters in `scripts/ci/check_perf_budget.py`;
+criterion for BVH build, intersection, inflation, shading, denoise. Budgets come from recorded
+baselines; optimisation claims need before and after.
+
+Current estimates per 1080x1350 frame at 512 spp, to be replaced by measurement:
+
+| Content | GPU | 300 frames GPU | CPU | 300 frames CPU | Basis |
+|---|---|---|---|---|---|
+| Mesh stills (hearts, quilling) | 33-47 s | 2.8-3.9 h | 110-160 s | 9-13 h | reported stills (512-1024 spp) |
+| Jelly loop (SDF mould) | about 24 s | about 2 h | not measured | - | calc: 8 x 3.0 s at 540x675, 256 spp |
+| SDF character loop | about 114 s | about 9.5 h | about 30 min | about 150 h | calc: 8 x 14.2 s; CPU from a naive 51-primitive probe at 0.03 M samples per core-second on 14 cores |
+
+`render --estimate` prints the figure before a long run.
+
+**Look.** At each look milestone, the maintainer judges the render beside its reference still and
+the quality bar. Once, after M7, two or three scenes are rebuilt in Blender Cycles outside the
+repository to expose systematic errors and look gaps; it is not an oracle.
+
+**Characters.** Blind preference between grammar, composed and agent-written raw primitives, with
+a separate question "does it show what was asked". The prepared blind set has no scores yet.
+
+**Agent benefit (a hypothesis).** At least 20 frozen prompts that the earlier test could not
+reach (shapes, grouping, pointing, SVG, motion), some written by outsiders. Arms: A screen-space
+Rhai or SVG; B v2 without previews; C with previews; D with previews and diagnostics; X what
+agents already write well (Blender Python or three.js), run outside the repository. At least 5
+trials per cell, 4 revisions, pinned models, blind human grading. Report pass rate at first try
+and within 4, tokens to pass, invalid documents, false `ok` and false alarms, hand-computed
+numbers authored, and visual preference, with confidence intervals. Claim a benefit only if D
+beats A and X by 15 points of pass rate, or cuts median tokens to pass by 30% without losing more
+than 5 points; thresholds are fixed before running.
+
+## 13. Conflicts between the inputs and the side taken
+
+Inputs: `$S/design2/{integration,oracle,authoring}.md` and the previous design.
+
+| Conflict | Taken |
+|---|---|
+| Integration: GPU compared statistically. Oracle: per pixel with a shared sequence | Oracle (measured) |
+| Integration: dispatch size adapts to time. Oracle: batch size changes pixels | Both: samples per dispatch fixed, band height adapts |
+| Integration: adaptive finals. Oracle: no pixel-dependent stopping | Oracle; fixed counts first |
+| Integration: fixed noise by default. Oracle: animated for finals | Integration until clips are watched at M6: static regions stay identical, preview predicts the final, static layers cache. Against it: Cycles recommends animated seeds for animation |
+| Integration: missing GPU features never become a CPU island. Oracle: fall back, fail under strict | Oracle, with the reason reported |
+| Integration: denoise by look. Oracle: off at 1024 spp and above | Off for finals by default; on for preview |
+| Authoring: MCP runs final renders as jobs. Integration: MCP returns the CLI command | Integration first |
+| Authoring needs patterns, decals and art layers that integration lacks | Added |
+| Authoring: meter exposure per shot | Removed; rigs are scale independent, exposure is fixed |
+| Previous design: rasterizer, path tracing and extrusion postponed; formulas as a goal | Replaced (maintainer decisions 1, 3, 7) |
+
+Kept from the previous design: the defect list, relations, timing rules, version read before
+parse, typed errors, patches, diagnostics from the renderer's own code, the verified-fix policy,
+input validation first (all written out in `vocabulary.md`).
+
+## 14. Open decisions for the maintainer, with defaults
+
+1. **Approve this design and `vocabulary.md`.** Default: not approved; nothing is built.
+2. **Does the break list of section 7.7 go into 2.0.0 before it is published?** Default: yes, as
+   its own small change, so M3 can add its node in a 2.x release. If 2.0.0 is published first, M2
+   gates 3.0.0.
+3. **Order against #193.** Default: ahead of #194 and #198.
+4. **Reference stills** are the `render-spike` finals of section 3.2; `polish` variants are not.
+   Default: yes.
+5. **Durable storage** for prototype sources and stills. Default: a never-merged branch
+   `archive/3d-art-prototypes` holding the trees of `references.sha256`, pushed before M1.
+6. **Licences** (section 7.8). Default: reimplement listing-derived functions, ship notices.
+7. **`render` with 3D layers and no explicit `gpu`, `metal` or `native` backend.** Default: refuse with exit 2;
+   the alternative is to choose the GPU and say so.
+8. **Metre sizes and `attach.at` fractions** in documents. Default: keep; they size and relate,
+   they do not position primitives.
+9. **`Scene3D` pixels change** under the adapter. Default: accept, stated in the changelog.
+10. **Does quality for fixed body plans satisfy maintainer decision 6,** with none claimed for composed
+    characters? Default: yes.
+11. **Jelly look:** accept the declared floor light exclusion, halo and cherry emission (see
+    `spike/out/compare_jelly.png`), or lower M7 to the boosts-removed image. Default: accept.
+12. **Noise for finals.** Default: fixed; decided by watching at M6.
+13. **Pixel differences across GPU vendors** in finals. Default: acceptable within ADR 0010.
+14. **Glass refracting 2D layers beneath.** Default: not in the first release.
+15. **Version 1 glTF against maintainer decision 4.** Default: kept for version 1 only.
+16. **Publish `rust-motion-mcp`** and add `rust-motion mcp` at M11. Default: yes.
+17. **Agent evaluation budget.** Default: not funded; no benefit claim without it.
+18. **MSRV 1.92.** Default: keep the claim and check it in CI.
+
+## 15. Calls made without asking
+
+- One new crate below `rasterizer`; documents, grammar and art generators stay above it.
+- Version 2 is redefined; the earlier version 2 proposal was never built.
+- Basic transmission moved to M5; no translucency term; no exposure metering; `studio` in M4.
+- M1 renders undenoised; bloom, `tile` and the flat-lay camera are M1 work.
+- Deformation is one warp plus per-frame rebuild; `unfurl`, the `moth` body plan and `wings` are
+  dropped (no quality-bar subject or request needs them). The collage keeps its eye.
+- The adapter runs on both devices and therefore follows M3.
+- No mesh in the serialisable IR; engine shapes are parametric.
+- Non-physical prototype boosts and the hearts glow are not ported.
+- Test sizes, thresholds, verb amplitudes and other values marked (p) are proposals.
+- Missing GPU features fall back to the CPU, reported.
