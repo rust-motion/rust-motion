@@ -290,12 +290,13 @@ fn draw_triangle(vertices: [Vec3; 3], material: Material3D, width: u32, height: 
 #[test]
 fn a_face_that_reaches_far_off_the_picture_is_drawn() {
     // tiny-skia panics on the uncut path. In a release build the unwinding panics again, which
-    // ends the process.
+    // ends the process. Keep the far corner below the extent where `mesh_data::build`'s
+    // `extent * 1e-5` weld tolerance would merge the two near corners (3.9 units apart).
     let pixmap = draw_triangle(
         [
             Vec3::new(-2.2, -1.0, 2.2),
             Vec3::new(-1.0, 2.0, 0.0),
-            Vec3::new(2.0, 8_000_000.0, 1.0),
+            Vec3::new(2.0, 200_000.0, 1.0),
         ],
         Material3D::pbr(Color::WHITE, 0.0, 0.5),
         640,
