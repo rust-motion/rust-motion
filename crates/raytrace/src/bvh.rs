@@ -53,6 +53,7 @@ pub struct Bvh {
 const BINS: usize = 16;
 
 impl Bvh {
+    #[cfg(feature = "gpu")]
     pub(crate) fn nodes(&self) -> &[Node] {
         &self.nodes
     }

@@ -119,7 +119,7 @@ impl Neg for V3 {
 }
 
 /// Affine transform: `p' = m * p + t`, with `m` stored as three columns.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Affine {
     pub c0: V3,
     pub c1: V3,

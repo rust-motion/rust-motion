@@ -53,6 +53,18 @@ binaries):
 | `hearts` (35 instances) | 245,488 | 123.7 s | 52.3 s (2.37×) | **7.74 s (15.98×)** |
 | `quill` (1 instance) | 600,778 | 121.7 s | 28.3 s (4.30×) | **7.40 s (16.45×)** |
 
+With persistent BLAS/TLAS caching (`MetalRtSession::render_scene_cached` driven by
+`SceneDepsGraph`), camera-only animation frames skip vertex packing, material uploads and
+acceleration-structure rebuilds completely: a 10-frame `hearts` orbit at 540×676, 32 spp renders
+in **2.98 s** (`0.30 s / frame`, +0.17 s H.264 MP4 encode) on Apple M4 Pro.
+
+Scene evaluation foundation (`rust_motion_raytrace::depsgraph`, `rust_motion_raytrace::eval`):
+- `SceneDepsGraph` classifies changes into `DirtyFlags` (`CAMERA`, `MATERIALS`, `TRANSFORMS`,
+  `GEOMETRY`, `LIGHTS`) so renderers only rebuild what actually changed.
+- `compile_timeline_frame` compiles `ActionVerb` intents into per-target `EvaluatedFrame` node
+  transforms (`translation`, `rotation_xyz_rad`, `scale`) and rejects unknown targets explicitly;
+  `EvaluatedSceneIr` defines the backend-neutral frame snapshot bridging ADR 0013 and ADR 0014.
+
 ```bash
 # Apple Silicon native hardware ray tracing (requires --features "gpu metal")
 cargo run -p rust-motion-cli --features "gpu metal" -- scene3d render --preset quill \

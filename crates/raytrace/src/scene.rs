@@ -199,6 +199,7 @@ impl Mesh {
 
 pub(crate) struct Instance {
     pub mesh: usize,
+    pub name: String,
     pub to_world: Affine,
     pub to_object: Affine,
     pub materials: Vec<Material>,
@@ -395,8 +396,19 @@ impl SceneBuilder {
         self.meshes.len() - 1
     }
     pub fn instance(&mut self, mesh: usize, to_world: Affine, materials: Vec<Material>) {
+        let name = format!("instance_{}", self.instances.len());
+        self.instance_named(name, mesh, to_world, materials);
+    }
+    pub fn instance_named(
+        &mut self,
+        name: impl Into<String>,
+        mesh: usize,
+        to_world: Affine,
+        materials: Vec<Material>,
+    ) {
         self.instances.push(Instance {
             mesh,
+            name: name.into(),
             to_world,
             to_object: to_world.inverse(),
             materials,
@@ -436,6 +448,62 @@ impl Scene {
 
     pub fn unique_triangles(&self) -> usize {
         self.meshes.iter().map(Mesh::triangle_count).sum()
+    }
+
+    /// Returns the stable name of each instance in order.
+    pub fn instance_names(&self) -> Vec<&str> {
+        self.instances.iter().map(|i| i.name.as_str()).collect()
+    }
+
+    /// Returns the current world transform of instance `index`.
+    pub fn instance_transform(&self, index: usize) -> Option<Affine> {
+        self.instances.get(index).map(|i| i.to_world)
+    }
+
+    /// Updates an instance's world transform and rebuilds the lightweight TLAS (BLAS untouched).
+    pub fn set_instance_transform(&mut self, index: usize, to_world: Affine) {
+        if let Some(inst) = self.instances.get_mut(index) {
+            inst.to_world = to_world;
+            inst.to_object = to_world.inverse();
+            self.rebuild_tlas();
+        }
+    }
+
+    /// Updates all instance transforms from a slice of `(index, Affine)` pairs and rebuilds the
+    /// TLAS once.
+    pub fn set_instance_transforms(&mut self, updates: &[(usize, Affine)]) {
+        let mut changed = false;
+        for &(index, to_world) in updates {
+            if let Some(inst) = self.instances.get_mut(index) {
+                inst.to_world = to_world;
+                inst.to_object = to_world.inverse();
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_tlas();
+        }
+    }
+
+    /// Rebuilds the top-level BVH from current instance transforms (leaves mesh BLAS intact).
+    pub fn rebuild_tlas(&mut self) {
+        let boxes: Vec<Aabb> = self
+            .instances
+            .iter()
+            .map(|i| {
+                let b = self.meshes[i.mesh].bounds;
+                let mut w = Aabb::EMPTY;
+                for k in 0..8 {
+                    w.grow(i.to_world.point(v3(
+                        if k & 1 == 0 { b.min.x } else { b.max.x },
+                        if k & 2 == 0 { b.min.y } else { b.max.y },
+                        if k & 4 == 0 { b.min.z } else { b.max.z },
+                    )));
+                }
+                w
+            })
+            .collect();
+        self.tlas = Bvh::build(&boxes, 2);
     }
 
     pub fn intersect(&self, o: V3, d: V3) -> Option<Hit> {

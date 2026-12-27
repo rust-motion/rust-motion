@@ -70,3 +70,67 @@ fn metal_rt_backend_reports_available_and_matches_cpu_oracle() {
         assert_eq!(rt_dn.rgb.len(), set.width * set.height * 3);
     }
 }
+
+#[test]
+fn metal_rt_persistent_cache_reuses_blas_and_tlas_across_frames() {
+    let mut session = match MetalRtSession::new() {
+        Ok(s) => s,
+        Err(GpuError::NoAdapter | GpuError::Unsupported(_)) => return,
+        Err(e) => panic!("failed to init MetalRtSession: {e}"),
+    };
+    let mut art = art::hearts();
+    let set = Settings {
+        width: 64,
+        height: 80,
+        spp: 16,
+        noise: 0.0,
+        depth: 4,
+        seed: art.seed,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+
+    // Frame 0: initial build (1 BLAS, 1 TLAS, 1 material upload).
+    let _f0 = session.render_scene_cached(&art.scene, &art.camera, &set, &art.grade, false);
+    assert_eq!(session.stats().blas_rebuilds, 1);
+    assert_eq!(session.stats().tlas_rebuilds, 1);
+    assert_eq!(session.stats().material_uploads, 1);
+
+    // Frames 1 & 2: camera-only orbit -> ZERO BLAS/TLAS rebuilds, ZERO material uploads!
+    let mut cam1 = art.camera;
+    cam1.eye.x += 0.8;
+    let _f1 = session.render_scene_cached(&art.scene, &cam1, &set, &art.grade, false);
+    cam1.eye.x += 0.8;
+    let _f2 = session.render_scene_cached(&art.scene, &cam1, &set, &art.grade, false);
+    assert_eq!(session.stats().blas_rebuilds, 1);
+    assert_eq!(session.stats().tlas_rebuilds, 1);
+    assert_eq!(session.stats().material_uploads, 1);
+    assert_eq!(session.stats().camera_only_reuses, 2);
+
+    // Frame 3: material edit -> uploads materials only, BLAS & TLAS untouched.
+    let mut mat_scene = art::hearts().scene;
+    let orig_t = mat_scene.instance_transform(0).unwrap();
+    mat_scene.set_instance_transform(
+        0,
+        rust_motion_raytrace::Affine::srt(
+            1.2,
+            0.0,
+            0.25,
+            0.0,
+            orig_t.t + rust_motion_raytrace::v3(0.4, 0.0, 0.0),
+        ),
+    );
+    let _f3 = session.render_scene_cached(&mat_scene, &art.camera, &set, &art.grade, false);
+    assert_eq!(
+        session.stats().blas_rebuilds,
+        1,
+        "transform-only must keep BLAS resident"
+    );
+    assert_eq!(
+        session.stats().tlas_rebuilds,
+        2,
+        "transform-only must rebuild TLAS"
+    );
+
+    art.camera.eye.x += 0.1;
+}

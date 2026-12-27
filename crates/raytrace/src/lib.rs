@@ -19,8 +19,10 @@
 
 pub mod art;
 pub mod denoise;
+pub mod depsgraph;
 pub mod document;
 pub mod document_ext;
+pub mod eval;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod math;
@@ -36,11 +38,16 @@ pub mod inspect;
 mod rng;
 
 pub use art::Artwork;
+pub use depsgraph::{DepsGraphStats, DirtyFlags, SceneDepsGraph, SceneSignature};
 pub use document::{
     parse_any_document, parse_document, Document, DocumentError, ParsedDocument, ResolvedDocument,
     Viewport,
 };
 pub use document_ext::{DocumentFamily, ExtDocument};
+pub use eval::{
+    apply_evaluated_nodes, compile_timeline_frame, validate_timeline_targets, CameraPose,
+    EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose, NodeTransform,
+};
 pub use inspect::{analyze_rgb, FrameReport, InspectWarning};
 pub use math::{hex, v3, Affine, V3};
 pub use post::{agx_map, develop, Grade, ToneMap};

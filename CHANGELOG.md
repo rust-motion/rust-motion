@@ -166,6 +166,16 @@
     on the CPU path tracer; added overlap relaxation to `glass` `float` layout, outer-rim
     clearance for `cluster` `loose` accent pieces, unified hero-only motion for `creature` (keeps
     floor props grounded), and automatic even-dimension rounding for tier-scaled MP4 renders.
+  - Added persistent BLAS/TLAS caching to `MetalRtSession::render_scene_cached` driven by a new
+    `rust-motion-raytrace::depsgraph` (`SceneDepsGraph`, `DirtyFlags`, `SceneSignature`): camera-only
+    frames reuse geometry, material, BLAS and TLAS buffers verbatim; material-only edits upload
+    only the material buffer; transform-only edits rebuild only the TLAS (BLAS stays resident).
+    Measured 10-frame `hearts` orbit (540×676, 32 spp) on Apple M4 Pro: 2.98 s render (0.30 s/frame)
+    + 0.17 s H.264 MP4 encode.
+  - Added `rust-motion-raytrace::eval` (`EvaluatedSceneIr`, `EvaluatedFrame`, `NodeTransform`,
+    `compile_timeline_frame`, `apply_evaluated_nodes`, `validate_timeline_targets`) compiling
+    `ActionVerb` intents into true per-target world-space transforms instead of camera fakes and
+    rejecting unknown targets explicitly.
   - Added native Apple Silicon **MetalRT** hardware ray-tracing backend
     (`rust-motion-raytrace::gpu::metal_rt`, behind macOS `--features metal-rt`, forwarded by CLI
     `--features metal`): builds hardware BLAS (`MTLPrimitiveAccelerationStructureDescriptor`) and

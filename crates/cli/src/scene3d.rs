@@ -15,9 +15,9 @@ use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::FrameState;
 use rust_motion_raytrace::{
-    analyze_rgb, apply_camera_frame_state, art, parse_any_document, render_artwork, Artwork,
-    CameraMotion, CameraMove, DocumentError, DocumentFamily, ExtDocument, FrameReport,
-    ParsedDocument, SampleOverrides, Shot, Tier, Timeline, ToneMap,
+    analyze_rgb, art, parse_any_document, render_artwork, Artwork, CameraMotion, CameraMove,
+    DocumentError, DocumentFamily, ExtDocument, FrameReport, ParsedDocument, SampleOverrides, Shot,
+    Tier, Timeline, ToneMap,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1429,7 +1429,7 @@ impl AnimBackendSession {
             Self::MetalRt { session, denoise } => {
                 let (settings, grade) =
                     resolved_cpu_settings_and_grade(artwork, tier, seed, overrides);
-                let out = session.render_scene(
+                let out = session.render_scene_cached(
                     &artwork.scene,
                     &artwork.camera,
                     &settings,
@@ -1793,6 +1793,19 @@ fn run_cpu_render_inner(
         args.resume,
     )?;
 
+    let node_names_owned: Vec<String> = artwork
+        .scene
+        .instance_names()
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let node_names: Vec<&str> = node_names_owned.iter().map(String::as_str).collect();
+    rust_motion_raytrace::validate_timeline_targets(&tl, &node_names)
+        .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
+    let base_transforms: Vec<rust_motion_raytrace::Affine> = (0..artwork.scene.instance_count())
+        .filter_map(|i| artwork.scene.instance_transform(i))
+        .collect();
+
     // Build reusable backend session (and pre-flattened BVH for gpu-bvh) ONCE per animation.
     let mut anim_session = AnimBackendSession::new(args.backend, &artwork, use_denoise)?;
 
@@ -1815,9 +1828,23 @@ fn run_cpu_render_inner(
             skipped_count += 1;
             continue;
         }
-        let state = tl.evaluate(frame);
-        artwork.camera = base_cam;
-        apply_camera_frame_state(&mut artwork.camera, &state);
+        let evaluated =
+            rust_motion_raytrace::compile_timeline_frame(&tl, frame, base_cam, &node_names)
+                .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
+        artwork.camera = evaluated.camera.into();
+        let moved = rust_motion_raytrace::apply_evaluated_nodes(
+            &mut artwork.scene,
+            &base_transforms,
+            &evaluated,
+        );
+        // Re-flatten TLAS for gpu-bvh only when object transforms actually moved.
+        #[cfg(feature = "gpu")]
+        if moved > 0 {
+            if let AnimBackendSession::GpuBvh { flattened, .. } = &mut anim_session {
+                **flattened = rust_motion_raytrace::gpu::flatten_scene(&artwork.scene);
+            }
+        }
+        let _ = moved;
         let rendered = anim_session.render_frame(&artwork, tier, seed, overrides)?;
         write_png_atomic(&frame_path, &rendered.rgb, rendered.width, rendered.height)?;
         record_completed_frame(

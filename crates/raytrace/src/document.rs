@@ -529,7 +529,8 @@ impl Document {
                             let tx = (unit(4, id) - 0.5) * 0.30 * amp;
                             let ty = (unit(5, id) - 0.5) * 0.30 * amp;
                             let size = 1.18 + (unit(6, id) - 0.5) * 0.08 * amp;
-                            b.instance(
+                            b.instance_named(
+                                format!("{}_{}", node.id, r * plan.cols + c),
                                 heart,
                                 Affine::srt(size, tx, ty, spin, v3(x, y, 0.17)),
                                 vec![material(palette[pick])],
@@ -542,7 +543,8 @@ impl Document {
                         Colors::Single(c, _) => *c,
                         Colors::Palette(list) => list[0],
                     };
-                    b.instance(
+                    b.instance_named(
+                        node.id.clone(),
                         heart,
                         Affine::srt(1.18, 0.0, 0.0, 0.0, v3(0.0, 0.05, 0.17)),
                         vec![material(base)],

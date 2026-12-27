@@ -192,6 +192,19 @@ fn scene3d_gpu_preset_without_gpu_feature_reports_build_needed() {
 }
 
 #[cfg(feature = "gpu")]
+fn is_no_gpu_adapter(output: &Output) -> bool {
+    if output.status.code() != Some(1) {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok_and(|v| {
+        v["code"] == "gpu_unavailable"
+            && v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("no GPU adapter"))
+    })
+}
+
+#[cfg(feature = "gpu")]
 #[test]
 fn scene3d_gpu_presets_render_tiny_images() {
     let dir = tmp_dir("gpu_presets");
@@ -214,6 +227,10 @@ fn scene3d_gpu_presets_render_tiny_images() {
             out.to_str().unwrap(),
             "--json",
         ]);
+        if is_no_gpu_adapter(&output) {
+            eprintln!("skipping {preset}: no GPU adapter on this host");
+            return;
+        }
         assert!(output.status.success(), "{preset}: {output:?}");
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["ok"], true);
@@ -625,6 +642,10 @@ fn scene3d_gpu_editable_docs_render_still_and_mp4() {
             mp4.to_str().unwrap(),
             "--json",
         ]);
+        if is_no_gpu_adapter(&output) {
+            eprintln!("skipping {name}: no GPU adapter on this host");
+            return;
+        }
         assert!(output.status.success(), "{name}: {output:?}");
         let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(v["ok"], true);
@@ -653,6 +674,10 @@ fn scene3d_inspect_reports_quantitative_critique_json() {
         "8",
         "--json",
     ]);
+    if is_no_gpu_adapter(&output) {
+        eprintln!("skipping inspect gpu test: no GPU adapter on this host");
+        return;
+    }
     assert!(output.status.success(), "{output:?}");
     let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(v["ok"], true);
