@@ -596,14 +596,27 @@ fn scene3d_animation_respects_gpu_bvh_backend() {
         "--json",
     ]);
     if output.status.success() {
-        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid json on success: {e}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         assert_eq!(v["device"], "gpu-bvh", "{v}");
         assert_eq!(v["frames"], 2);
         assert!(v["adapter"].is_string(), "expected GPU adapter name: {v}");
         assert!(fs::metadata(&mp4).unwrap().len() > 200);
     } else {
-        // Without a hardware GPU adapter, fail explicitly rather than falling back to CPU.
-        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        // Without a hardware GPU adapter or shader support, fail explicitly rather than falling back to CPU.
+        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid json on failure (status={:?}): {e}\nstdout: {}\nstderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         assert_eq!(v["ok"], false);
         assert_ne!(v["device"], "cpu");
     }

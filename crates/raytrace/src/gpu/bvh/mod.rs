@@ -346,6 +346,8 @@ impl GpuBvhSession {
         ))
         .map_err(|e| GpuError::Device(e.to_string()))?;
 
+        device.push_error_scope(wgpu::ErrorFilter::Internal);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("bvh_pt"),
             source: wgpu::ShaderSource::Wgsl(include_str!("bvh_pt.wgsl").into()),
@@ -358,6 +360,11 @@ impl GpuBvhSession {
             compilation_options: Default::default(),
             cache: None,
         });
+        let val_err = pollster::block_on(device.pop_error_scope());
+        let int_err = pollster::block_on(device.pop_error_scope());
+        if let Some(err) = val_err.or(int_err) {
+            return Err(GpuError::Device(format!("bvh_pt pipeline error: {err}")));
+        }
         Ok(Self {
             device,
             queue,

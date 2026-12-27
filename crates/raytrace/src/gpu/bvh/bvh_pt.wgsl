@@ -196,8 +196,8 @@ fn intersect_blas(
         return res;
     }
 
-    var stack_n: array<u32, 64>;
-    var stack_t: array<f32, 64>;
+    var stack_n: array<u32, 32>;
+    var stack_t: array<f32, 32>;
     var sp = 0;
     var node_idx = node_offset;
 
@@ -241,7 +241,7 @@ fn intersect_blas(
             let t_near = min(tl, tr);
             let t_far = max(tl, tr);
             if (t_near < 1.0e29) {
-                if (t_far < 1.0e29 && sp < 64) {
+                if (t_far < 1.0e29 && sp < 32) {
                     stack_n[sp] = far_i;
                     stack_t[sp] = t_far;
                     sp += 1;
@@ -289,8 +289,8 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         let inv_d = safe_inv(rd);
         let root = nodes[0u];
         if (slab_hit(root.bmin_start.xyz, root.bmax_count.xyz, ro, inv_d, best_t) < 1.0e29) {
-            var stack_n: array<u32, 64>;
-            var stack_t: array<f32, 64>;
+            var stack_n: array<u32, 32>;
+            var stack_t: array<f32, 32>;
             var sp = 0;
             var node_idx = 0u;
             loop {
@@ -325,7 +325,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
                     let t_near = min(tl, tr);
                     let t_far = max(tl, tr);
                     if (t_near < 1.0e29) {
-                        if (t_far < 1.0e29 && sp < 64) {
+                        if (t_far < 1.0e29 && sp < 32) {
                             stack_n[sp] = far_i;
                             stack_t[sp] = t_far;
                             sp += 1;
@@ -389,7 +389,7 @@ fn occluded_scene(ro: vec3<f32>, rd: vec3<f32>) -> bool {
     if (slab_hit(root.bmin_start.xyz, root.bmax_count.xyz, ro, inv_d, 1.0e30) >= 1.0e29) {
         return false;
     }
-    var stack_n: array<u32, 64>;
+    var stack_n: array<u32, 32>;
     var sp = 0;
     var node_idx = 0u;
     loop {
@@ -411,7 +411,7 @@ fn occluded_scene(ro: vec3<f32>, rd: vec3<f32>) -> bool {
             let tl = slab_hit(nodes[l_idx].bmin_start.xyz, nodes[l_idx].bmax_count.xyz, ro, inv_d, 1.0e30);
             let tr = slab_hit(nodes[r_idx].bmin_start.xyz, nodes[r_idx].bmax_count.xyz, ro, inv_d, 1.0e30);
             if (tl < 1.0e29) {
-                if (tr < 1.0e29 && sp < 64) {
+                if (tr < 1.0e29 && sp < 32) {
                     stack_n[sp] = r_idx;
                     sp += 1;
                 }
@@ -453,7 +453,12 @@ fn box_pdf_at(b: Softbox, w: vec3<f32>) -> f32 {
     return 1.0 / (4.0 * b.dir_hu.w * b.u_hv.w * c * c * c);
 }
 
-fn env_box_radiance(w: vec3<f32>) -> array<vec3<f32>, 2> {
+struct EnvSample {
+    lit: vec3<f32>,
+    card: vec3<f32>,
+}
+
+fn env_box_radiance(w: vec3<f32>) -> EnvSample {
     var lit = vec3<f32>(0.0);
     var card = vec3<f32>(0.0);
     let n = min(p.cfg.z, 16u);
@@ -466,7 +471,7 @@ fn env_box_radiance(w: vec3<f32>) -> array<vec3<f32>, 2> {
             lit += r;
         }
     }
-    return array<vec3<f32>, 2>(lit, card);
+    return EnvSample(lit, card);
 }
 
 fn env_pdf(w: vec3<f32>) -> f32 {
@@ -612,8 +617,8 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         if (!h.hit) {
             var l = sky_radiance(d);
             let env_lc = env_box_radiance(d);
-            let lit = env_lc[0];
-            let card = env_lc[1];
+            let lit = env_lc.lit;
+            let card = env_lc.card;
             var c = vec3<f32>(0.0);
             if (max(max(lit.x, lit.y), lit.z) > 0.0 || max(max(card.x, card.y), card.z) > 0.0) {
                 let w = select(power_heuristic(last_pdf, env_pdf(d)), 1.0, bounce == 0u);
@@ -675,7 +680,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 let ev = eval_bsdf(h, spec_p, v, ll);
                 let lp = env_pdf(ld);
                 let env_lc = env_box_radiance(ld);
-                let val = ((ev.diff + ev.spec) * env_lc[0] + ev.spec * env_lc[1]) * term_w;
+                let val = ((ev.diff + ev.spec) * env_lc.lit + ev.spec * env_lc.card) * term_w;
                 if (lp > 0.0 && max(max(val.x, val.y), val.z) > 1.0e-6 && !occluded_scene(start + h.ng * lift, ld)) {
                     let c = through * val * (power_heuristic(lp, ev.pdf) / lp);
                     out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
