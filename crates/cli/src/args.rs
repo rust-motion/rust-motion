@@ -391,7 +391,7 @@ pub enum Commands {
     /// Check, explain and path-trace agent-first 3D scene documents.
     Scene3d {
         #[command(subcommand)]
-        command: Scene3dCommands,
+        command: Box<Scene3dCommands>,
     },
 
     /// List compositions available to the native registry.
@@ -749,10 +749,10 @@ pub enum Scene3dCommands {
     },
 
     /// Path-trace a scene document or built-in preset to a PNG image, frame sequence or MP4 video.
-    Render(Scene3dRenderArgs),
+    Render(Box<Scene3dRenderArgs>),
 
     /// Fast sketch render + quantitative visual critique (exposure, sharpness, focus, occlusion).
-    Inspect(Scene3dRenderArgs),
+    Inspect(Box<Scene3dRenderArgs>),
 }
 
 /// Camera motion override for animated `scene3d render`.
