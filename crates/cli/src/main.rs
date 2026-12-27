@@ -75,8 +75,32 @@ fn parse_cli() -> (Cli, ValidateOptions) {
     (cli, options)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Run the async CLI future on a heap-boxed Future with an 8 MiB stack so Windows debug builds
+    // (whose default main-thread stack is only 1 MiB) match Linux/macOS headroom and avoid
+    // stack overflows inside clap/tokio dispatch frames.
+    let run = || -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(Box::pin(run_main()))
+    };
+    #[cfg(target_os = "windows")]
+    {
+        return std::thread::Builder::new()
+            .name("rust-motion-main".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("CLI main thread panicked"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        run()
+    }
+}
+
+async fn run_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
