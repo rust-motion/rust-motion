@@ -1,0 +1,37 @@
+{
+  "version": 2,
+  "viewport": { "width": 960, "height": 1200 },
+  "seed": 7,
+  "look": "megacity_day",
+  "camera": { "view": "orbit", "lens": "normal", "around": 28.0, "above": 38.0, "distance": 1.0 },
+  "nodes": [
+    {
+      "id": "city",
+      "shape": {
+        "type": "megacity",
+        "density": "dense",
+        "height": "towering",
+        "skybridges": true,
+        "greenery": true,
+        "traffic": "busy",
+        "signage": ["MEGA CORP", "FUTURE", "미래도시", "85", "RUST MOTION", "SECTOR 7"]
+      },
+      "material": {
+        "accent": "#24e5d8",
+        "fog": "#3f7a82"
+      }
+    }
+  ],
+  "timeline": {
+    "duration": 2.0,
+    "fps": 24,
+    "loop": true,
+    "shots": [
+      {
+        "from": 0.0,
+        "to": 2.0,
+        "camera": { "move": "sway", "amount": 10.0 }
+      }
+    ]
+  }
+}

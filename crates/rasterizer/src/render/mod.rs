@@ -54,6 +54,7 @@ use audio::*;
 pub use frames::*;
 use native_gif::NativeGifFrameSink;
 use native_h264::NativeH264FrameSink;
+pub use native_h264::NativeMp4Writer;
 use native_rmlc::NativeLosslessFrameSink;
 pub use pipe::*;
 pub use still::*;

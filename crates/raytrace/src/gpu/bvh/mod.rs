@@ -1,0 +1,625 @@
+//! Unified GPU triangle BVH acceleration and compute path tracer (`wgpu 22`).
+//!
+//! Flattens any CPU reference [`Scene`] (TLAS + per-mesh SAH BLAS trees, triangles, smooth
+//! normals, instances, materials, softboxes and ground plane) into GPU buffers and traces it with
+//! an iterative WGSL stack-based BVH path tracer on Metal, Vulkan or Direct3D 12.
+//!
+//! The [`AccelBackend`] enum provides a clean boundary for future native hardware RT backends
+//! (`MetalRt` via `MTLAccelerationStructure`, `Optix` via CUDA/OptiX) without changing callers.
+//! Per ADR 0014, the CPU path tracer remains the reference oracle.
+
+use crate::gpu::{GpuError, GpuRendered};
+use crate::math::{v3, PI, V3};
+use crate::post::{develop, Grade};
+use crate::render::{Camera, Settings};
+use crate::scene::Scene;
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::{BufferInitDescriptor, DeviceExt};
+
+/// Samples traced per compute dispatch batch for progressive accumulation and responsive scheduling.
+const BVH_BATCH: u32 = 16;
+const MAX_SOFTBOXES: usize = 16;
+
+/// Hardware/software ray-tracing acceleration backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccelBackend {
+    /// Cross-vendor WGSL SAH-BVH compute path tracer on `wgpu 22` (Metal, Vulkan, DX12).
+    GpuBvh,
+    /// Reserved for native Apple Silicon `MTLAccelerationStructure` (`MetalRT`) hardware RT.
+    MetalRt,
+    /// Reserved for NVIDIA OptiX hardware RT.
+    Optix,
+}
+
+impl AccelBackend {
+    /// Reports whether this backend is compiled and executable in the current build.
+    pub fn is_available(self) -> bool {
+        match self {
+            AccelBackend::GpuBvh => true,
+            AccelBackend::MetalRt => cfg!(all(target_os = "macos", feature = "metal-rt")),
+            AccelBackend::Optix => false,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AccelBackend::GpuBvh => "gpu-bvh",
+            AccelBackend::MetalRt => "metal-rt",
+            AccelBackend::Optix => "optix",
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuBvhNode {
+    bmin_start: [f32; 4], // bmin.xyz, bitcast(start)
+    bmax_count: [f32; 4], // bmax.xyz, bitcast(count)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuTri {
+    v0_mat: [f32; 4],
+    e1_pad: [f32; 4],
+    e2_pad: [f32; 4],
+    n0_pad: [f32; 4],
+    n1_pad: [f32; 4],
+    n2_pad: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuInstance {
+    c0: [f32; 4],
+    c1: [f32; 4],
+    c2: [f32; 4],
+    t: [f32; 4],
+    meta: [u32; 4], // node_offset, tri_offset, mat_offset, 0
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuMaterial {
+    base_rough: [f32; 4], // base.rgb, roughness
+    props: [f32; 4],      // f0, glow, grain, sheen
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuSoftbox {
+    dir_hu: [f32; 4],
+    u_hv: [f32; 4],
+    v_weight: [f32; 4],
+    rad_flags: [f32; 4],
+}
+
+impl Default for GpuSoftbox {
+    fn default() -> Self {
+        Self {
+            dir_hu: [0.0; 4],
+            u_hv: [0.0; 4],
+            v_weight: [0.0; 4],
+            rad_flags: [0.0; 4],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuParams {
+    size: [u32; 4],
+    cfg: [u32; 4],
+    flags: [f32; 4],
+    cam_eye: [f32; 4],
+    cam_fwd: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    sky_zenith: [f32; 4],
+    sky_horizon: [f32; 4],
+    ground_other: [f32; 4],
+    ground_grad: [f32; 4],
+    ground_base: [f32; 4],
+    ground_props: [f32; 4],
+    boxes: [GpuSoftbox; MAX_SOFTBOXES],
+}
+
+/// Flattened CPU representation of a [`Scene`] ready for GPU upload.
+pub struct FlattenedScene {
+    nodes: Vec<GpuBvhNode>,
+    tris: Vec<GpuTri>,
+    instances: Vec<GpuInstance>,
+    materials: Vec<GpuMaterial>,
+    boxes: [GpuSoftbox; MAX_SOFTBOXES],
+    box_count: u32,
+    has_instances: bool,
+    pub tlas_nodes: usize,
+    pub blas_nodes: usize,
+    pub tri_count: usize,
+    pub instance_count: usize,
+}
+
+/// Flattens a CPU [`Scene`] into contiguous GPU-aligned TLAS/BLAS buffers.
+pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
+    let mut nodes: Vec<GpuBvhNode> = Vec::new();
+    let mut tris: Vec<GpuTri> = Vec::new();
+    let mut instances: Vec<GpuInstance> = Vec::new();
+    let mut materials: Vec<GpuMaterial> = Vec::new();
+
+    // TLAS nodes live at the start of `nodes` (root index = 0).
+    let tlas_src = scene.tlas.nodes();
+    let tlas_nodes = tlas_src.len();
+    for n in tlas_src {
+        nodes.push(GpuBvhNode {
+            bmin_start: [
+                n.bounds.min.x,
+                n.bounds.min.y,
+                n.bounds.min.z,
+                f32::from_bits(n.start),
+            ],
+            bmax_count: [
+                n.bounds.max.x,
+                n.bounds.max.y,
+                n.bounds.max.z,
+                f32::from_bits(n.count),
+            ],
+        });
+    }
+
+    // Append each unique mesh's BLAS nodes and reordered triangles once.
+    let mut mesh_node_offsets = Vec::with_capacity(scene.meshes.len());
+    let mut mesh_tri_offsets = Vec::with_capacity(scene.meshes.len());
+    for mesh in &scene.meshes {
+        let node_off = nodes.len() as u32;
+        let tri_off = tris.len() as u32;
+        mesh_node_offsets.push(node_off);
+        mesh_tri_offsets.push(tri_off);
+
+        for n in mesh.bvh.nodes() {
+            nodes.push(GpuBvhNode {
+                bmin_start: [
+                    n.bounds.min.x,
+                    n.bounds.min.y,
+                    n.bounds.min.z,
+                    f32::from_bits(n.start),
+                ],
+                bmax_count: [
+                    n.bounds.max.x,
+                    n.bounds.max.y,
+                    n.bounds.max.z,
+                    f32::from_bits(n.count),
+                ],
+            });
+        }
+        for tri in &mesh.tris {
+            let (idx, slot) = mesh.data.tris[tri.source as usize];
+            let n0 = mesh.data.nrm[idx[0] as usize];
+            let n1 = mesh.data.nrm[idx[1] as usize];
+            let n2 = mesh.data.nrm[idx[2] as usize];
+            tris.push(GpuTri {
+                v0_mat: [tri.v0.x, tri.v0.y, tri.v0.z, slot as f32],
+                e1_pad: [tri.e1.x, tri.e1.y, tri.e1.z, 0.0],
+                e2_pad: [tri.e2.x, tri.e2.y, tri.e2.z, 0.0],
+                n0_pad: [n0.x, n0.y, n0.z, 0.0],
+                n1_pad: [n1.x, n1.y, n1.z, 0.0],
+                n2_pad: [n2.x, n2.y, n2.z, 0.0],
+            });
+        }
+    }
+
+    // Store instances already ordered by `tlas.order` so leaf ranges index directly.
+    for &inst_id in &scene.tlas.order {
+        let inst = &scene.instances[inst_id as usize];
+        let mat_off = materials.len() as u32;
+        for m in &inst.materials {
+            materials.push(GpuMaterial {
+                base_rough: [m.base.x, m.base.y, m.base.z, m.roughness],
+                props: [m.f0, m.glow, m.grain, m.sheen],
+            });
+        }
+        let o = &inst.to_object;
+        instances.push(GpuInstance {
+            c0: [o.c0.x, o.c0.y, o.c0.z, 0.0],
+            c1: [o.c1.x, o.c1.y, o.c1.z, 0.0],
+            c2: [o.c2.x, o.c2.y, o.c2.z, 0.0],
+            t: [o.t.x, o.t.y, o.t.z, 0.0],
+            meta: [
+                mesh_node_offsets[inst.mesh],
+                mesh_tri_offsets[inst.mesh],
+                mat_off,
+                0,
+            ],
+        });
+    }
+
+    let has_instances = !instances.is_empty();
+    let blas_nodes = nodes.len().saturating_sub(tlas_nodes);
+    let tri_count = tris.len();
+    let instance_count = instances.len();
+
+    // WGSL storage arrays must be non-empty when bound.
+    if nodes.is_empty() {
+        nodes.push(GpuBvhNode {
+            bmin_start: [0.0; 4],
+            bmax_count: [0.0; 4],
+        });
+    }
+    if tris.is_empty() {
+        tris.push(GpuTri {
+            v0_mat: [0.0; 4],
+            e1_pad: [0.0; 4],
+            e2_pad: [0.0; 4],
+            n0_pad: [0.0; 4],
+            n1_pad: [0.0; 4],
+            n2_pad: [0.0; 4],
+        });
+    }
+    if instances.is_empty() {
+        instances.push(GpuInstance {
+            c0: [1.0, 0.0, 0.0, 0.0],
+            c1: [0.0, 1.0, 0.0, 0.0],
+            c2: [0.0, 0.0, 1.0, 0.0],
+            t: [0.0; 4],
+            meta: [0; 4],
+        });
+    }
+    if materials.is_empty() {
+        materials.push(GpuMaterial {
+            base_rough: [0.5, 0.5, 0.5, 0.5],
+            props: [0.04, 0.0, 0.0, 0.0],
+        });
+    }
+
+    let mut boxes = [GpuSoftbox::default(); MAX_SOFTBOXES];
+    let box_count = scene.env.boxes.len().min(MAX_SOFTBOXES);
+    for (i, (b, &w)) in scene
+        .env
+        .boxes
+        .iter()
+        .zip(&scene.env.weights)
+        .take(box_count)
+        .enumerate()
+    {
+        boxes[i] = GpuSoftbox {
+            dir_hu: [b.dir.x, b.dir.y, b.dir.z, b.hu],
+            u_hv: [b.u.x, b.u.y, b.u.z, b.hv],
+            v_weight: [b.v.x, b.v.y, b.v.z, w],
+            rad_flags: [
+                b.radiance.x,
+                b.radiance.y,
+                b.radiance.z,
+                if b.reflect_only { 1.0 } else { 0.0 },
+            ],
+        };
+    }
+
+    FlattenedScene {
+        nodes,
+        tris,
+        instances,
+        materials,
+        boxes,
+        box_count: box_count as u32,
+        has_instances,
+        tlas_nodes,
+        blas_nodes,
+        tri_count,
+        instance_count,
+    }
+}
+
+/// Reusable GPU BVH ray-tracing session (compiles `bvh_pt.wgsl` once).
+pub struct GpuBvhSession {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    pub adapter: String,
+    pub backend: AccelBackend,
+}
+
+impl GpuBvhSession {
+    pub fn new(backend: AccelBackend) -> Result<Self, GpuError> {
+        if backend != AccelBackend::GpuBvh {
+            return Err(GpuError::Unsupported(
+                "GpuBvhSession only implements AccelBackend::GpuBvh; use MetalRtSession for native MetalRT",
+            ));
+        }
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .ok_or(GpuError::NoAdapter)?;
+        let info = adapter.get_info();
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("raytrace_bvh_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .map_err(|e| GpuError::Device(e.to_string()))?;
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bvh_pt"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("bvh_pt.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("bvh_pt_pipeline"),
+            layout: None,
+            module: &module,
+            entry_point: "main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            adapter: format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type),
+            backend,
+        })
+    }
+
+    /// Traces a CPU [`Scene`] on the GPU BVH path tracer and applies the exact same CPU
+    /// [`develop`] post pipeline (plus optional guiding-pass denoising via [`crate::denoise`]).
+    pub fn render_scene(
+        &self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> GpuRendered {
+        let flat = flatten_scene(scene);
+        self.render_flattened(scene, &flat, cam, set, grade, denoise)
+    }
+
+    /// Traces a pre-flattened scene (avoids re-uploading static geometry across camera frames).
+    pub fn render_flattened(
+        &self,
+        scene: &Scene,
+        flat: &FlattenedScene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> GpuRendered {
+        let width = set.width.max(1) as u32;
+        let height = set.height.max(1) as u32;
+        let spp = set.spp.max(1);
+
+        let forward = (cam.target - cam.eye).norm();
+        let right = forward.cross(cam.up).norm();
+        let up = right.cross(forward);
+        let half = libm::tanf(cam.fov * PI / 360.0);
+        let aspect = set.width as f32 / set.height as f32;
+
+        let gm = &scene.ground.material;
+        let mut params = GpuParams {
+            size: [width, height, 0, spp],
+            cfg: [
+                set.depth.max(1),
+                set.seed,
+                flat.box_count,
+                u32::from(flat.has_instances),
+            ],
+            flags: [
+                if set.multi_ggx { 1.0 } else { 0.0 },
+                set.shadow_terminator,
+                scene.ground.z,
+                0.0,
+            ],
+            cam_eye: [cam.eye.x, cam.eye.y, cam.eye.z, half],
+            cam_fwd: [forward.x, forward.y, forward.z, cam.aperture],
+            cam_right: [right.x, right.y, right.z, cam.focus],
+            cam_up: [up.x, up.y, up.z, aspect],
+            sky_zenith: [
+                scene.env.zenith.x,
+                scene.env.zenith.y,
+                scene.env.zenith.z,
+                0.0,
+            ],
+            sky_horizon: [
+                scene.env.horizon.x,
+                scene.env.horizon.y,
+                scene.env.horizon.z,
+                0.0,
+            ],
+            ground_other: [
+                scene.ground.other.x,
+                scene.ground.other.y,
+                scene.ground.other.z,
+                0.0,
+            ],
+            ground_grad: [
+                scene.ground.gradient.x,
+                scene.ground.gradient.y,
+                scene.ground.gradient.z,
+                0.0,
+            ],
+            ground_base: [gm.base.x, gm.base.y, gm.base.z, gm.roughness],
+            ground_props: [gm.f0, gm.glow, gm.grain, gm.sheen],
+            boxes: flat.boxes,
+        };
+
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bvh_params"),
+            size: std::mem::size_of::<GpuParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let nodes_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("bvh_nodes"),
+            contents: bytemuck::cast_slice(&flat.nodes),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let tris_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("bvh_tris"),
+            contents: bytemuck::cast_slice(&flat.tris),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let inst_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("bvh_instances"),
+            contents: bytemuck::cast_slice(&flat.instances),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let mat_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("bvh_materials"),
+            contents: bytemuck::cast_slice(&flat.materials),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let out_size = u64::from(width) * u64::from(height) * 16;
+        let accum = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bvh_accum"),
+            size: out_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let guide_a_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bvh_guide_a"),
+            size: out_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let guide_n_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bvh_guide_n"),
+            size: out_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bvh_staging"),
+            size: out_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: nodes_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tris_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: inst_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: mat_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: accum.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: guide_a_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: guide_n_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut done = 0u32;
+        while done < spp {
+            let count = BVH_BATCH.min(spp - done);
+            params.size = [width, height, done, count];
+            self.queue
+                .write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            }
+            self.queue.submit([enc.finish()]);
+            self.device.poll(wgpu::Maintain::Wait);
+            done += count;
+        }
+
+        let read_vec4 = |buf: &wgpu::Buffer| -> Vec<[f32; 4]> {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(buf, 0, &staging, 0, out_size);
+            self.queue.submit([enc.finish()]);
+            let slice = staging.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.expect("readback failed"));
+            self.device.poll(wgpu::Maintain::Wait);
+            let out: Vec<[f32; 4]> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+            staging.unmap();
+            out
+        };
+
+        let raw = read_vec4(&accum);
+        let linear: Vec<V3> = if denoise {
+            let ga = read_vec4(&guide_a_buf);
+            let gn = read_vec4(&guide_n_buf);
+            let clean = crate::denoise::denoise_from_gpu_guides(
+                &raw,
+                &ga,
+                &gn,
+                width as usize,
+                height as usize,
+                spp as f32,
+                true,
+            );
+            clean.into_iter().map(|c| v3(c[0], c[1], c[2])).collect()
+        } else {
+            let inv = 1.0 / spp as f32;
+            raw.into_iter()
+                .map(|c| {
+                    v3(
+                        if c[0].is_finite() {
+                            (c[0] * inv).max(0.0)
+                        } else {
+                            0.0
+                        },
+                        if c[1].is_finite() {
+                            (c[1] * inv).max(0.0)
+                        } else {
+                            0.0
+                        },
+                        if c[2].is_finite() {
+                            (c[2] * inv).max(0.0)
+                        } else {
+                            0.0
+                        },
+                    )
+                })
+                .collect()
+        };
+        drop(staging);
+
+        let rgb = develop(&linear, width as usize, height as usize, grade);
+        GpuRendered {
+            rgb,
+            width: width as usize,
+            height: height as usize,
+            max_spp: spp,
+            seed: set.seed,
+            adapter: self.adapter.clone(),
+            denoised: denoise,
+        }
+    }
+}

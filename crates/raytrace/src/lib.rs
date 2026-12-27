@@ -1,0 +1,152 @@
+//! Agent-first 3D rendering: words in, path-traced frames out.
+//!
+//! The crate is the engine's CPU reference path tracer. A [`document::Document`]
+//! (version 2 JSON, milestone M1 subset) resolves to an [`art::Artwork`]:
+//! parametric geometry, materials, softbox lights, a thin-lens camera and a
+//! look. The integrator traces GGX coat + Lambert with next-event estimation and
+//! multiple importance sampling, and [`post::develop`] applies bloom, Khronos PBR
+//! Neutral tone mapping, vignette, saturation, sRGB encoding and fixed dither.
+//!
+//! Determinism: every transcendental goes through `libm`, the sampler is
+//! Owen-scrambled Sobol with integer hashing, and each pixel depends only on its
+//! own samples. Bytes therefore match across thread counts and band sizes.
+//!
+//! Credits: the tone mapper is translated from Khronos PBR Neutral
+//! (<https://github.com/KhronosGroup/ToneMapping>, Apache-2.0); the inflation
+//! solver follows Baran and Lehtinen, "Notes on Inflating Curves" (2009); the
+//! integrator follows standard published GGX/visible-normal/MIS methods. See the
+//! module docs for the exact references.
+
+pub mod art;
+pub mod denoise;
+pub mod document;
+pub mod document_ext;
+#[cfg(feature = "gpu")]
+pub mod gpu;
+pub mod math;
+pub mod post;
+pub mod render;
+pub mod scene;
+pub mod timeline;
+pub mod volume;
+
+mod bvh;
+mod inflate;
+pub mod inspect;
+mod rng;
+
+pub use art::Artwork;
+pub use document::{
+    parse_any_document, parse_document, Document, DocumentError, ParsedDocument, ResolvedDocument,
+    Viewport,
+};
+pub use document_ext::{DocumentFamily, ExtDocument};
+pub use inspect::{analyze_rgb, FrameReport, InspectWarning};
+pub use math::{hex, v3, Affine, V3};
+pub use post::{agx_map, develop, Grade, ToneMap};
+pub use render::{render, Camera, Settings, Tier};
+pub use scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
+pub use timeline::{Action, ActionVerb, CameraMotion, CameraMove, FrameState, Shot, Timeline};
+
+/// A rendered RGB8 frame and the sample settings that produced it.
+#[derive(Debug, Clone)]
+pub struct Rendered {
+    /// Row-major RGB8 pixels, top-left origin.
+    pub rgb: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    /// Upper bound on samples per pixel.
+    pub max_spp: u32,
+    /// Mean samples per pixel actually traced (adaptive stopping).
+    pub mean_spp: f64,
+    pub depth: u32,
+}
+
+/// Applies camera motion from a [`FrameState`] to a CPU path-tracer camera.
+pub fn apply_camera_frame_state(camera: &mut Camera, state: &FrameState) {
+    let offset = camera.eye - camera.target;
+    let dist = offset.len().max(1e-4);
+    let base_around = libm::atan2f(offset.x, offset.z);
+    let base_above = libm::asinf((offset.y / dist).clamp(-1.0, 1.0));
+    let new_dist = (dist * state.cam_dist_scale.max(0.25)).max(0.5);
+    let new_around = base_around + (state.cam_around_deg + state.spin_deg).to_radians();
+    let new_above = (base_above + state.cam_above_deg.to_radians()).clamp(-1.35, 1.35);
+    let (sa, ca) = (libm::sinf(new_around), libm::cosf(new_around));
+    let (se, ce) = (libm::sinf(new_above), libm::cosf(new_above));
+    camera.eye = camera.target + v3(sa * ce * new_dist, se * new_dist, ca * ce * new_dist);
+    camera.target.y += state.bob_y;
+    camera.focus = new_dist;
+}
+
+/// Renders an artwork at the given tier, applying optional sample overrides.
+pub fn render_artwork(
+    artwork: &Artwork,
+    tier: Tier,
+    seed: Option<u32>,
+    overrides: SampleOverrides,
+) -> Rendered {
+    let width = artwork.width;
+    let height = artwork.height;
+    let mut settings = tier.settings(width, height, seed.unwrap_or(artwork.seed));
+    if let Some(spp) = overrides.spp {
+        settings.spp = spp.max(1);
+    }
+    if let Some(noise) = overrides.noise {
+        settings.noise = noise.max(0.0);
+    }
+    if let Some(depth) = overrides.depth {
+        settings.depth = depth.max(1);
+    }
+    if let Some(scale) = overrides.scale {
+        let scale = scale.max(0.01);
+        settings.width = ((width as f32 * scale).round() as usize).max(1);
+        settings.height = ((height as f32 * scale).round() as usize).max(1);
+    }
+    if let Some(width) = overrides.width {
+        settings.width = width.max(1);
+    }
+    if let Some(height) = overrides.height {
+        settings.height = height.max(1);
+    }
+    if let Some(multi_ggx) = overrides.multi_ggx {
+        settings.multi_ggx = multi_ggx;
+    }
+    if let Some(shadow_terminator) = overrides.shadow_terminator {
+        settings.shadow_terminator = shadow_terminator.clamp(0.0, 1.0);
+    }
+    let mut grade = Grade {
+        exposure: artwork.grade.exposure,
+        bloom: artwork.grade.bloom,
+        vignette: artwork.grade.vignette,
+        saturation: artwork.grade.saturation,
+        tonemap: overrides.tonemap.unwrap_or(artwork.grade.tonemap),
+    };
+    if let Some(exposure) = overrides.exposure {
+        grade.exposure *= exposure;
+    }
+    let (img, mean_spp) = render::render(&artwork.scene, &artwork.camera, &settings);
+    let rgb = post::develop(&img, settings.width, settings.height, &grade);
+    Rendered {
+        rgb,
+        width: settings.width,
+        height: settings.height,
+        max_spp: settings.spp,
+        mean_spp,
+        depth: settings.depth,
+    }
+}
+
+/// Optional CLI/host sample settings that override a tier's defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SampleOverrides {
+    pub spp: Option<u32>,
+    pub noise: Option<f32>,
+    pub depth: Option<u32>,
+    pub scale: Option<f32>,
+    pub width: Option<usize>,
+    pub height: Option<usize>,
+    pub tonemap: Option<ToneMap>,
+    pub exposure: Option<f32>,
+    pub multi_ggx: Option<bool>,
+    pub shadow_terminator: Option<f32>,
+}

@@ -1,0 +1,516 @@
+//! CLI integration tests for `rust-motion scene3d`.
+
+use image::GenericImageView;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn cli_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rust-motion"))
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repository root")
+}
+
+fn tmp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rust_motion_scene3d_{label}_{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(cli_bin())
+        .current_dir(repo_root())
+        .args(args)
+        .output()
+        .expect("rust-motion CLI executes")
+}
+
+fn tiny_document(dir: &std::path::Path) -> PathBuf {
+    let path = dir.join("tiny.json");
+    fs::write(
+        &path,
+        r#"{
+            "version": 2,
+            "viewport": { "width": 24, "height": 30 },
+            "seed": 7,
+            "look": "candy_pop",
+            "nodes": [
+                {
+                    "id": "hearts",
+                    "shape": { "type": "inflate", "outline": { "name": "heart" } },
+                    "material": { "preset": "candy", "colors": { "palette": "candy", "assign": "neighbours_differ" } },
+                    "arrange": { "type": "tile", "pattern": "brick", "across": 1, "spacing": "snug", "jitter": "calm", "bleed": false }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn scene3d_check_and_explain_the_example_document() {
+    let doc = repo_root().join("examples/3d/hearts.json");
+    let output = run(&["scene3d", "check", doc.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("OK:"), "{stdout}");
+    assert!(stdout.contains("1080x1350"), "{stdout}");
+
+    let output = run(&["scene3d", "check", doc.to_str().unwrap(), "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["valid"], true);
+    assert_eq!(value["viewport"]["width"], 1080);
+    assert_eq!(value["nodes"], 1);
+
+    let output = run(&["scene3d", "explain", doc.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("scene3d document v2"), "{stdout}");
+    assert!(stdout.contains("5x7 (35 copies)"), "{stdout}");
+    assert!(stdout.contains("look: candy_pop"), "{stdout}");
+}
+
+#[test]
+fn scene3d_check_rejects_unknown_names_with_exit_code_four() {
+    let dir = tmp_dir("invalid");
+    let path = dir.join("bad.json");
+    fs::write(
+        &path,
+        r#"{ "version": 2, "looks": "candy_pop", "nodes": [ { "id": "a", "shape": { "type": "inflate", "outline": { "name": "heart" } } } ] }"#,
+    )
+    .unwrap();
+    let output = run(&["scene3d", "check", path.to_str().unwrap(), "--json"]);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "unknown_name");
+    let error = value["error"].as_str().unwrap();
+    assert!(error.contains("looks"), "{error}");
+    assert!(error.contains("did you mean `look`?"), "{error}");
+}
+
+#[test]
+fn scene3d_render_document_writes_png() {
+    let dir = tmp_dir("render");
+    let doc = tiny_document(&dir);
+    let out = dir.join("tiny.png");
+    let output = run(&[
+        "scene3d",
+        "render",
+        doc.to_str().unwrap(),
+        "--tier",
+        "final",
+        "--spp",
+        "1",
+        "--depth",
+        "2",
+        "--width",
+        "16",
+        "--height",
+        "20",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("16x20"), "{stdout}");
+    assert!(stdout.contains("->"), "{stdout}");
+    let image = image::open(&out).expect("PNG decodes");
+    assert_eq!(image.dimensions(), (16, 20));
+}
+
+#[test]
+fn scene3d_render_preset_and_json_report() {
+    let dir = tmp_dir("preset");
+    let out = dir.join("hearts.png");
+    let output = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--tier",
+        "sketch",
+        "--width",
+        "12",
+        "--height",
+        "15",
+        "--spp",
+        "1",
+        "--depth",
+        "1",
+        "--out",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["name"], "hearts");
+    assert_eq!(value["width"], 12);
+    assert_eq!(value["height"], 15);
+    assert_eq!(value["max_spp"], 1);
+    assert_eq!(value["depth"], 1);
+    let image = image::open(&out).expect("PNG decodes");
+    assert_eq!(image.dimensions(), (12, 15));
+}
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn scene3d_gpu_preset_without_gpu_feature_reports_build_needed() {
+    let dir = tmp_dir("no_gpu");
+    let out = dir.join("jelly.png");
+    let output = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "jelly",
+        "--tier",
+        "sketch",
+        "--out",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!out.exists());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "gpu_unavailable");
+    assert!(value["error"].as_str().unwrap().contains("--features gpu"));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn scene3d_gpu_presets_render_tiny_images() {
+    let dir = tmp_dir("gpu_presets");
+    for preset in ["jelly", "glass", "cluster", "creature"] {
+        let out = dir.join(format!("{preset}.png"));
+        let output = run(&[
+            "scene3d",
+            "render",
+            "--preset",
+            preset,
+            "--tier",
+            "final",
+            "--width",
+            "16",
+            "--height",
+            "20",
+            "--spp",
+            "2",
+            "--out",
+            out.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(output.status.success(), "{preset}: {output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["device"], "gpu");
+        assert_eq!(value["name"], preset);
+        assert_eq!(value["width"], 16);
+        assert_eq!(value["height"], 20);
+        assert_eq!(value["max_spp"], 2);
+        let image = image::open(&out).expect("PNG decodes");
+        assert_eq!(image.dimensions(), (16, 20));
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn scene3d_gpu_presets_reject_cpu_only_overrides() {
+    let dir = tmp_dir("gpu_validation");
+    let out = dir.join("out.png");
+    for extra in [
+        &["--depth", "2"][..],
+        &["--noise", "0.01"][..],
+        &["--aperture", "2.0"][..],
+    ] {
+        let mut args = vec![
+            "scene3d",
+            "render",
+            "--preset",
+            "glass",
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(4), "{extra:?}: {output:?}");
+        assert!(!out.exists());
+    }
+    let output = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "jelly",
+        "--denoise",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn scene3d_render_rejects_bad_options() {
+    let dir = tmp_dir("bad_options");
+    let out = dir.join("out.png");
+    let output = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--spp",
+        "0",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(!out.exists());
+
+    let output = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--out",
+        dir.join("out.jpg").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+}
+
+#[test]
+fn scene3d_check_and_explain_extended_gpu_documents_on_all_builds() {
+    for name in [
+        "jelly",
+        "glass",
+        "cluster",
+        "creature",
+        "megacity",
+        "diorama",
+        "cyberdeck",
+    ] {
+        let doc = repo_root().join(format!("examples/3d/{name}.json"));
+        let check = run(&["scene3d", "check", doc.to_str().unwrap(), "--json"]);
+        assert!(check.status.success(), "{name}: {check:?}");
+        let v: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["animated"], true);
+        assert_eq!(v["frames"], 48);
+
+        let explain = run(&["scene3d", "explain", doc.to_str().unwrap()]);
+        assert!(explain.status.success(), "{name}: {explain:?}");
+        let stdout = String::from_utf8_lossy(&explain.stdout);
+        assert!(stdout.contains("timeline:"), "{name}: {stdout}");
+    }
+}
+
+#[test]
+fn scene3d_cpu_animation_sequence_resume_and_mp4() {
+    let dir = tmp_dir("anim_cpu");
+    let seq_dir = dir.join("seq");
+    let output = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--width",
+        "16",
+        "--height",
+        "20",
+        "--spp",
+        "1",
+        "--depth",
+        "1",
+        "--duration",
+        "0.2",
+        "--fps",
+        "10",
+        "--loop",
+        "--camera-move",
+        "sway",
+        "--out",
+        seq_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["frames"], 2);
+    assert_eq!(v["rendered_frames"], 2);
+    assert_eq!(v["skipped_frames"], 0);
+    assert!(seq_dir.join("frame_0000.png").exists());
+    assert!(seq_dir.join("frame_0001.png").exists());
+    assert!(seq_dir.join("manifest.json").exists());
+
+    // Resume skips all already-completed frames.
+    let resumed = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--width",
+        "16",
+        "--height",
+        "20",
+        "--spp",
+        "1",
+        "--depth",
+        "1",
+        "--duration",
+        "0.2",
+        "--fps",
+        "10",
+        "--loop",
+        "--camera-move",
+        "sway",
+        "--resume",
+        "--out",
+        seq_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let rv: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(rv["rendered_frames"], 0);
+    assert_eq!(rv["skipped_frames"], 2);
+
+    // Mismatched settings fail cleanly on --resume.
+    let mismatch = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--width",
+        "16",
+        "--height",
+        "20",
+        "--spp",
+        "2",
+        "--depth",
+        "1",
+        "--duration",
+        "0.2",
+        "--fps",
+        "10",
+        "--loop",
+        "--camera-move",
+        "sway",
+        "--resume",
+        "--out",
+        seq_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(mismatch.status.code(), Some(4), "{mismatch:?}");
+
+    // MP4 video output encodes without ffmpeg.
+    let mp4 = dir.join("hearts.mp4");
+    let video = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--width",
+        "32",
+        "--height",
+        "32",
+        "--spp",
+        "1",
+        "--depth",
+        "1",
+        "--duration",
+        "0.2",
+        "--fps",
+        "10",
+        "--loop",
+        "--camera-move",
+        "sway",
+        "--out",
+        mp4.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(video.status.success(), "{video:?}");
+    assert!(fs::metadata(&mp4).unwrap().len() > 200);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn scene3d_gpu_editable_docs_render_still_and_mp4() {
+    let dir = tmp_dir("gpu_docs");
+    for name in [
+        "jelly",
+        "glass",
+        "cluster",
+        "creature",
+        "megacity",
+        "diorama",
+        "cyberdeck",
+    ] {
+        let doc = repo_root().join(format!("examples/3d/{name}.json"));
+        let mp4 = dir.join(format!("{name}.mp4"));
+        let output = run(&[
+            "scene3d",
+            "render",
+            doc.to_str().unwrap(),
+            "--width",
+            "32",
+            "--height",
+            "40",
+            "--spp",
+            "1",
+            "--duration",
+            "0.2",
+            "--fps",
+            "10",
+            "--out",
+            mp4.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(output.status.success(), "{name}: {output:?}");
+        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["device"], "gpu");
+        assert_eq!(v["frames"], 2);
+        assert!(
+            fs::metadata(&mp4).unwrap().len() > 200,
+            "{name} mp4 too small"
+        );
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn scene3d_inspect_reports_quantitative_critique_json() {
+    let doc = repo_root().join("examples/3d/diorama.json");
+    let output = run(&[
+        "scene3d",
+        "inspect",
+        doc.to_str().unwrap(),
+        "--width",
+        "120",
+        "--height",
+        "150",
+        "--spp",
+        "8",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["device"], "gpu");
+    assert!(v["score"].as_u64().is_some());
+    assert!(v["mean_luma"].as_f64().is_some());
+    assert!(v["center_to_border_focus"].as_f64().is_some());
+    assert!(v["warnings"].is_array());
+}

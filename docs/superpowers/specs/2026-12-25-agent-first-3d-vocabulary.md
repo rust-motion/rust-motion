@@ -1,7 +1,10 @@
 # Rust Motion 3D vocabulary and document rules
 
-Status: **proposed**, the normative companion of [the design](2026-12-25-agent-first-3d-design.md), called `design.md` below.
-Date: 2026-12-25. Nothing here is implemented.
+Status: **M1 slice implemented**, the rest **proposed**; the normative companion of
+[the design](2026-12-25-agent-first-3d-design.md), called `design.md` below.
+Date: 2026-12-25. Only the M1 words implemented by `crates/raytrace/src/document.rs` are live in
+the engine; the jelly, glass, cluster and creature presets are fixed GPU ports, not document
+words. Everything from M2 onward is not implemented.
 
 Conventions, checked by `check_vocabulary.py`, which is kept with the design evidence outside the
 repository:

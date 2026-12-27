@@ -388,6 +388,12 @@ pub enum Commands {
         command: VectorCommands,
     },
 
+    /// Check, explain and path-trace agent-first 3D scene documents.
+    Scene3d {
+        #[command(subcommand)]
+        command: Scene3dCommands,
+    },
+
     /// List compositions available to the native registry.
     ListCompositions,
 
@@ -695,6 +701,204 @@ pub enum VectorCommands {
         #[arg(long)]
         write: bool,
     },
+}
+
+/// Render tier for `rust-motion scene3d render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Scene3dTier {
+    /// Long side at most 480 pixels, one sample per pixel, direct light only.
+    Sketch,
+    /// Half scale, 32 samples per pixel with an adaptive error bound.
+    Preview,
+    /// Full viewport, 512 samples per pixel.
+    Final,
+}
+
+/// Built-in artwork that can be rendered without a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Scene3dPreset {
+    /// Inflated hearts tiled in candy colours (the M1 look, CPU path tracer).
+    Hearts,
+    /// Paper quilling ribbons and coils (CPU path tracer).
+    Quill,
+    /// Iridescent jelly dome with a cherry (GPU SDF tracer; needs `--features gpu`).
+    Jelly,
+    /// Floating clear glass shapes with dispersion (GPU SDF tracer; needs `--features gpu`).
+    Glass,
+    /// Flower and toy cluster over a sweep (GPU SDF tracer; needs `--features gpu`).
+    #[value(alias = "flower-cluster")]
+    Cluster,
+    /// Toy creature holding a swirl candy (GPU SDF tracer; needs `--features gpu`).
+    #[value(alias = "toy-creature")]
+    Creature,
+}
+
+/// Subcommands of `rust-motion scene3d`.
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum Scene3dCommands {
+    /// Validate a version 2 scene document without rendering.
+    Check {
+        /// Path to the scene document JSON.
+        document: PathBuf,
+    },
+
+    /// Print the resolved camera, lighting, grade and layout of a scene document.
+    Explain {
+        /// Path to the scene document JSON.
+        document: PathBuf,
+    },
+
+    /// Path-trace a scene document or built-in preset to a PNG image, frame sequence or MP4 video.
+    Render(Scene3dRenderArgs),
+
+    /// Fast sketch render + quantitative visual critique (exposure, sharpness, focus, occlusion).
+    Inspect(Scene3dRenderArgs),
+}
+
+/// Camera motion override for animated `scene3d render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Scene3dCameraMove {
+    Static,
+    Orbit,
+    PushIn,
+    PullOut,
+    TiltSweep,
+    Sway,
+}
+
+/// Tone-mapping curve for `scene3d render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Scene3dToneMap {
+    /// Khronos PBR Neutral (default; matches reference artwork digests).
+    Neutral,
+    /// Blender 4.x AgX (smooth highlight rolloff without hue skew).
+    Agx,
+    /// Blender 4.x AgX with the Punchy contrast/saturation look.
+    AgxPunchy,
+}
+
+/// Path-tracing backend selection for CPU-oracle scenes (`hearts`, `quill`, v2 CPU documents).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum Scene3dBackend {
+    /// Deterministic CPU reference path tracer (oracle, ADR 0010).
+    #[default]
+    Cpu,
+    /// Unified cross-vendor WGSL TLAS+BLAS SAH-BVH path tracer (`--features gpu`).
+    #[value(name = "gpu-bvh", alias = "gpu")]
+    GpuBvh,
+    /// Reserved for native Apple Silicon MetalRT hardware acceleration (not yet implemented).
+    #[value(name = "metal-rt")]
+    MetalRt,
+    /// Reserved for NVIDIA OptiX hardware acceleration (not yet implemented).
+    Optix,
+}
+
+/// Arguments for `rust-motion scene3d render`.
+#[derive(Args, Debug, Clone, PartialEq)]
+pub struct Scene3dRenderArgs {
+    /// Path to a version 2 scene document JSON. Omit when using --preset.
+    #[arg(required_unless_present = "preset", conflicts_with = "preset")]
+    pub document: Option<PathBuf>,
+
+    /// Render a built-in artwork instead of a document.
+    #[arg(long, value_enum, conflicts_with = "document")]
+    pub preset: Option<Scene3dPreset>,
+
+    /// Quality tier: sketch, preview or final. Tier is a host setting, never stored in a document.
+    #[arg(long, value_enum, default_value_t = Scene3dTier::Final)]
+    pub tier: Scene3dTier,
+
+    /// Maximum samples per pixel (overrides the tier).
+    #[arg(long)]
+    pub spp: Option<u32>,
+
+    /// Adaptive stopping threshold on the estimated brightness error; 0 traces every sample.
+    #[arg(long)]
+    pub noise: Option<f32>,
+
+    /// Maximum path depth (overrides the tier).
+    #[arg(long)]
+    pub depth: Option<u32>,
+
+    /// Sampling seed (overrides the document seed).
+    #[arg(long)]
+    pub seed: Option<u32>,
+
+    /// Resolution scale relative to the document viewport (overrides the tier).
+    #[arg(long)]
+    pub scale: Option<f32>,
+
+    /// Output width in pixels (overrides scale).
+    #[arg(long)]
+    pub width: Option<usize>,
+
+    /// Output height in pixels (overrides scale).
+    #[arg(long)]
+    pub height: Option<usize>,
+
+    /// Multiplier on the look's exposure, for art-direction experiments.
+    #[arg(long, default_value_t = 1.0)]
+    pub exposure: f32,
+
+    /// Multiplier on the camera aperture, for art-direction experiments.
+    #[arg(long, default_value_t = 1.0)]
+    pub aperture: f32,
+
+    /// Apply the edge-avoiding denoiser (cluster/creature presets and toy documents; preview does this automatically).
+    #[arg(long)]
+    pub denoise: bool,
+
+    /// Tone-mapping curve: neutral (default), agx or agx-punchy (Blender 4.x AgX).
+    #[arg(long, value_enum, default_value_t = Scene3dToneMap::Neutral)]
+    pub tonemap: Scene3dToneMap,
+
+    /// Enable multi-scattering GGX energy compensation on the CPU path tracer (Cycles `multi_ggx`).
+    #[arg(long, default_value_t = false)]
+    pub multi_ggx: bool,
+
+    /// Shadow terminator smoothing/offset factor in [0, 1] for CPU path tracer (Cycles-style).
+    #[arg(long, default_value_t = 0.0)]
+    pub shadow_terminator: f32,
+
+    /// Animation duration in seconds (overrides document timeline or animates a preset/still).
+    #[arg(long)]
+    pub duration: Option<f64>,
+
+    /// Animation frame rate in frames per second (overrides document timeline; default 30).
+    #[arg(long)]
+    pub fps: Option<f64>,
+
+    /// Loop seamlessly so the last frame connects back to frame 0.
+    #[arg(long = "loop", default_value_t = false)]
+    pub loop_seamless: bool,
+
+    /// Camera motion verb for animated renders (overrides shot cameras).
+    #[arg(long, value_enum)]
+    pub camera_move: Option<Scene3dCameraMove>,
+
+    /// Directory for rendered PNG frames (used for frame sequences, --keep-frames and --resume).
+    #[arg(long)]
+    pub frames_dir: Option<PathBuf>,
+
+    /// Keep intermediate PNG frames after encoding an MP4 video.
+    #[arg(long, default_value_t = false)]
+    pub keep_frames: bool,
+
+    /// Resume an interrupted animation render, skipping valid frames recorded in manifest.json.
+    #[arg(long, default_value_t = false)]
+    pub resume: bool,
+
+    /// H.264 CRF quality for MP4 output (0..51, lower is higher quality).
+    #[arg(long, default_value_t = 18)]
+    pub crf: u32,
+
+    /// Path-tracing backend for CPU-oracle scenes: cpu (default), gpu-bvh (wgpu compute BVH).
+    #[arg(long, value_enum, default_value_t = Scene3dBackend::Cpu)]
+    pub backend: Scene3dBackend,
+
+    /// Output path: `.png` for a still, `.mp4`/`.m4v`/`.mov` for video, or a directory/`frame_%04d.png` for a frame sequence.
+    #[arg(long, short)]
+    pub out: Option<PathBuf>,
 }
 
 /// Subcommands of `rust-motion remotion`.

@@ -1,0 +1,342 @@
+# 3D path-traced rendering (`scene3d`)
+
+Rust Motion renders 3D in two paths inside the `rust-motion-raytrace` crate:
+
+- **CPU reference path tracer** — `hearts` and `quill` artworks and version 2 scene documents
+  (the M1 slice of the [design note](../superpowers/specs/2026-12-25-agent-first-3d-design.md)).
+  Documents say what is in the picture and how the parts relate; the engine resolves positions,
+  spacing, lighting, camera and grading.
+- **GPU SDF path tracers** (`--features gpu`) — `jelly`, `glass`, `cluster` (flower cluster) and
+  `creature` (toy creature), ported from the standalone prototypes in
+  [`examples/3d-art`](../../examples/3d-art). They are fixed procedural scenes for now, traced by
+  wgpu compute shaders with CPU post-processing (bloom, glints, tone map, dither, optional
+  denoiser).
+
+All six README artworks can now be rendered by the engine. Everything is generated from code:
+the engine needs no image, texture, mesh or font file.
+
+## Cycles-aligned transport, denoising and inspection
+
+The engine now closes several core rendering gaps against Blender Cycles (pure Rust / WGSL, no
+external C++ dependencies, deterministic per ADR 0014):
+
+- **Volumetric transport (`rust_motion_raytrace::volume`)**: Henyey-Greenstein anisotropic phase
+  function, equiangular importance sampling along ray segments, Veach power-heuristic MIS, and
+  unbiased Woodcock / null-scattering free-flight sampling (mirroring
+  `intern/cycles/kernel/integrator/shade_volume.h`). The `megacity`/`diorama` night kernel uses
+  equiangular sampling with Henyey-Greenstein phase and 2D-DDA building/skybridge occlusion rays
+  inside the searchlight cones for shadowed volumetric god-ray shafts.
+- **Guiding-pass edge-avoiding denoiser (`rust_motion_raytrace::denoise`)**: albedo-demodulated,
+  variance-guided 4-level à-trous wavelet filter with optional 3×3 normal/depth guiding-pass
+  prefiltering (mirroring the guide-pass architecture of `denoiser_oidn.cpp`). `megacity.wgsl`
+  outputs bounce-0 albedo, normal, depth and luminance-squared variance buffers when `--denoise`
+  is enabled.
+- **BSDF closures on CPU (`Material`)**: retroreflective grazing microfiber `sheen` (Charlie /
+  Estevez & Kulla approximation, inspired by `bsdf_sheen.h`) and deterministic bounded
+  random-walk subsurface scattering (`sss`, `sss_radius`), both defaulting to `0.0` so existing
+  M1 golden digests remain byte-identical.
+- **Self-inspection (`scene3d inspect`)**: renders a fast sketch frame and prints quantitative
+  exposure, clipping, contrast, saturation, warmth, center-to-border focus ratio, quadrant
+  balance, and typed improvement warnings with suggestions (`--json` supported).
+
+Cross-vendor GPU triangle ray tracing runs through our unified TLAS+BLAS SAH-BVH compute path
+tracer (`--backend gpu-bvh`, `rust_motion_raytrace::gpu::bvh`), and on macOS Apple Silicon
+native hardware ray tracing runs through `MTLAccelerationStructure` +
+`metal::raytracing::intersector` (`--backend metal-rt`, `--features "gpu metal"`). Only NVIDIA
+`OptiX` remains a reserved variant on `AccelBackend`.
+
+Measured on Apple M4 Pro (14 CPU cores, Metal GPU; CPU row is release, GPU rows are debug host
+binaries):
+
+| Scene (1080×1350, 512 spp, depth 6) | Triangles | CPU oracle | `gpu-bvh` (wgpu 22) | `metal-rt` (hardware RT) |
+|---|---|---|---|---|
+| `hearts` (35 instances) | 245,488 | 123.7 s | 52.3 s (2.37×) | **7.74 s (15.98×)** |
+| `quill` (1 instance) | 600,778 | 121.7 s | 28.3 s (4.30×) | **7.40 s (16.45×)** |
+
+```bash
+# Apple Silicon native hardware ray tracing (requires --features "gpu metal")
+cargo run -p rust-motion-cli --features "gpu metal" -- scene3d render --preset quill \
+  --backend metal-rt --tier final -o out/quill-metal-rt.png
+
+# Cross-vendor GPU BVH path tracer (Metal, Vulkan, DX12)
+cargo run -p rust-motion-cli --features gpu -- scene3d render --preset hearts \
+  --backend gpu-bvh --tier final -o out/hearts-gpu-bvh.png
+
+# Fast quantitative framing/exposure/focus check (~0.36 s on M4 Pro)
+cargo run -p rust-motion-cli --features gpu -- scene3d inspect examples/3d/diorama.json --json
+
+# Render megacity/diorama with shadowed volumetric shafts + guide-pass denoising
+cargo run -p rust-motion-cli --features gpu -- scene3d render examples/3d/diorama.json \
+  --spp 32 --denoise --tonemap agx-punchy -o out/diorama-v4.png
+```
+
+## Quick start
+
+From the repository root:
+
+```bash
+# Check a document (exit 4 on invalid documents, with a typed error and suggestion)
+cargo run --release -p rust-motion-cli -- scene3d check examples/3d/hearts.json
+
+# Print each resolved constant (camera, lens, lights, grade, layout)
+cargo run --release -p rust-motion-cli -- scene3d explain examples/3d/hearts.json
+
+# CPU path tracer: fast iteration at 540x675, 32 samples per pixel (about 2-3 s on an M4 Pro)
+cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json \
+  --tier preview -o out/hearts-preview.png
+
+# CPU sketch: long side 480 px, 1 sample per pixel, direct light only (under a second)
+cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json \
+  --tier sketch -o out/hearts-sketch.png
+
+# CPU final: full 1080x1350 at 512 samples per pixel (about 2 minutes on an M4 Pro)
+cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json \
+  --tier final -o out/hearts.png
+
+# Built-in CPU presets: hearts and quill
+cargo run --release -p rust-motion-cli -- scene3d render --preset quill \
+  --tier preview -o out/quill-preview.png
+
+# GPU SDF presets (requires the gpu feature; wgpu select Metal, Vulkan or DX12)
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly \
+  --tier preview -o out/jelly-preview.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly \
+  --tier final --spp 1024 -o out/jelly.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset glass \
+  --tier final --spp 1024 -o out/glass.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset cluster \
+  --tier final --spp 512 -o out/cluster.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature \
+  --tier final --spp 512 -o out/creature.png
+```
+
+`rust-motion scene3d render` accepts `--spp`, `--noise`, `--depth`, `--seed`, `--scale`,
+`--width`, `--height`, `--exposure`, `--aperture`, `--denoise`, `--out` and `--json`. The tier
+(`sketch`, `preview`, `final`) is a host setting; it is never stored in a document.
+
+### Tiers and measured speed
+
+Measured on an Apple M4 Pro (14 CPU cores, Metal GPU, 20-core GPU), single process. CPU rows are
+`hearts` and `quill`; GPU rows are the four SDF presets. Command totals include scene build,
+GPU transfer/readback, post and PNG write.
+
+| Tier | Resolution | Samples | CPU hearts | CPU quill |
+|---|---|---|---|---|
+| `sketch` | long side ≤ 480 | 1 | 0.61 s (384x480) | 0.48 s (384x480) |
+| `preview` | 0.5x (540x675) | 32 | 2.71 s | 2.41 s |
+| `final` | 1.0x (1080x1350) | 512 (or `--spp`) | 123.7 s | 121.7 s |
+
+| GPU preset | `sketch` (384x480, 1 spp) | `preview` (540x675, 32 spp) | `final` (1080x1350) |
+|---|---|---|---|
+| `jelly` | 0.19 s | 0.53 s | 31.1 s (1024 spp) |
+| `glass` | 0.15 s | 0.58 s | 32.4 s (1024 spp) |
+| `cluster` | 0.16 s | 1.11 s (denoised) | 52.3 s (512 spp) |
+| `creature` | 0.15 s | 1.10 s (denoised) | 52.8 s (512 spp) |
+
+The first GPU invocation in a fresh process compiles the shaders and initialises the device,
+which adds about two seconds to cold-start wall time (for example `jelly sketch` took 2.1 s wall
+while reporting 0.19 s of render time). CPU rendering: each pixel depends only on its own
+samples; adding threads only makes it finish sooner.
+
+### GPU SDF presets
+
+| Preset | Scene | Default seed | Look / post |
+|---|---|---|---|
+| `jelly` | Iridescent fluted jelly dome with a cherry on a black mirror floor | 7 | neon strips, bloom 0.62, hero + extra glints |
+| `glass` | Floating clear glass shapes with spectral dispersion on a dark backdrop | 7 | prism strips, bloom 0.35, extra glints |
+| `cluster` (alias `flower-cluster`) | Candy toy flowers, blocks and swirls over a pastel sweep | 1 | toy-soft lights, bloom 0.025; denoiser available |
+| `creature` (alias `toy-creature`) | "Pim", the sprout-bulb critter holding a swirl candy | 1 | toy-soft lights, bloom 0.025; denoiser available |
+
+- `--features gpu` enables the optional `wgpu`/`pollster`/`bytemuck` path in
+  `rust-motion-raytrace` (`gpu` feature of the CLI forwards to it). Without the feature the
+  presets fail with code `gpu_unavailable` and exit 1; no silent CPU fallback exists for the SDF
+  scenes yet.
+- Supported overrides for GPU presets: `--tier`, `--spp`, `--seed`, `--scale`, `--width`,
+  `--height`, `--exposure`, `--out`, `--json`, and `--denoise` (cluster/creature only). The
+  integrators are fixed: `--noise`, `--depth` and `--aperture` are rejected with exit 4 instead
+  of being ignored. Preview enables the edge-avoiding à-trous denoiser for `cluster` and
+  `creature` automatically.
+- The CLI uses wgpu primary backends (Metal on macOS, Vulkan/Direct3D 12 elsewhere). Jelly/glass
+  process 8 samples per pass with 135-row bands; the toys process one sample per pass in
+  225-row strips with four submissions in flight. These constants are fixed so repeated renders
+  on the same device/driver give byte-identical frames (tested); other GPUs or driver versions
+  are not guaranteed to match bit for bit, as the prototypes note.
+- At 108×135, 4 spp the engine reproduces all four standalone prototypes pixel for pixel
+  (jelly/glass use batch 8, toys seed 1).
+
+## Document version 2 (M1 words)
+
+See [`examples/3d/hearts.json`](../../examples/3d/hearts.json):
+
+```json
+{
+  "version": 2,
+  "viewport": { "width": 1080, "height": 1350 },
+  "seed": 7,
+  "look": "candy_pop",
+  "backdrop": { "type": "flat", "colors": ["#f9d4c2", "#d6c6f4"], "blend": "diagonal" },
+  "camera": { "view": "flat_lay", "lens": "long", "tilt": "slight" },
+  "nodes": [
+    {
+      "id": "hearts",
+      "shape": { "type": "inflate", "outline": { "name": "heart" }, "puff": "balloon", "back": "shallow" },
+      "material": { "preset": "candy", "colors": { "palette": "candy", "assign": "neighbours_differ" } },
+      "arrange": { "type": "tile", "pattern": "brick", "across": 3, "spacing": "snug", "jitter": "lively", "bleed": true }
+    }
+  ]
+}
+```
+
+There is no x/y/z position, rotation triple or path data in the document. Sizes, counts and
+relation words are the only numbers. Omitting a value derives it from the look and the seed;
+`scene3d explain` prints every resolved value.
+
+| Field | Values | Default |
+|---|---|---|
+| `version` | `2` (read before the strict parse; anything else is `unsupported_version`) | required |
+| `viewport` | `{width, height}` in pixels, 1..8192 | 1080×1350 |
+| `seed` | non-negative integer; content and sampling seed | 1 |
+| `look` | `candy_pop`, `plain` (sets backdrop, light rig, camera and grade defaults) | `plain` |
+| `backdrop` | `type: "flat"`, `colors`: one or two `#rgb` / `#rrggbb`, `blend: "diagonal"` | look's |
+| `camera` | `view: "flat_lay"`, `lens: "long" \| "normal"`, `tilt: "none" \| "slight" \| "strong"` | look's |
+| `nodes[].id` | non-empty unique string; `ground` is reserved | required |
+| `nodes[].shape` | `type: "inflate"`, `outline: {"name": "heart"}`, `puff: "flat" \| "soft" \| "plump" \| "balloon"`, `back: "flat" \| "shallow" \| "full"` | `balloon`, `shallow` |
+| `nodes[].material` | `preset: "candy" \| "matte"`; either `color` or `colors: {"palette": "candy", "assign": "neighbours_differ"}` | `matte` grey |
+| `nodes[].arrange` | `type: "tile"`, `pattern: "brick"`, `across` 1..8, `spacing: "touching" \| "snug" \| "airy"`, `jitter: "none" \| "calm" \| "lively"`, `bleed` | no arrange (one copy), `brick`, 3, `snug`, `lively`, `true` |
+
+Constants resolved by the engine:
+
+- Camera: `flat_lay` frame half-height 2.78 world units; `long` lens distance 15 (vertical FOV
+  21.00°), `normal` lens 35° vertical; tilt slope 0 (`none`), 0.10 (`slight`, 5.71°),
+  tan 24° (`strong`). Aperture is 0 for documents (depth of field arrives with M4 camera words).
+- Lights: `candy_pop` uses the `candy_studio` rig (key softbox, reflection-only streak and
+  catch-light cards, cool rim) over the gradient sky; `plain` drops the reflection cards and uses
+  grade exposure 1.0 with no bloom or vignette.
+- Material presets: `candy` roughness 0.16, f0 0.045, rim glow 0.025; `matte` roughness 0.7,
+  f0 0.03. The palette (`candy`) is seven colours: `#e9233f #1f8ff5 #ffa514 #7b3fe4 #12b981
+  #ff4f9a #ffcc12`; `neighbours_differ` assigns them so the six lattice neighbours of every copy
+  differ.
+- Tile: `touching` pitch 1.00×0.95, `snug` 1.45×1.22, `airy` 1.75×1.50 (heart width is 1);
+  `bleed` adds a column on each side (3 across → 5 columns); rows cover the viewport height and
+  are odd so the brick rows centre; jitter scales spin, offset and size deviation by 0, 0.5 or 1.
+- Inflate: Poisson `Δu = -4`, `u = 0` on the outline, height `sqrt(u)`, front scale `puff` and
+  back scale `back` (flat/soft/plump/balloon = 0.35/0.65/0.85/0.98; flat/shallow/full =
+  0.30/0.62/0.85). The solution is a 300-cell Shortley-Weller grid with red-black SOR and
+  marching-squares triangulation.
+
+Unknown names are always errors, never ignored:
+
+```console
+$ rust-motion scene3d check bad.json
+error: bad.json: $: unknown name `looks`; did you mean `look`?
+$ echo $?
+4
+```
+
+Other typed codes: `missing_field`, `invalid_value`, `invalid_color`, `duplicate_id`,
+`too_large` (1 MiB document limit, 4096 placed copies), `unsupported_version`, `parse`.
+
+## Determinism and oracle
+
+- All CPU arithmetic is `f32`; every transcendental comes from `libm`. The sampler is
+  Owen-scrambled Sobol computed with integer hashing. No wall clock, no unordered iteration, no
+  platform math.
+- CPU pixels are independent per sample; rendering with 1 or 14 rayon threads produces identical
+  bytes. A 16×20 golden frame digest is checked in `crates/raytrace/tests/determinism.rs`.
+- The document resolver reproduces the built-in `hearts` artwork pixel for pixel at identical
+  settings (tested), and the engine reproduces the standalone prototypes pixel for pixel at
+  108×135, 4–8 spp for all six artworks (CPU hearts/quill at 8 spp, GPU presets at 4 spp).
+- GPU preset output is checked for repeat-run equality on the same adapter
+  (`crates/raytrace/tests/gpu.rs`; tests skip when no adapter exists). GPU images are not the 3D
+  oracle; see [ADR 0014](../adr/0014-cpu-ray-tracer-is-the-3d-oracle.md).
+
+## Status
+
+Implemented:
+
+- `rust-motion-raytrace`: CPU reference path tracer (GGX coat + Lambert, softbox NEE/MIS,
+  thin-lens camera), post, M1 document parser, `hearts`/`quill` artworks, and behind the optional
+  `gpu` feature the four wgpu SDF tracer presets (jelly, glass, cluster, creature).
+- `rust-motion scene3d`: `check`, `explain`, `render` for M1 documents and all six presets, typed
+  errors, JSON output, tiers (`sketch`/`preview`/`final`) and measured fast iteration.
+
+Not implemented yet (the M2+ vocabulary remains a proposal):
+
+- Version 2 document words beyond the current CPU/GPU set: SVG lift, arbitrary multi-family mixing in one document, physics/rigging, and per-node curve editors.
+- Camera controls for GPU presets beyond timeline moves (`--camera-move`), a denoiser for jelly/glass, and CPU/GPU cross-vendor parity gates.
+
+## Editable GPU documents & animation timelines
+
+All four GPU SDF artworks now have editable coordinate-free version 2 JSON documents in
+`examples/3d/`:
+
+- [`examples/3d/jelly.json`](../../examples/3d/jelly.json) — `jelly_dome` (`flutes`, `twist`,
+  `height`, `cherry`, `pearls`, `pearl_size`, `rim`, `material.color`, `color2`, `cherry_color`,
+  `ior`)
+- [`examples/3d/glass.json`](../../examples/3d/glass.json) — `glass_form` (`orb`, `torus`, `cube`,
+  `gem`, `capsule`, `twist_bar`, `coil`, `knot`, `wavy_ring`, `fluted_orb`; `tint`, `dispersion`,
+  `coating`, `arrange: float|center`)
+- [`examples/3d/cluster.json`](../../examples/3d/cluster.json) — `toy` (`flower`, `rosette`,
+  `daisy`, `block`, `heart`, `star`, `ring`, `swirl`, `spring`, `ball`, `pill`, `jelly_drop`,
+  `jelly_block`; finishes `gloss|vinyl|chrome|pearl|jelly|lamp`, patterns `stripes|dots|swirl|segments`,
+  `arrange: bouquet`)
+- [`examples/3d/creature.json`](../../examples/3d/creature.json) — `creature` (`species: "pim"`,
+  `prop: "lollipop"|"none"`, `heart_badge`, `bokeh`, custom skin/belly/blush/ear/bead/lollipop colors)
+- [`examples/3d/megacity.json`](../../examples/3d/megacity.json) — `megacity` (`megacity_day`:
+  skyscrapers, skybridges, rooftop gardens, traffic, and neon billboards baked from
+  `rust-motion-typeface` — Latin and Hangul, zero font/image files)
+- [`examples/3d/diorama.json`](../../examples/3d/diorama.json) — `megacity` (`diorama_night`:
+  dark vertical megastructure with twin waterfall, billowing mist, searchlights and signage)
+- [`examples/3d/cyberdeck.json`](../../examples/3d/cyberdeck.json) — `cyberdeck` (`crt_retro`:
+  3D wireframe corridor, volumetric cumulus clouds, 8 live curved CRT monitors and backlit console)
+
+`scene3d render` also accepts `--tonemap neutral|agx|agx-punchy` (Blender 4.x AgX) across all
+renderers, plus `--multi-ggx` and `--shadow-terminator <0..1>` on the CPU path tracer. Tier-scaled
+MP4 outputs automatically round odd dimensions up to even values for H.264 YUV420.
+
+`scene3d check` and `scene3d explain` validate all four documents on every build (even without
+`--features gpu`). Rendering them requires `--features gpu`.
+
+### Animation, MP4 output and `--resume`
+
+Add an optional `timeline` block to any v2 document (or pass `--duration` / `--fps` / `--loop` /
+`--camera-move` on the CLI for any preset or still document):
+
+```json
+"timeline": {
+  "duration": 2.0,
+  "fps": 24,
+  "loop": true,
+  "shots": [
+    {
+      "from": 0.0,
+      "to": 2.0,
+      "camera": { "move": "sway", "amount": 12.0 },
+      "actions": [
+        { "target": "jelly", "verb": "wobble", "amount": 0.45, "cycles": 2 },
+        { "target": "jelly", "verb": "spin", "amount": 360.0, "cycles": 1 }
+      ]
+    }
+  ]
+}
+```
+
+- Camera moves: `static`, `orbit`, `push_in`, `pull_out`, `tilt_sweep`, `sway`.
+- Action verbs: `spin`, `bob`, `sway`, `pulse`, `wobble`, `float`, `breathe`.
+- Output targets: `.mp4`/`.m4v`/`.mov` (encoded with the built-in pure-Rust/VideoToolbox H.264
+  encoder via `NativeMp4Writer`, no FFmpeg required; requires even dimensions), a directory, or a
+  pattern such as `out/anim/frame_%04d.png`.
+- `--resume` checks `<frames_dir>/manifest.json` (SHA-256 fingerprint of document/preset, size,
+  spp, seed, exposure, denoise, and timeline), skips completed frames, and fails with exit 4
+  (`resume_mismatch`) if settings changed. Use `--keep-frames` or `--frames-dir` to retain PNG
+  frames alongside an MP4 output.
+
+```bash
+# Editable GPU document -> looping MP4 (reuses a single compiled GPU session across frames)
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render examples/3d/jelly.json \
+  --tier preview -o out/jelly-loop.mp4
+
+# Quick turntable on any preset with resumable frame cache
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature \
+  --tier preview --duration 2.0 --fps 24 --loop --camera-move sway --resume -o out/pim.mp4
+```

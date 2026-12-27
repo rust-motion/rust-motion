@@ -23,6 +23,7 @@ rust-motion-media       = { workspace = true }
 rust-motion-media-hwaccel = { workspace = true }
 rust-motion-mcp         = { workspace = true }
 rust-motion-paths       = { workspace = true }
+rust-motion-raytrace    = { workspace = true }
 rust-motion-rasterizer  = { workspace = true }
 rust-motion-shapes      = { workspace = true }
 rust-motion-charts      = { workspace = true }
@@ -66,8 +67,8 @@ required-features = ["rhai"]
 
 [features]
 default = ["rhai", "gpu"]
-gpu     = ["rust-motion-rasterizer/gpu"]
-metal   = ["rust-motion-rasterizer/metal"]
+gpu     = ["rust-motion-rasterizer/gpu", "rust-motion-raytrace/gpu"]
+metal   = ["rust-motion-rasterizer/metal", "rust-motion-raytrace/metal-rt"]
 rhai    = ["dep:rhai"]
 
 [lints]

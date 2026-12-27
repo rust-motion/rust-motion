@@ -79,7 +79,9 @@ fn parse_cli() -> (Cli, ValidateOptions) {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter("info,rust_motion_renderer=debug,rust_motion_rasterizer=debug")
+        .with_env_filter(
+            "info,rust_motion_renderer=debug,rust_motion_rasterizer=debug,wgpu_core=warn,wgpu_hal=warn,wgpu=warn,naga=warn",
+        )
         .init();
 
     let (mut cli, validate_options) = parse_cli();
@@ -189,6 +191,13 @@ async fn main() -> anyhow::Result<()> {
         Commands::Vector { command } => {
             let json_mode = cli.json || std::env::var_os("RUST_MOTION_JSON").is_some();
             if let Err(failure) = rust_motion_cli::vector::run(command, json_mode) {
+                failure.emit(json_mode);
+                std::process::exit(failure.exit_code);
+            }
+        }
+        Commands::Scene3d { command } => {
+            let json_mode = cli.json || std::env::var_os("RUST_MOTION_JSON").is_some();
+            if let Err(failure) = rust_motion_cli::scene3d::run(command, json_mode) {
                 failure.emit(json_mode);
                 std::process::exit(failure.exit_code);
             }

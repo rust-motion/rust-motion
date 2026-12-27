@@ -1,0 +1,33 @@
+{
+  "version": 2,
+  "viewport": { "width": 960, "height": 1200 },
+  "seed": 3,
+  "look": "crt_retro",
+  "nodes": [
+    {
+      "id": "deck",
+      "shape": {
+        "type": "cyberdeck",
+        "clouds": 1.1,
+        "grid_glow": 1.2,
+        "scanlines": 0.8
+      },
+      "material": {
+        "grid": "#e2f6ff",
+        "console": "#ff8826"
+      }
+    }
+  ],
+  "timeline": {
+    "duration": 2.0,
+    "fps": 24,
+    "loop": true,
+    "shots": [
+      {
+        "from": 0.0,
+        "to": 2.0,
+        "camera": { "move": "static" }
+      }
+    ]
+  }
+}

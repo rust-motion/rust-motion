@@ -1,0 +1,1910 @@
+//! `rust-motion scene3d` — check, explain and render agent-first 3D scene documents.
+//!
+//! Supports still PNG output, PNG frame sequences, built-in H.264 MP4 video output (via
+//! `rust_motion_rasterizer::render::NativeMp4Writer`, no external FFmpeg required), and
+//! deterministic `--resume` via a hashed `manifest.json`.
+//!
+//! Exit codes follow the CLI contract: 0 success, 1 I/O or general failure, 2 argument errors,
+//! 4 parse/validation errors. With `--json` (or `RUST_MOTION_JSON=1`), stdout is one JSON object.
+
+use crate::args::{
+    Scene3dBackend, Scene3dCameraMove, Scene3dCommands, Scene3dPreset, Scene3dRenderArgs,
+    Scene3dTier, Scene3dToneMap, EXIT_GENERAL_ERROR, EXIT_VALIDATION_ERROR,
+};
+use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
+#[cfg(feature = "gpu")]
+use rust_motion_raytrace::FrameState;
+use rust_motion_raytrace::{
+    analyze_rgb, apply_camera_frame_state, art, parse_any_document, render_artwork, Artwork,
+    CameraMotion, CameraMove, DocumentError, DocumentFamily, ExtDocument, FrameReport,
+    ParsedDocument, SampleOverrides, Shot, Tier, Timeline, ToneMap,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[cfg(feature = "gpu")]
+use rust_motion_raytrace::gpu::{
+    self, AccelBackend, GpuBvhSession, GpuError, GpuPreset, GpuRenderOptions, GpuSession,
+};
+
+/// A failed `scene3d` invocation, printed either as JSON or as a concise stderr diagnostic.
+#[derive(Debug)]
+pub struct Scene3dFailure {
+    pub exit_code: i32,
+    pub message: String,
+    pub code: Option<&'static str>,
+}
+
+impl Scene3dFailure {
+    fn validation(message: impl Into<String>, code: &'static str) -> Self {
+        Self {
+            exit_code: EXIT_VALIDATION_ERROR,
+            message: message.into(),
+            code: Some(code),
+        }
+    }
+
+    fn io(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_GENERAL_ERROR,
+            message: message.into(),
+            code: Some("io"),
+        }
+    }
+
+    fn document(input: &Path, error: DocumentError) -> Self {
+        let code = match &error {
+            DocumentError::Json(_) => "parse",
+            DocumentError::TooLarge { .. } => "too_large",
+            DocumentError::UnsupportedVersion { .. } => "unsupported_version",
+            DocumentError::UnknownName { .. } => "unknown_name",
+            DocumentError::MissingField { .. } => "missing_field",
+            DocumentError::InvalidType { .. } | DocumentError::InvalidValue { .. } => {
+                "invalid_value"
+            }
+            DocumentError::DuplicateId { .. } => "duplicate_id",
+            DocumentError::InvalidColor { .. } => "invalid_color",
+        };
+        Self {
+            exit_code: EXIT_VALIDATION_ERROR,
+            message: format!("{}: {error}", input.display()),
+            code: Some(code),
+        }
+    }
+
+    /// Writes the failure to stdout (JSON) or stderr (human).
+    pub fn emit(&self, json_mode: bool) {
+        if json_mode {
+            let payload = json!({
+                "ok": false,
+                "code": self.code.unwrap_or("error"),
+                "error": self.message,
+            });
+            println!("{payload}");
+        } else {
+            eprintln!("error: {}", self.message);
+        }
+    }
+}
+
+/// Run one `rust-motion scene3d` subcommand.
+pub fn run(command: &Scene3dCommands, json_mode: bool) -> Result<(), Scene3dFailure> {
+    match command {
+        Scene3dCommands::Check { document } => run_check(document, json_mode),
+        Scene3dCommands::Explain { document } => run_explain(document, json_mode),
+        Scene3dCommands::Render(args) => run_render(args, json_mode),
+        Scene3dCommands::Inspect(args) => run_inspect(args, json_mode),
+    }
+}
+
+fn emit_inspect_report(
+    name: &str,
+    device: &str,
+    report: &FrameReport,
+    render_s: f64,
+    saved_to: Option<&Path>,
+    json_mode: bool,
+) {
+    if json_mode {
+        let warnings: Vec<_> = report
+            .warnings
+            .iter()
+            .map(|w| {
+                json!({
+                    "code": w.code,
+                    "message": w.message,
+                    "suggestion": w.suggestion,
+                })
+            })
+            .collect();
+        let mut obj = json!({
+            "ok": true,
+            "name": name,
+            "device": device,
+            "width": report.width,
+            "height": report.height,
+            "score": report.score,
+            "mean_luma": report.mean_luma,
+            "p05_luma": report.p05_luma,
+            "p50_luma": report.p50_luma,
+            "p95_luma": report.p95_luma,
+            "contrast_std": report.contrast_std,
+            "shadow_clip_pct": report.shadow_clip_pct,
+            "highlight_clip_pct": report.highlight_clip_pct,
+            "mean_saturation": report.mean_saturation,
+            "warmth": report.warmth,
+            "center_sharpness": report.center_sharpness,
+            "border_sharpness": report.border_sharpness,
+            "center_to_border_focus": report.center_to_border_focus,
+            "quadrant_luma": report.quadrant_luma,
+            "lr_balance": report.lr_balance,
+            "tb_balance": report.tb_balance,
+            "warnings": warnings,
+            "render_s": render_s,
+        });
+        if let Some(p) = saved_to {
+            obj["output"] = json!(p.display().to_string());
+        }
+        println!("{obj}");
+    } else {
+        println!(
+            "inspect {name} ({device}) {}x{} score={}/100 luma={:.3} (p05={:.2} p50={:.2} p95={:.2}) \
+             contrast={:.3} focus_ratio={:.2} sat={:.2} lr={:+.2} time={:.2}s",
+            report.width,
+            report.height,
+            report.score,
+            report.mean_luma,
+            report.p05_luma,
+            report.p50_luma,
+            report.p95_luma,
+            report.contrast_std,
+            report.center_to_border_focus,
+            report.mean_saturation,
+            report.lr_balance,
+            render_s,
+        );
+        for w in &report.warnings {
+            println!("  warning [{}]: {} -> {}", w.code, w.message, w.suggestion);
+        }
+    }
+}
+
+fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFailure> {
+    validate_render_args(args)?;
+    let started = Instant::now();
+    let spp = args.spp.unwrap_or(16).max(1);
+    let tier = if args.width.is_some() || args.height.is_some() {
+        tier_of(args.tier)
+    } else {
+        Tier::Sketch
+    };
+    let overrides = SampleOverrides {
+        spp: Some(spp),
+        noise: args.noise,
+        depth: args.depth,
+        scale: args.scale,
+        width: args.width,
+        height: args.height,
+        tonemap: Some(tonemap_of(args.tonemap)),
+        exposure: None,
+        multi_ggx: args.multi_ggx.then_some(true),
+        shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
+    };
+
+    if let Some(preset) = args.preset {
+        if is_gpu_preset(preset) {
+            return run_inspect_gpu_preset(args, preset, tier, overrides, started, json_mode);
+        }
+        let mut artwork = match preset {
+            Scene3dPreset::Hearts => art::hearts(),
+            Scene3dPreset::Quill => art::quill(),
+            _ => unreachable!(),
+        };
+        artwork.grade.exposure *= args.exposure;
+        artwork.camera.aperture *= args.aperture;
+        let (rendered, device_label) = match args.backend {
+            Scene3dBackend::Cpu => (render_artwork(&artwork, tier, args.seed, overrides), "cpu"),
+            other => (
+                render_scene_gpu_bvh(&artwork, tier, args.seed, overrides, other, args.denoise)?,
+                backend_label(other),
+            ),
+        };
+        let report = analyze_rgb(&rendered.rgb, rendered.width, rendered.height);
+        if let Some(out) = &args.out {
+            ensure_parent_dir(out)?;
+            write_png(out, &rendered.rgb, rendered.width, rendered.height)?;
+        }
+        emit_inspect_report(
+            preset_name(preset),
+            device_label,
+            &report,
+            started.elapsed().as_secs_f64(),
+            args.out.as_deref(),
+            json_mode,
+        );
+        return Ok(());
+    }
+
+    let path = args.document.as_ref().ok_or_else(|| {
+        Scene3dFailure::validation("provide a document or --preset", "invalid_value")
+    })?;
+    let (_, parsed) = read_document(path)?;
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
+    match parsed {
+        ParsedDocument::Cpu(doc) => {
+            let mut artwork = doc.resolve().artwork;
+            artwork.grade.exposure *= args.exposure;
+            artwork.camera.aperture *= args.aperture;
+            let (rendered, device_label) = match args.backend {
+                Scene3dBackend::Cpu => {
+                    (render_artwork(&artwork, tier, args.seed, overrides), "cpu")
+                }
+                other => (
+                    render_scene_gpu_bvh(
+                        &artwork,
+                        tier,
+                        args.seed,
+                        overrides,
+                        other,
+                        args.denoise,
+                    )?,
+                    backend_label(other),
+                ),
+            };
+            let report = analyze_rgb(&rendered.rgb, rendered.width, rendered.height);
+            if let Some(out) = &args.out {
+                ensure_parent_dir(out)?;
+                write_png(out, &rendered.rgb, rendered.width, rendered.height)?;
+            }
+            emit_inspect_report(
+                name,
+                device_label,
+                &report,
+                started.elapsed().as_secs_f64(),
+                args.out.as_deref(),
+                json_mode,
+            );
+            Ok(())
+        }
+        ParsedDocument::Gpu(ext) => {
+            run_inspect_gpu_doc(args, *ext, name, tier, overrides, started, json_mode)
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn run_inspect_gpu_preset(
+    args: &Scene3dRenderArgs,
+    preset: Scene3dPreset,
+    tier: Tier,
+    overrides: SampleOverrides,
+    started: Instant,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    let seed = args.seed.unwrap_or(match preset {
+        Scene3dPreset::Jelly | Scene3dPreset::Glass => 7,
+        _ => 1,
+    });
+    let (width, height, spp) = resolved_dimensions(1080, 1350, tier, overrides, seed);
+    let options = GpuRenderOptions {
+        width,
+        height,
+        spp,
+        seed,
+        exposure: args.exposure,
+        denoise: is_toy_preset(preset) && args.denoise,
+        tonemap: tonemap_of(args.tonemap),
+    };
+    let session = GpuSession::for_preset(gpu_preset_of(preset)).map_err(gpu_failure)?;
+    let state = FrameState::default();
+    let rendered = gpu::render_preset_frame(&session, gpu_preset_of(preset), &options, &state)
+        .map_err(gpu_failure)?;
+    let report = analyze_rgb(&rendered.rgb, rendered.width, rendered.height);
+    if let Some(out) = &args.out {
+        ensure_parent_dir(out)?;
+        write_png(out, &rendered.rgb, rendered.width, rendered.height)?;
+    }
+    emit_inspect_report(
+        preset_name(preset),
+        "gpu",
+        &report,
+        started.elapsed().as_secs_f64(),
+        args.out.as_deref(),
+        json_mode,
+    );
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
+fn run_inspect_gpu_doc(
+    args: &Scene3dRenderArgs,
+    doc: ExtDocument,
+    name: &str,
+    tier: Tier,
+    overrides: SampleOverrides,
+    started: Instant,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    let seed = args.seed.unwrap_or(doc.seed);
+    let (width, height, spp) = resolved_dimensions(
+        doc.viewport.width,
+        doc.viewport.height,
+        tier,
+        overrides,
+        seed,
+    );
+    let options = GpuRenderOptions {
+        width,
+        height,
+        spp,
+        seed,
+        exposure: args.exposure,
+        denoise: matches!(doc.family, DocumentFamily::Toys | DocumentFamily::Megacity)
+            && args.denoise,
+        tonemap: tonemap_of(args.tonemap),
+    };
+    let session = GpuSession::for_document(&doc).map_err(gpu_failure)?;
+    let state = FrameState::default();
+    let rendered =
+        gpu::render_document_frame(&session, &doc, &options, &state).map_err(gpu_failure)?;
+    let report = analyze_rgb(&rendered.rgb, rendered.width, rendered.height);
+    if let Some(out) = &args.out {
+        ensure_parent_dir(out)?;
+        write_png(out, &rendered.rgb, rendered.width, rendered.height)?;
+    }
+    emit_inspect_report(
+        name,
+        "gpu",
+        &report,
+        started.elapsed().as_secs_f64(),
+        args.out.as_deref(),
+        json_mode,
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "gpu"))]
+fn run_inspect_gpu_preset(
+    _args: &Scene3dRenderArgs,
+    preset: Scene3dPreset,
+    _tier: Tier,
+    _overrides: SampleOverrides,
+    _started: Instant,
+    _json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    Err(Scene3dFailure {
+        exit_code: EXIT_GENERAL_ERROR,
+        message: format!(
+            "preset `{}` needs a GPU build: rebuild with --features gpu",
+            preset_name(preset)
+        ),
+        code: Some("gpu_unavailable"),
+    })
+}
+
+#[cfg(not(feature = "gpu"))]
+fn run_inspect_gpu_doc(
+    _args: &Scene3dRenderArgs,
+    doc: ExtDocument,
+    _name: &str,
+    _tier: Tier,
+    _overrides: SampleOverrides,
+    _started: Instant,
+    _json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    Err(Scene3dFailure {
+        exit_code: EXIT_GENERAL_ERROR,
+        message: format!(
+            "document family `{}` needs a GPU build: rebuild with --features gpu",
+            doc.family.name()
+        ),
+        code: Some("gpu_unavailable"),
+    })
+}
+
+fn read_document(path: &Path) -> Result<(String, ParsedDocument), Scene3dFailure> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| Scene3dFailure::io(format!("{}: {e}", path.display())))?;
+    let parsed =
+        parse_any_document(&text).map_err(|error| Scene3dFailure::document(path, error))?;
+    Ok((text, parsed))
+}
+
+fn run_check(path: &Path, json_mode: bool) -> Result<(), Scene3dFailure> {
+    let (_, doc) = read_document(path)?;
+    let viewport = doc.viewport();
+    if json_mode {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "valid": true,
+                "version": 2,
+                "family": doc.family_name(),
+                "viewport": {"width": viewport.width, "height": viewport.height},
+                "seed": doc.seed(),
+                "nodes": doc.node_count(),
+                "animated": doc.timeline().is_some(),
+                "frames": doc.timeline().map(Timeline::frame_count).unwrap_or(1),
+            })
+        );
+    } else {
+        let anim = match doc.timeline() {
+            Some(tl) => format!(
+                ", timeline {:.2}s @ {:.1}fps ({} frames)",
+                tl.duration,
+                tl.fps,
+                tl.frame_count()
+            ),
+            None => String::new(),
+        };
+        println!(
+            "OK: {} — v2 {} document, {}x{}, seed {}{anim}",
+            path.display(),
+            doc.family_name(),
+            viewport.width,
+            viewport.height,
+            doc.seed()
+        );
+    }
+    Ok(())
+}
+
+fn run_explain(path: &Path, json_mode: bool) -> Result<(), Scene3dFailure> {
+    let (_, doc) = read_document(path)?;
+    let explain = doc.explain();
+    if json_mode {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "input": path.display().to_string(),
+                "family": doc.family_name(),
+                "explain": explain,
+            })
+        );
+    } else {
+        print!("{explain}");
+    }
+    Ok(())
+}
+
+fn tier_of(tier: Scene3dTier) -> Tier {
+    match tier {
+        Scene3dTier::Sketch => Tier::Sketch,
+        Scene3dTier::Preview => Tier::Preview,
+        Scene3dTier::Final => Tier::Final,
+    }
+}
+
+fn tier_name(tier: Scene3dTier) -> &'static str {
+    match tier {
+        Scene3dTier::Sketch => "sketch",
+        Scene3dTier::Preview => "preview",
+        Scene3dTier::Final => "final",
+    }
+}
+
+fn preset_name(preset: Scene3dPreset) -> &'static str {
+    match preset {
+        Scene3dPreset::Hearts => "hearts",
+        Scene3dPreset::Quill => "quill",
+        Scene3dPreset::Jelly => "jelly",
+        Scene3dPreset::Glass => "glass",
+        Scene3dPreset::Cluster => "cluster",
+        Scene3dPreset::Creature => "creature",
+    }
+}
+
+fn is_gpu_preset(preset: Scene3dPreset) -> bool {
+    matches!(
+        preset,
+        Scene3dPreset::Jelly
+            | Scene3dPreset::Glass
+            | Scene3dPreset::Cluster
+            | Scene3dPreset::Creature
+    )
+}
+
+fn is_toy_preset(preset: Scene3dPreset) -> bool {
+    matches!(preset, Scene3dPreset::Cluster | Scene3dPreset::Creature)
+}
+
+fn camera_move_of(mv: Scene3dCameraMove) -> CameraMove {
+    match mv {
+        Scene3dCameraMove::Static => CameraMove::Static,
+        Scene3dCameraMove::Orbit => CameraMove::Orbit,
+        Scene3dCameraMove::PushIn => CameraMove::PushIn,
+        Scene3dCameraMove::PullOut => CameraMove::PullOut,
+        Scene3dCameraMove::TiltSweep => CameraMove::TiltSweep,
+        Scene3dCameraMove::Sway => CameraMove::Sway,
+    }
+}
+
+fn tonemap_of(t: Scene3dToneMap) -> ToneMap {
+    match t {
+        Scene3dToneMap::Neutral => ToneMap::Neutral,
+        Scene3dToneMap::Agx => ToneMap::Agx,
+        Scene3dToneMap::AgxPunchy => ToneMap::AgxPunchy,
+    }
+}
+
+fn round_even(n: usize) -> usize {
+    if n.is_multiple_of(2) {
+        n.max(2)
+    } else {
+        n + 1
+    }
+}
+
+fn validate_render_args(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> {
+    if let Some(spp) = args.spp {
+        if spp == 0 || spp > 1_000_000 {
+            return Err(Scene3dFailure::validation(
+                "--spp must be between 1 and 1000000",
+                "invalid_value",
+            ));
+        }
+    }
+    if let Some(noise) = args.noise {
+        if !noise.is_finite() || noise < 0.0 {
+            return Err(Scene3dFailure::validation(
+                "--noise must be a finite value >= 0",
+                "invalid_value",
+            ));
+        }
+    }
+    if let Some(depth) = args.depth {
+        if depth == 0 || depth > 64 {
+            return Err(Scene3dFailure::validation(
+                "--depth must be between 1 and 64",
+                "invalid_value",
+            ));
+        }
+    }
+    if let Some(scale) = args.scale {
+        if !scale.is_finite() || scale <= 0.0 || scale > 16.0 {
+            return Err(Scene3dFailure::validation(
+                "--scale must be a finite value in (0, 16]",
+                "invalid_value",
+            ));
+        }
+    }
+    for (name, value) in [("--width", args.width), ("--height", args.height)] {
+        if let Some(v) = value {
+            if v == 0 || v > 16_384 {
+                return Err(Scene3dFailure::validation(
+                    format!("{name} must be between 1 and 16384"),
+                    "invalid_value",
+                ));
+            }
+        }
+    }
+    if !args.exposure.is_finite() || args.exposure <= 0.0 {
+        return Err(Scene3dFailure::validation(
+            "--exposure must be a finite value > 0",
+            "invalid_value",
+        ));
+    }
+    if !args.aperture.is_finite() || args.aperture < 0.0 {
+        return Err(Scene3dFailure::validation(
+            "--aperture must be a finite value >= 0",
+            "invalid_value",
+        ));
+    }
+    if !args.shadow_terminator.is_finite() || !(0.0..=1.0).contains(&args.shadow_terminator) {
+        return Err(Scene3dFailure::validation(
+            "--shadow-terminator must be a finite value in [0, 1]",
+            "invalid_value",
+        ));
+    }
+    if let Some(d) = args.duration {
+        if !d.is_finite() || d <= 0.0 || d > 600.0 {
+            return Err(Scene3dFailure::validation(
+                "--duration must be in (0, 600] seconds",
+                "invalid_value",
+            ));
+        }
+    }
+    if let Some(fps) = args.fps {
+        if !fps.is_finite() || fps <= 0.0 || fps > 120.0 {
+            return Err(Scene3dFailure::validation(
+                "--fps must be in (0, 120]",
+                "invalid_value",
+            ));
+        }
+    }
+    if args.crf > 51 {
+        return Err(Scene3dFailure::validation(
+            "--crf must be between 0 and 51",
+            "invalid_value",
+        ));
+    }
+    if let Some(preset) = args.preset {
+        if is_gpu_preset(preset) {
+            if args.noise.is_some()
+                || args.depth.is_some()
+                || args.multi_ggx
+                || args.shadow_terminator > 0.0
+            {
+                return Err(Scene3dFailure::validation(
+                    "--noise, --depth, --multi-ggx and --shadow-terminator apply to CPU path-traced documents, hearts and quill; the GPU SDF presets have a fixed integrator",
+                    "invalid_value",
+                ));
+            }
+            if args.aperture != 1.0 {
+                return Err(Scene3dFailure::validation(
+                    "--aperture applies to CPU path-traced documents, hearts and quill; the GPU SDF presets have a fixed lens",
+                    "invalid_value",
+                ));
+            }
+            if args.denoise && !is_toy_preset(preset) {
+                return Err(Scene3dFailure::validation(
+                    "--denoise applies only to cluster/creature presets and toy documents",
+                    "invalid_value",
+                ));
+            }
+        } else if args.denoise && args.backend == Scene3dBackend::Cpu {
+            return Err(Scene3dFailure::validation(
+                "--denoise applies only to cluster/creature presets, toy/megacity documents, or --backend gpu-bvh",
+                "invalid_value",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Output mode inferred from `--out` and whether a timeline is active.
+enum OutputTarget {
+    VideoMp4 {
+        video_path: PathBuf,
+        frames_dir: PathBuf,
+        keep_frames: bool,
+    },
+    FrameSequence {
+        frames_dir: PathBuf,
+        pattern: Option<String>,
+    },
+}
+
+fn is_video_ext(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+        ["mp4", "m4v", "mov"]
+            .iter()
+            .any(|s| e.eq_ignore_ascii_case(s))
+    })
+}
+
+fn is_png_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+fn resolve_output_target(
+    args: &Scene3dRenderArgs,
+    name: &str,
+) -> Result<OutputTarget, Scene3dFailure> {
+    let default_path = Path::new("out").join(format!("{name}.mp4"));
+    let out = args.out.clone().unwrap_or(default_path);
+    let out_str = out.to_string_lossy();
+
+    if is_video_ext(&out) {
+        let frames_dir = args.frames_dir.clone().unwrap_or_else(|| {
+            let parent = out
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+            parent.join(format!("{stem}_frames"))
+        });
+        ensure_parent_dir(&out)?;
+        fs::create_dir_all(&frames_dir)
+            .map_err(|e| Scene3dFailure::io(format!("{}: {e}", frames_dir.display())))?;
+        let keep_frames = args.keep_frames || args.resume || args.frames_dir.is_some();
+        return Ok(OutputTarget::VideoMp4 {
+            video_path: out,
+            frames_dir,
+            keep_frames,
+        });
+    }
+
+    if out_str.contains("%d") || out_str.contains("%0") {
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file = out
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Scene3dFailure::validation("invalid frame pattern", "invalid_value"))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| Scene3dFailure::io(format!("{}: {e}", parent.display())))?;
+        return Ok(OutputTarget::FrameSequence {
+            frames_dir: parent.to_path_buf(),
+            pattern: Some(file.to_string()),
+        });
+    }
+
+    if is_png_ext(&out) {
+        return Err(Scene3dFailure::validation(
+            format!(
+                "{}: animated render cannot write one .png; use .mp4, a directory, or a pattern like frame_%04d.png",
+                out.display()
+            ),
+            "invalid_value",
+        ));
+    }
+
+    fs::create_dir_all(&out).map_err(|e| Scene3dFailure::io(format!("{}: {e}", out.display())))?;
+    Ok(OutputTarget::FrameSequence {
+        frames_dir: out,
+        pattern: None,
+    })
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), Scene3dFailure> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)
+                .map_err(|e| Scene3dFailure::io(format!("{}: {e}", dir.display())))?;
+        }
+    }
+    Ok(())
+}
+
+fn format_frame_name(index: u32, pattern: Option<&str>) -> String {
+    if let Some(pat) = pattern {
+        if let Some(pos) = pat.find('%') {
+            let tail = &pat[pos + 1..];
+            if let Some(dpos) = tail.find('d') {
+                let width_s = &tail[..dpos];
+                let width: usize = width_s.trim_start_matches('0').parse().unwrap_or(0);
+                let formatted = if width > 0 {
+                    format!("{index:0width$}")
+                } else {
+                    index.to_string()
+                };
+                return format!("{}{formatted}{}", &pat[..pos], &tail[dpos + 1..]);
+            }
+        }
+    }
+    format!("frame_{index:04}.png")
+}
+
+fn write_png_atomic(
+    output: &Path,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<(), Scene3dFailure> {
+    let image = image::RgbImage::from_raw(width as u32, height as u32, rgb.to_vec())
+        .ok_or_else(|| Scene3dFailure::io("rendered buffer size does not match its dimensions"))?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.tmp",
+        output
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("frame.png")
+    ));
+    image
+        .save_with_format(&tmp, image::ImageFormat::Png)
+        .map_err(|e| Scene3dFailure::io(format!("{}: {e}", tmp.display())))?;
+    fs::rename(&tmp, output).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        Scene3dFailure::io(format!("{}: {e}", output.display()))
+    })
+}
+
+fn write_png(output: &Path, rgb: &[u8], width: usize, height: usize) -> Result<(), Scene3dFailure> {
+    write_png_atomic(output, rgb, width, height)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ResumeManifest {
+    version: u32,
+    fingerprint: String,
+    width: usize,
+    height: usize,
+    total_frames: u32,
+    fps: f64,
+    completed_frames: Vec<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn manifest_fingerprint(
+    source_tag: &str,
+    device: &str,
+    width: usize,
+    height: usize,
+    spp: u32,
+    seed: u32,
+    exposure: f32,
+    aperture: f32,
+    denoise: bool,
+    depth: Option<u32>,
+    noise: Option<f32>,
+    tonemap: ToneMap,
+    multi_ggx: bool,
+    shadow_terminator: f32,
+    tl: &Timeline,
+) -> String {
+    let mut hasher = Sha256::new();
+    let payload = json!({
+        "source": source_tag,
+        "device": device,
+        "width": width,
+        "height": height,
+        "spp": spp,
+        "seed": seed,
+        "exposure": exposure,
+        "aperture": aperture,
+        "denoise": denoise,
+        "depth": depth,
+        "noise": noise,
+        "tonemap": tonemap.name(),
+        "multi_ggx": multi_ggx,
+        "shadow_terminator": shadow_terminator,
+        "duration": tl.duration,
+        "fps": tl.fps,
+        "loop": tl.loop_seamless,
+        "shots": format!("{:?}", tl.shots),
+    });
+    hasher.update(payload.to_string().as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn load_or_init_manifest(
+    frames_dir: &Path,
+    fingerprint: &str,
+    width: usize,
+    height: usize,
+    total_frames: u32,
+    fps: f64,
+    resume: bool,
+) -> Result<ResumeManifest, Scene3dFailure> {
+    let path = frames_dir.join("manifest.json");
+    if resume && path.exists() {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| Scene3dFailure::io(format!("{}: {e}", path.display())))?;
+        let manifest: ResumeManifest = serde_json::from_str(&text).map_err(|e| {
+            Scene3dFailure::validation(
+                format!("{}: invalid resume manifest: {e}", path.display()),
+                "invalid_value",
+            )
+        })?;
+        if manifest.fingerprint != fingerprint
+            || manifest.width != width
+            || manifest.height != height
+            || manifest.total_frames != total_frames
+        {
+            return Err(Scene3dFailure::validation(
+                format!(
+                    "{}: resume manifest does not match current document/render settings",
+                    path.display()
+                ),
+                "resume_mismatch",
+            ));
+        }
+        return Ok(manifest);
+    }
+    let manifest = ResumeManifest {
+        version: 1,
+        fingerprint: fingerprint.to_string(),
+        width,
+        height,
+        total_frames,
+        fps,
+        completed_frames: Vec::new(),
+    };
+    save_manifest(frames_dir, &manifest)?;
+    Ok(manifest)
+}
+
+fn save_manifest(frames_dir: &Path, manifest: &ResumeManifest) -> Result<(), Scene3dFailure> {
+    let path = frames_dir.join("manifest.json");
+    let text = serde_json::to_string_pretty(manifest)
+        .map_err(|e| Scene3dFailure::io(format!("manifest serialize error: {e}")))?;
+    let tmp = frames_dir.join(".manifest.json.tmp");
+    fs::write(&tmp, text).map_err(|e| Scene3dFailure::io(format!("{}: {e}", tmp.display())))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        Scene3dFailure::io(format!("{}: {e}", path.display()))
+    })
+}
+
+fn build_effective_timeline(
+    doc_tl: Option<&Timeline>,
+    args: &Scene3dRenderArgs,
+) -> Option<Timeline> {
+    let mut tl = if let Some(base) = doc_tl {
+        let mut t = base.clone();
+        if let Some(d) = args.duration {
+            t.duration = d;
+        }
+        if let Some(fps) = args.fps {
+            t.fps = fps;
+        }
+        if args.loop_seamless {
+            t.loop_seamless = true;
+        }
+        t
+    } else {
+        let duration = args.duration?;
+        Timeline {
+            duration,
+            fps: args.fps.unwrap_or(30.0),
+            loop_seamless: true,
+            shots: Vec::new(),
+        }
+    };
+
+    if let Some(mv) = args.camera_move {
+        let kind = camera_move_of(mv);
+        let cam = Some(CameraMotion {
+            kind,
+            amount: kind.default_amount(),
+        });
+        if tl.shots.is_empty() {
+            tl.shots.push(Shot {
+                from: 0.0,
+                to: tl.duration,
+                camera: cam,
+                actions: Vec::new(),
+            });
+        } else {
+            for shot in &mut tl.shots {
+                shot.camera = cam;
+            }
+        }
+    } else if tl.shots.is_empty() {
+        tl.shots.push(Shot {
+            from: 0.0,
+            to: tl.duration,
+            camera: Some(CameraMotion {
+                kind: CameraMove::Orbit,
+                amount: 360.0,
+            }),
+            actions: Vec::new(),
+        });
+    }
+    Some(tl)
+}
+
+fn encode_sequence_to_mp4(
+    frames_dir: &Path,
+    pattern: Option<&str>,
+    video_path: &Path,
+    width: usize,
+    height: usize,
+    total_frames: u32,
+    fps: f64,
+    crf: u32,
+) -> Result<(), Scene3dFailure> {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(Scene3dFailure::validation(
+            format!("MP4 H.264 output requires even dimensions, got {width}x{height}"),
+            "invalid_value",
+        ));
+    }
+    let hw_accel = if cfg!(target_os = "macos") {
+        HwAccel::VideoToolbox
+    } else {
+        HwAccel::Disabled
+    };
+    let mut writer = NativeMp4Writer::new(
+        video_path,
+        width as u32,
+        height as u32,
+        fps,
+        crf,
+        "fast",
+        hw_accel,
+    )
+    .map_err(|e| Scene3dFailure::io(format!("MP4 encoder init failed: {e}")))?;
+
+    for frame in 0..total_frames {
+        let frame_path = frames_dir.join(format_frame_name(frame, pattern));
+        let img = image::open(&frame_path)
+            .map_err(|e| Scene3dFailure::io(format!("{}: {e}", frame_path.display())))?
+            .to_rgb8();
+        writer
+            .write_rgb_frame(frame, img.as_raw())
+            .map_err(|e| Scene3dFailure::io(format!("MP4 frame {frame} encode failed: {e}")))?;
+    }
+    writer
+        .finish()
+        .map_err(|e| Scene3dFailure::io(format!("MP4 finalize failed: {e}")))
+}
+
+fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFailure> {
+    validate_render_args(args)?;
+    if let Some(preset) = args.preset {
+        if is_gpu_preset(preset) {
+            return run_gpu_preset_render(args, preset, json_mode);
+        }
+        return run_cpu_preset_render(args, preset, json_mode);
+    }
+    let path = args.document.as_ref().ok_or_else(|| {
+        Scene3dFailure::validation("provide a document or --preset", "invalid_value")
+    })?;
+    let (raw_text, parsed) = read_document(path)?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scene")
+        .to_string();
+    match parsed {
+        ParsedDocument::Cpu(doc) => {
+            if args.denoise && args.backend == Scene3dBackend::Cpu {
+                return Err(Scene3dFailure::validation(
+                    "--denoise applies only to cluster/creature presets, toy/megacity documents, or --backend gpu-bvh",
+                    "invalid_value",
+                ));
+            }
+            let timeline = build_effective_timeline(doc.timeline(), args);
+            let build_start = Instant::now();
+            let resolved = doc.resolve();
+            let build_elapsed = build_start.elapsed();
+            run_cpu_render_inner(
+                args,
+                resolved.artwork,
+                name,
+                &raw_text,
+                timeline,
+                build_elapsed,
+                json_mode,
+            )
+        }
+        ParsedDocument::Gpu(ext) => {
+            if args.noise.is_some()
+                || args.depth.is_some()
+                || args.multi_ggx
+                || args.shadow_terminator > 0.0
+            {
+                return Err(Scene3dFailure::validation(
+                    "--noise, --depth, --multi-ggx and --shadow-terminator apply to CPU path-traced documents, hearts and quill",
+                    "invalid_value",
+                ));
+            }
+            if args.aperture != 1.0 {
+                return Err(Scene3dFailure::validation(
+                    "--aperture applies to CPU path-traced documents, hearts and quill; set camera.aperture in the document instead",
+                    "invalid_value",
+                ));
+            }
+            if args.denoise
+                && !matches!(ext.family, DocumentFamily::Toys | DocumentFamily::Megacity)
+            {
+                return Err(Scene3dFailure::validation(
+                    "--denoise applies only to cluster/creature presets, toy documents, and megacity/diorama documents",
+                    "invalid_value",
+                ));
+            }
+            let timeline = build_effective_timeline(ext.timeline.as_ref(), args);
+            run_gpu_doc_render(args, *ext, name, &raw_text, timeline, json_mode)
+        }
+    }
+}
+
+fn backend_label(backend: Scene3dBackend) -> &'static str {
+    match backend {
+        Scene3dBackend::Cpu => "cpu",
+        Scene3dBackend::GpuBvh => "gpu-bvh",
+        Scene3dBackend::MetalRt => "metal-rt",
+        Scene3dBackend::Optix => "optix",
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn render_scene_gpu_bvh(
+    artwork: &Artwork,
+    tier: Tier,
+    seed: Option<u32>,
+    overrides: SampleOverrides,
+    backend: Scene3dBackend,
+    denoise: bool,
+) -> Result<rust_motion_raytrace::Rendered, Scene3dFailure> {
+    let mut settings = tier.settings(artwork.width, artwork.height, seed.unwrap_or(artwork.seed));
+    if let Some(spp) = overrides.spp {
+        settings.spp = spp.max(1);
+    }
+    if let Some(depth) = overrides.depth {
+        settings.depth = depth.max(1);
+    }
+    if let Some(scale) = overrides.scale {
+        let scale = scale.max(0.01);
+        settings.width = ((artwork.width as f32 * scale).round() as usize).max(1);
+        settings.height = ((artwork.height as f32 * scale).round() as usize).max(1);
+    }
+    if let Some(w) = overrides.width {
+        settings.width = w.max(1);
+    }
+    if let Some(h) = overrides.height {
+        settings.height = h.max(1);
+    }
+    if let Some(multi_ggx) = overrides.multi_ggx {
+        settings.multi_ggx = multi_ggx;
+    }
+    if let Some(st) = overrides.shadow_terminator {
+        settings.shadow_terminator = st.clamp(0.0, 1.0);
+    }
+    let grade = rust_motion_raytrace::Grade {
+        exposure: artwork.grade.exposure * overrides.exposure.unwrap_or(1.0),
+        bloom: artwork.grade.bloom,
+        vignette: artwork.grade.vignette,
+        saturation: artwork.grade.saturation,
+        tonemap: overrides.tonemap.unwrap_or(artwork.grade.tonemap),
+    };
+    let out = match backend {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        Scene3dBackend::MetalRt => {
+            let session = rust_motion_raytrace::gpu::MetalRtSession::new().map_err(gpu_failure)?;
+            session.render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+        }
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        Scene3dBackend::MetalRt => {
+            return Err(Scene3dFailure {
+                exit_code: EXIT_GENERAL_ERROR,
+                message: "backend `metal-rt` requires macOS and --features metal".to_string(),
+                code: Some("metal_rt_unavailable"),
+            });
+        }
+        Scene3dBackend::GpuBvh => {
+            let session = GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?;
+            session.render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+        }
+        Scene3dBackend::Optix => {
+            let session = GpuBvhSession::new(AccelBackend::Optix).map_err(gpu_failure)?;
+            session.render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+        }
+        Scene3dBackend::Cpu => unreachable!(),
+    };
+    Ok(rust_motion_raytrace::Rendered {
+        rgb: out.rgb,
+        width: out.width,
+        height: out.height,
+        max_spp: out.max_spp,
+        mean_spp: f64::from(out.max_spp),
+        depth: settings.depth,
+    })
+}
+
+#[cfg(not(feature = "gpu"))]
+fn render_scene_gpu_bvh(
+    _artwork: &Artwork,
+    _tier: Tier,
+    _seed: Option<u32>,
+    _overrides: SampleOverrides,
+    backend: Scene3dBackend,
+    _denoise: bool,
+) -> Result<rust_motion_raytrace::Rendered, Scene3dFailure> {
+    Err(Scene3dFailure {
+        exit_code: EXIT_GENERAL_ERROR,
+        message: format!("backend `{backend:?}` needs a GPU build: rebuild with --features gpu"),
+        code: Some("gpu_unavailable"),
+    })
+}
+
+fn run_cpu_preset_render(
+    args: &Scene3dRenderArgs,
+    preset: Scene3dPreset,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    let build_start = Instant::now();
+    let (artwork, name) = match preset {
+        Scene3dPreset::Hearts => (art::hearts(), "hearts"),
+        Scene3dPreset::Quill => (art::quill(), "quill"),
+        _ => unreachable!("GPU presets dispatched above"),
+    };
+    let build_elapsed = build_start.elapsed();
+    let timeline = build_effective_timeline(None, args);
+    run_cpu_render_inner(
+        args,
+        artwork,
+        name.to_string(),
+        &format!("preset:{name}"),
+        timeline,
+        build_elapsed,
+        json_mode,
+    )
+}
+
+fn run_cpu_render_inner(
+    args: &Scene3dRenderArgs,
+    mut artwork: Artwork,
+    name: String,
+    source_tag: &str,
+    timeline: Option<Timeline>,
+    build_elapsed: std::time::Duration,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    let started = Instant::now();
+    artwork.grade.exposure *= args.exposure;
+    artwork.camera.aperture *= args.aperture;
+
+    let tier = tier_of(args.tier);
+    let overrides = SampleOverrides {
+        spp: args.spp,
+        noise: args.noise,
+        depth: args.depth,
+        scale: args.scale,
+        width: args.width,
+        height: args.height,
+        tonemap: Some(tonemap_of(args.tonemap)),
+        exposure: None,
+        multi_ggx: args.multi_ggx.then_some(true),
+        shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
+    };
+
+    let Some(tl) = timeline else {
+        let output = args
+            .out
+            .clone()
+            .unwrap_or_else(|| Path::new("out").join(format!("{name}.png")));
+        if !is_png_ext(&output) {
+            return Err(Scene3dFailure::validation(
+                format!("{}: output must end with .png", output.display()),
+                "invalid_value",
+            ));
+        }
+        ensure_parent_dir(&output)?;
+
+        let render_start = Instant::now();
+        let (rendered, device_label) = match args.backend {
+            Scene3dBackend::Cpu => (render_artwork(&artwork, tier, args.seed, overrides), "cpu"),
+            other => (
+                render_scene_gpu_bvh(&artwork, tier, args.seed, overrides, other, args.denoise)?,
+                backend_label(other),
+            ),
+        };
+        let render_elapsed = render_start.elapsed();
+
+        let write_start = Instant::now();
+        write_png(&output, &rendered.rgb, rendered.width, rendered.height)?;
+        let write_elapsed = write_start.elapsed();
+        let total = started.elapsed();
+
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "name": name,
+                    "device": device_label,
+                    "output": output.display().to_string(),
+                    "width": rendered.width,
+                    "height": rendered.height,
+                    "tier": tier_name(args.tier),
+                    "max_spp": rendered.max_spp,
+                    "mean_spp": rendered.mean_spp,
+                    "depth": rendered.depth,
+                    "seed": args.seed.unwrap_or(artwork.seed),
+                    "instances": artwork.scene.instance_count(),
+                    "unique_triangles": artwork.scene.unique_triangles(),
+                    "build_s": build_elapsed.as_secs_f64(),
+                    "render_s": render_elapsed.as_secs_f64(),
+                    "write_s": write_elapsed.as_secs_f64(),
+                    "total_s": total.as_secs_f64(),
+                })
+            );
+        } else {
+            println!(
+                "{name} {}x{} device={device_label} tier={} max_spp={} mean_spp={:.1} depth={} instances={} triangles={} \
+                 build={:.2}s render={:.2}s write={:.2}s total={:.2}s -> {}",
+                rendered.width,
+                rendered.height,
+                tier_name(args.tier),
+                rendered.max_spp,
+                rendered.mean_spp,
+                rendered.depth,
+                artwork.scene.instance_count(),
+                artwork.scene.unique_triangles(),
+                build_elapsed.as_secs_f64(),
+                render_elapsed.as_secs_f64(),
+                write_elapsed.as_secs_f64(),
+                total.as_secs_f64(),
+                output.display(),
+            );
+        }
+        return Ok(());
+    };
+
+    // Animated CPU render path.
+    let target = resolve_output_target(args, &name)?;
+    let (mut base_settings_w, mut base_settings_h, base_spp) = resolved_dimensions(
+        artwork.width,
+        artwork.height,
+        tier,
+        overrides,
+        args.seed.unwrap_or(artwork.seed),
+    );
+    let seed = args.seed.unwrap_or(artwork.seed);
+    let total_frames = tl.frame_count();
+    let (frames_dir, pattern, video_opt, keep_frames) = match &target {
+        OutputTarget::VideoMp4 {
+            video_path,
+            frames_dir,
+            keep_frames,
+        } => (
+            frames_dir.as_path(),
+            None,
+            Some(video_path.as_path()),
+            *keep_frames,
+        ),
+        OutputTarget::FrameSequence {
+            frames_dir,
+            pattern,
+        } => (frames_dir.as_path(), pattern.as_deref(), None, true),
+    };
+    if video_opt.is_some() {
+        if args.width.is_none() {
+            base_settings_w = round_even(base_settings_w);
+        }
+        if args.height.is_none() {
+            base_settings_h = round_even(base_settings_h);
+        }
+        if !base_settings_w.is_multiple_of(2) || !base_settings_h.is_multiple_of(2) {
+            return Err(Scene3dFailure::validation(
+                format!("MP4 H.264 output requires even dimensions, got {base_settings_w}x{base_settings_h}"),
+                "invalid_value",
+            ));
+        }
+    }
+    let overrides = SampleOverrides {
+        width: Some(base_settings_w),
+        height: Some(base_settings_h),
+        ..overrides
+    };
+
+    let fp = manifest_fingerprint(
+        source_tag,
+        "cpu",
+        base_settings_w,
+        base_settings_h,
+        base_spp,
+        seed,
+        args.exposure,
+        args.aperture,
+        false,
+        overrides.depth,
+        overrides.noise,
+        tonemap_of(args.tonemap),
+        args.multi_ggx,
+        args.shadow_terminator,
+        &tl,
+    );
+    let mut manifest = load_or_init_manifest(
+        frames_dir,
+        &fp,
+        base_settings_w,
+        base_settings_h,
+        total_frames,
+        tl.fps,
+        args.resume,
+    )?;
+    let base_cam = artwork.camera;
+    let mut rendered_count = 0u32;
+    let mut skipped_count = 0u32;
+    let render_start = Instant::now();
+    for frame in 0..total_frames {
+        let frame_path = frames_dir.join(format_frame_name(frame, pattern));
+        if args.resume && manifest.completed_frames.contains(&frame) && frame_path.exists() {
+            skipped_count += 1;
+            continue;
+        }
+        let state = tl.evaluate(frame);
+        artwork.camera = base_cam;
+        apply_camera_frame_state(&mut artwork.camera, &state);
+        let rendered = render_artwork(&artwork, tier, Some(seed), overrides);
+        write_png_atomic(&frame_path, &rendered.rgb, rendered.width, rendered.height)?;
+        if !manifest.completed_frames.contains(&frame) {
+            manifest.completed_frames.push(frame);
+        }
+        save_manifest(frames_dir, &manifest)?;
+        rendered_count += 1;
+    }
+    let render_elapsed = render_start.elapsed();
+    let mut encode_s = 0.0;
+    let out_display = if let Some(vp) = video_opt {
+        let enc_start = Instant::now();
+        encode_sequence_to_mp4(
+            frames_dir,
+            pattern,
+            vp,
+            base_settings_w,
+            base_settings_h,
+            total_frames,
+            tl.fps,
+            args.crf,
+        )?;
+        encode_s = enc_start.elapsed().as_secs_f64();
+        if !keep_frames {
+            let _ = fs::remove_dir_all(frames_dir);
+        }
+        vp.display().to_string()
+    } else {
+        frames_dir.display().to_string()
+    };
+    emit_anim_summary(
+        json_mode,
+        &name,
+        "cpu",
+        None,
+        &out_display,
+        base_settings_w,
+        base_settings_h,
+        total_frames,
+        rendered_count,
+        skipped_count,
+        tl.fps,
+        tl.duration,
+        tl.loop_seamless,
+        base_spp,
+        seed,
+        false,
+        render_elapsed.as_secs_f64(),
+        encode_s,
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(())
+}
+
+fn resolved_dimensions(
+    base_w: usize,
+    base_h: usize,
+    tier: Tier,
+    overrides: SampleOverrides,
+    seed: u32,
+) -> (usize, usize, u32) {
+    let mut settings = tier.settings(base_w, base_h, seed);
+    if let Some(scale) = overrides.scale {
+        let scale = scale.max(0.01);
+        settings.width = ((base_w as f32 * scale).round() as usize).max(1);
+        settings.height = ((base_h as f32 * scale).round() as usize).max(1);
+    }
+    if let Some(w) = overrides.width {
+        settings.width = w.max(1);
+    }
+    if let Some(h) = overrides.height {
+        settings.height = h.max(1);
+    }
+    if let Some(spp) = overrides.spp {
+        settings.spp = spp.max(1);
+    }
+    (settings.width, settings.height, settings.spp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_anim_summary(
+    json_mode: bool,
+    name: &str,
+    device: &str,
+    adapter: Option<&str>,
+    output: &str,
+    width: usize,
+    height: usize,
+    total_frames: u32,
+    rendered_frames: u32,
+    skipped_frames: u32,
+    fps: f64,
+    duration: f64,
+    loop_seamless: bool,
+    max_spp: u32,
+    seed: u32,
+    denoised: bool,
+    render_s: f64,
+    encode_s: f64,
+    total_s: f64,
+) {
+    if json_mode {
+        let mut obj = json!({
+            "ok": true,
+            "name": name,
+            "device": device,
+            "output": output,
+            "width": width,
+            "height": height,
+            "frames": total_frames,
+            "rendered_frames": rendered_frames,
+            "skipped_frames": skipped_frames,
+            "fps": fps,
+            "duration_s": duration,
+            "loop": loop_seamless,
+            "max_spp": max_spp,
+            "seed": seed,
+            "denoised": denoised,
+            "render_s": render_s,
+            "encode_s": encode_s,
+            "total_s": total_s,
+        });
+        if let Some(ad) = adapter {
+            obj["adapter"] = json!(ad);
+        }
+        println!("{obj}");
+    } else {
+        println!(
+            "{name} {width}x{height} frames={total_frames} (rendered={rendered_frames} skipped={skipped_frames}) \
+             fps={fps:.1} duration={duration:.2}s loop={loop_seamless} max_spp={max_spp} device={device} \
+             render={render_s:.2}s encode={encode_s:.2}s total={total_s:.2}s -> {output}"
+        );
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_preset_of(preset: Scene3dPreset) -> GpuPreset {
+    match preset {
+        Scene3dPreset::Jelly => GpuPreset::Jelly,
+        Scene3dPreset::Glass => GpuPreset::Glass,
+        Scene3dPreset::Cluster => GpuPreset::Cluster,
+        Scene3dPreset::Creature => GpuPreset::Creature,
+        _ => unreachable!("only GPU presets reach this mapping"),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_failure(error: GpuError) -> Scene3dFailure {
+    match error {
+        GpuError::NoAdapter => Scene3dFailure {
+            exit_code: EXIT_GENERAL_ERROR,
+            message: error.to_string(),
+            code: Some("gpu_unavailable"),
+        },
+        GpuError::Device(_) => Scene3dFailure {
+            exit_code: EXIT_GENERAL_ERROR,
+            message: error.to_string(),
+            code: Some("gpu_error"),
+        },
+        GpuError::Unsupported(_) => Scene3dFailure::validation(error.to_string(), "invalid_value"),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn run_gpu_preset_render(
+    args: &Scene3dRenderArgs,
+    preset: Scene3dPreset,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    let name = preset_name(preset);
+    let default_seed = match preset {
+        Scene3dPreset::Jelly | Scene3dPreset::Glass => 7,
+        _ => 1,
+    };
+    let seed = args.seed.unwrap_or(default_seed);
+    let denoise = is_toy_preset(preset) && (args.denoise || args.tier == Scene3dTier::Preview);
+    let timeline = build_effective_timeline(None, args);
+    run_gpu_common(
+        args,
+        name,
+        &format!("preset:{name}"),
+        1080,
+        1350,
+        seed,
+        denoise,
+        timeline,
+        GpuRenderKind::Preset(gpu_preset_of(preset)),
+        json_mode,
+    )
+}
+
+#[cfg(feature = "gpu")]
+fn run_gpu_doc_render(
+    args: &Scene3dRenderArgs,
+    doc: ExtDocument,
+    name: String,
+    raw_text: &str,
+    timeline: Option<Timeline>,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    let seed = args.seed.unwrap_or(doc.seed);
+    let denoise = (doc.family == DocumentFamily::Toys
+        && (args.denoise || args.tier == Scene3dTier::Preview))
+        || (doc.family == DocumentFamily::Megacity && args.denoise);
+    let (w, h) = (doc.viewport.width, doc.viewport.height);
+    run_gpu_common(
+        args,
+        &name,
+        raw_text,
+        w,
+        h,
+        seed,
+        denoise,
+        timeline,
+        GpuRenderKind::Doc(Box::new(doc)),
+        json_mode,
+    )
+}
+
+#[cfg(feature = "gpu")]
+enum GpuRenderKind {
+    Preset(GpuPreset),
+    Doc(Box<ExtDocument>),
+}
+
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_common(
+    args: &Scene3dRenderArgs,
+    name: &str,
+    source_tag: &str,
+    base_w: usize,
+    base_h: usize,
+    seed: u32,
+    denoise: bool,
+    timeline: Option<Timeline>,
+    kind: GpuRenderKind,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    let started = Instant::now();
+    let tier = tier_of(args.tier);
+    let overrides = SampleOverrides {
+        spp: args.spp,
+        noise: None,
+        depth: None,
+        scale: args.scale,
+        width: args.width,
+        height: args.height,
+        tonemap: Some(tonemap_of(args.tonemap)),
+        exposure: None,
+        multi_ggx: None,
+        shadow_terminator: None,
+    };
+    let (mut width, mut height, spp) = resolved_dimensions(base_w, base_h, tier, overrides, seed);
+    let is_mp4 = timeline.is_some() && args.out.as_deref().map(is_video_ext).unwrap_or(true);
+    if is_mp4 {
+        if args.width.is_none() {
+            width = round_even(width);
+        }
+        if args.height.is_none() {
+            height = round_even(height);
+        }
+    }
+    let options = GpuRenderOptions {
+        width,
+        height,
+        spp,
+        seed,
+        exposure: args.exposure,
+        denoise,
+        tonemap: tonemap_of(args.tonemap),
+    };
+    let session = match &kind {
+        GpuRenderKind::Preset(p) => GpuSession::for_preset(*p),
+        GpuRenderKind::Doc(d) => GpuSession::for_document(d),
+    }
+    .map_err(gpu_failure)?;
+
+    let Some(tl) = timeline else {
+        let output = args
+            .out
+            .clone()
+            .unwrap_or_else(|| Path::new("out").join(format!("{name}.png")));
+        if !is_png_ext(&output) {
+            return Err(Scene3dFailure::validation(
+                format!("{}: output must end with .png", output.display()),
+                "invalid_value",
+            ));
+        }
+        ensure_parent_dir(&output)?;
+        let state = FrameState::default();
+        let render_start = Instant::now();
+        let rendered = match &kind {
+            GpuRenderKind::Preset(p) => gpu::render_preset_frame(&session, *p, &options, &state),
+            GpuRenderKind::Doc(d) => gpu::render_document_frame(&session, d, &options, &state),
+        }
+        .map_err(gpu_failure)?;
+        let render_elapsed = render_start.elapsed();
+        let write_start = Instant::now();
+        write_png(&output, &rendered.rgb, rendered.width, rendered.height)?;
+        let write_elapsed = write_start.elapsed();
+        let total = started.elapsed();
+
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "name": name,
+                    "device": "gpu",
+                    "adapter": rendered.adapter,
+                    "output": output.display().to_string(),
+                    "width": rendered.width,
+                    "height": rendered.height,
+                    "tier": tier_name(args.tier),
+                    "max_spp": rendered.max_spp,
+                    "mean_spp": rendered.max_spp as f64,
+                    "seed": seed,
+                    "denoised": rendered.denoised,
+                    "render_s": render_elapsed.as_secs_f64(),
+                    "write_s": write_elapsed.as_secs_f64(),
+                    "total_s": total.as_secs_f64(),
+                })
+            );
+        } else {
+            println!(
+                "{name} {}x{} tier={} max_spp={} mean_spp={:.1} seed={} denoised={} adapter=\"{}\" \
+                 render={:.2}s write={:.2}s total={:.2}s -> {}",
+                rendered.width,
+                rendered.height,
+                tier_name(args.tier),
+                rendered.max_spp,
+                rendered.max_spp as f64,
+                seed,
+                rendered.denoised,
+                rendered.adapter,
+                render_elapsed.as_secs_f64(),
+                write_elapsed.as_secs_f64(),
+                total.as_secs_f64(),
+                output.display(),
+            );
+        }
+        return Ok(());
+    };
+
+    let target = resolve_output_target(args, name)?;
+    let total_frames = tl.frame_count();
+    let (frames_dir, pattern, video_opt, keep_frames) = match &target {
+        OutputTarget::VideoMp4 {
+            video_path,
+            frames_dir,
+            keep_frames,
+        } => (
+            frames_dir.as_path(),
+            None,
+            Some(video_path.as_path()),
+            *keep_frames,
+        ),
+        OutputTarget::FrameSequence {
+            frames_dir,
+            pattern,
+        } => (frames_dir.as_path(), pattern.as_deref(), None, true),
+    };
+    if video_opt.is_some() && (!width.is_multiple_of(2) || !height.is_multiple_of(2)) {
+        return Err(Scene3dFailure::validation(
+            format!("MP4 H.264 output requires even dimensions, got {width}x{height}"),
+            "invalid_value",
+        ));
+    }
+
+    let fp = manifest_fingerprint(
+        source_tag,
+        "gpu",
+        width,
+        height,
+        spp,
+        seed,
+        args.exposure,
+        1.0,
+        denoise,
+        None,
+        None,
+        tonemap_of(args.tonemap),
+        false,
+        0.0,
+        &tl,
+    );
+    let mut manifest = load_or_init_manifest(
+        frames_dir,
+        &fp,
+        width,
+        height,
+        total_frames,
+        tl.fps,
+        args.resume,
+    )?;
+
+    let mut rendered_count = 0u32;
+    let mut skipped_count = 0u32;
+    let render_start = Instant::now();
+    for frame in 0..total_frames {
+        let frame_path = frames_dir.join(format_frame_name(frame, pattern));
+        if args.resume && manifest.completed_frames.contains(&frame) && frame_path.exists() {
+            skipped_count += 1;
+            continue;
+        }
+        let state = tl.evaluate(frame);
+        let rendered = match &kind {
+            GpuRenderKind::Preset(p) => gpu::render_preset_frame(&session, *p, &options, &state),
+            GpuRenderKind::Doc(d) => gpu::render_document_frame(&session, d, &options, &state),
+        }
+        .map_err(gpu_failure)?;
+        write_png_atomic(&frame_path, &rendered.rgb, rendered.width, rendered.height)?;
+        if !manifest.completed_frames.contains(&frame) {
+            manifest.completed_frames.push(frame);
+        }
+        save_manifest(frames_dir, &manifest)?;
+        rendered_count += 1;
+    }
+    let render_elapsed = render_start.elapsed();
+    let mut encode_s = 0.0;
+    let out_display = if let Some(vp) = video_opt {
+        let enc_start = Instant::now();
+        encode_sequence_to_mp4(
+            frames_dir,
+            pattern,
+            vp,
+            width,
+            height,
+            total_frames,
+            tl.fps,
+            args.crf,
+        )?;
+        encode_s = enc_start.elapsed().as_secs_f64();
+        if !keep_frames {
+            let _ = fs::remove_dir_all(frames_dir);
+        }
+        vp.display().to_string()
+    } else {
+        frames_dir.display().to_string()
+    };
+
+    emit_anim_summary(
+        json_mode,
+        name,
+        "gpu",
+        Some(session.adapter()),
+        &out_display,
+        width,
+        height,
+        total_frames,
+        rendered_count,
+        skipped_count,
+        tl.fps,
+        tl.duration,
+        tl.loop_seamless,
+        spp,
+        seed,
+        denoise,
+        render_elapsed.as_secs_f64(),
+        encode_s,
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "gpu"))]
+fn run_gpu_preset_render(
+    _args: &Scene3dRenderArgs,
+    preset: Scene3dPreset,
+    _json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    Err(Scene3dFailure {
+        exit_code: EXIT_GENERAL_ERROR,
+        message: format!(
+            "preset `{}` needs a GPU build: rebuild with --features gpu",
+            preset_name(preset)
+        ),
+        code: Some("gpu_unavailable"),
+    })
+}
+
+#[cfg(not(feature = "gpu"))]
+fn run_gpu_doc_render(
+    _args: &Scene3dRenderArgs,
+    doc: ExtDocument,
+    _name: String,
+    _raw_text: &str,
+    _timeline: Option<Timeline>,
+    _json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    Err(Scene3dFailure {
+        exit_code: EXIT_GENERAL_ERROR,
+        message: format!(
+            "document family `{}` needs a GPU build: rebuild with --features gpu",
+            doc.family.name()
+        ),
+        code: Some("gpu_unavailable"),
+    })
+}

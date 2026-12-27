@@ -80,9 +80,14 @@ cargo run --release -p rust-motion-cli -- render \
 
 결과물은 1080x1350 크기의 4초짜리 영상이며, 위 이미지는 첫 프레임을 축소한 것입니다.
 
-### 실험적 3D 목표 이미지
+### 3D 경로 추적 아트
 
-아래 이미지는 앞으로의 3D 작업이 목표로 삼는 이미지입니다. [`examples/3d-art`](examples/3d-art)의 프로토타입 렌더러가 렌더링한 것이며 **아직 Rust Motion 엔진이 렌더링한 것이 아닙니다**. 이미지, 텍스처, 메시 파일은 쓰지 않습니다.
+여섯 이미지 모두 엔진이 렌더링합니다. `hearts`는 엔진 자체의 CPU 패스 트레이서
+([`rust-motion-raytrace`](crates/raytrace))가 위치·회전·경로 데이터 없는 작은 버전 2 JSON 문서
+([`examples/3d/hearts.json`](examples/3d/hearts.json))로 렌더링하고, `quill`은 내장 CPU 프리셋입니다.
+`jelly`, `glass`, `flower cluster`, `toy creature`는 프로토타입에서 편입한 GPU SDF 패스 트레이서
+프리셋이며 `--features gpu`로 활성화합니다. 위 이미지는 프로토타입이 렌더링한 것이고, 같은 설정에서
+엔진이 픽셀 단위로 재현합니다. 이미지, 텍스처, 메시, 폰트 파일은 쓰지 않습니다.
 
 | 하트 | 퀼링 | 젤리 |
 |---|---|---|
@@ -90,7 +95,25 @@ cargo run --release -p rust-motion-cli -- render \
 | **유리** | **꽃 뭉치** | **장난감 생물** |
 | ![공중에 떠 있는 투명한 유리 도형](assets/3d-art/glass.jpg) | ![윤기 나는 장난감 꽃과 블록 뭉치](assets/3d-art/flower-cluster.jpg) | ![막대사탕을 든 작은 장난감 생물](assets/3d-art/toy-creature.jpg) |
 
-각 프로젝트 실행 방법: [하트와 퀼링](examples/3d-art/hearts-quill/README.md), [젤리와 유리](examples/3d-art/jelly-glass/README.md), [꽃 뭉치와 장난감 생물](examples/3d-art/toys/README.md).
+```bash
+# CPU 패스 트레이서: 미리보기 약 3초, 스케치 1초 미만, 최종 512 spp 약 2분
+cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json --tier preview -o hearts.png
+cargo run --release -p rust-motion-cli -- scene3d render --preset quill --tier preview -o quill.png
+cargo run --release -p rust-motion-cli -- scene3d explain examples/3d/hearts.json
+
+# GPU SDF 프리셋(wgpu의 Metal/Vulkan/DX12): 미리보기 1~2초, 최종 1분 미만
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly --tier final --spp 1024 -o jelly.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset glass --tier final --spp 1024 -o glass.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset cluster --tier final --spp 512 -o cluster.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature --tier final --spp 512 -o creature.png
+```
+
+문서 단어, 티어, 실측 시간, 현재 범위(M1 문서와 6종 프리셋 아트워크, M2~M10 문서 어휘와 타임라인은
+아직 설계 단계)는 [3D 경로 추적 렌더링](docs/user-guide/scene3d-render.md)을 보세요. 참고용 독립
+프로토타입 프로젝트는 [`examples/3d-art`](examples/3d-art)에 남아 있습니다:
+[하트와 퀼링](examples/3d-art/hearts-quill/README.md),
+[젤리와 유리](examples/3d-art/jelly-glass/README.md),
+[꽃 뭉치와 장난감 생물](examples/3d-art/toys/README.md).
 
 ---
 
@@ -123,6 +146,8 @@ cargo install --locked rust-motion-cli
 # Homebrew (macOS, Linux x86-64)
 brew install rust-motion/tap/rust-motion
 ```
+
+> **1.3.0에는 아직 없습니다:** `--codec lossless`, `rust-motion remotion`, `rust-motion vector`, `rust-motion scene3d`, 폰트 폴백 목록은 `main`에 있으며 다음 릴리스에 포함됩니다. 지금 쓰려면 소스에서 빌드하세요: `cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`.
 
 ### 라이브러리
 
@@ -360,6 +385,7 @@ rust_motion.render_still("HelloWorld", frame=30, output="thumbnail.png")
 | [`rust-motion-cli`](crates/cli) | `rust-motion` 바이너리: render, serve, validate, inspect, probe, doctor, migrate. Rhai 런타임 |
 | [`rust-motion-composition`](crates/composition) | `SceneEmitter`, 시퀀싱, 시간 이벤트, Taffy 레이아웃, 3D 씬 헬퍼 |
 | [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR, CPU(`tiny-skia`) 및 GPU(`wgpu`) 래스터라이저, 필터, 텍스트 |
+| [`rust-motion-raytrace`](crates/raytrace) | CPU 패스 트레이서, GPU SDF 프리셋 및 버전 2 3D 씬 문서 |
 | [`rust-motion-typeface`](crates/typeface) | 코드로 그리는 내장 서체: 폰트 파일 없이 라틴, 그리스, 키릴 문자와 한글, 기호 표시 |
 | [`rust-motion-animation`](crates/animation) | 보간, 스프링 물리, 이징, 색상 전환 |
 | [`rust-motion-transitions`](crates/transitions) | 페이드, 슬라이드, 와이프, 플립, 아이리스, 줌 |

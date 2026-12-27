@@ -37,6 +37,7 @@ members = [
     "crates/geom",
     "crates/raster",
     "crates/paint",
+    "crates/raytrace",
     "crates/tablet",
     "crates/doc",
     "crates/vector",
@@ -125,6 +126,9 @@ proptest          = "1"
 # Parallelism
 rayon             = "1"
 
+# Deterministic scalar math for the 3D path tracer (identical bits on every platform)
+libm              = "0.2"
+
 # Web server & HTTP
 axum              = { version = "0.8", features = ["ws"] }
 tower-http        = { version = "0.6", features = ["fs", "trace", "cors"] }
@@ -149,6 +153,7 @@ rust-motion-paths       = { version = "2.0.0", path = "crates/paths" }
 rust-motion-captions    = { version = "2.0.0", path = "crates/captions" }
 rust-motion-noise       = { version = "2.0.0", path = "crates/noise" }
 rust-motion-typeface    = { version = "2.0.0", path = "crates/typeface" }
+rust-motion-raytrace    = { version = "2.0.0", path = "crates/raytrace" }
 rust-motion-rasterizer  = { version = "2.0.0", path = "crates/rasterizer" }
 rust-motion-charts      = { version = "2.0.0", path = "crates/charts" }
 rust-motion-h264enc     = { version = "2.0.0", path = "crates/h264enc" }
@@ -337,6 +342,9 @@ opt-level  = 3
 lto        = true
 codegen-units = 1
 strip      = true
+
+[profile.dev.package.rust-motion-raytrace]
+opt-level = 3
 
 [profile.server-dev]
 inherits = "dev"

@@ -1,0 +1,49 @@
+{
+  "version": 2,
+  "viewport": { "width": 1080, "height": 1350 },
+  "seed": 1,
+  "look": "twilight_bokeh",
+  "backdrop": { "type": "sweep", "colors": ["#e8aeb2", "#8e74ab"] },
+  "camera": { "view": "orbit", "lens": "normal", "above": 7.5, "aperture": "medium" },
+  "nodes": [
+    {
+      "id": "pim",
+      "shape": {
+        "type": "creature",
+        "species": "pim",
+        "prop": "lollipop",
+        "heart_badge": true,
+        "bokeh": 26
+      },
+      "material": {
+        "preset": "vinyl",
+        "skin": "#5fd3c0",
+        "skin_deep": "#2fa9a0",
+        "belly": "#fff0d6",
+        "blush": "#ff6f91",
+        "ear": "#ff5f57",
+        "bead": "#ffa326",
+        "lollipop_color": "#ff4f8f",
+        "lollipop_color2": "#fff0e4",
+        "badge_color": "#ff7a6b"
+      },
+      "arrange": { "type": "center" }
+    }
+  ],
+  "timeline": {
+    "duration": 2.0,
+    "fps": 24,
+    "loop": true,
+    "shots": [
+      {
+        "from": 0.0,
+        "to": 2.0,
+        "camera": { "move": "sway", "amount": 10.0 },
+        "actions": [
+          { "target": "pim", "verb": "bob", "amount": 0.06, "cycles": 2 },
+          { "target": "pim", "verb": "sway", "amount": 6.0, "cycles": 1 }
+        ]
+      }
+    ]
+  }
+}

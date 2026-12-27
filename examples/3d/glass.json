@@ -1,0 +1,50 @@
+{
+  "version": 2,
+  "viewport": { "width": 1080, "height": 1350 },
+  "seed": 7,
+  "look": "glass_prism",
+  "backdrop": { "type": "dark", "colors": ["#0c0c10"] },
+  "camera": { "view": "orbit", "lens": "long", "aperture": "medium" },
+  "nodes": [
+    {
+      "id": "hero_knot",
+      "shape": { "type": "glass_form", "form": "knot", "size": 1.05 },
+      "material": { "preset": "iridescent", "tint": "clear", "dispersion": 1.1, "coating": 0.22 },
+      "arrange": { "type": "center", "count": 1 }
+    },
+    {
+      "id": "gems",
+      "shape": { "type": "glass_form", "form": "gem", "size": 0.92 },
+      "material": { "preset": "crystal", "colors": { "palette": "glass_tints" }, "dispersion": 1.35 },
+      "arrange": { "type": "float", "count": 3, "spread": "normal", "depth": "normal" }
+    },
+    {
+      "id": "rings",
+      "shape": { "type": "glass_form", "form": "wavy_ring", "size": 0.9 },
+      "material": { "preset": "glass", "tint": "mint", "dispersion": 1.0 },
+      "arrange": { "type": "float", "count": 2, "spread": "wide", "depth": "deep" }
+    },
+    {
+      "id": "orbs",
+      "shape": { "type": "glass_form", "form": "orb", "size": 0.72 },
+      "material": { "preset": "iridescent", "colors": { "palette": "glass_tints" }, "coating": 0.3 },
+      "arrange": { "type": "float", "count": 6, "spread": "wide", "depth": "deep" }
+    }
+  ],
+  "timeline": {
+    "duration": 2.0,
+    "fps": 24,
+    "loop": true,
+    "shots": [
+      {
+        "from": 0.0,
+        "to": 2.0,
+        "camera": { "move": "sway", "amount": 10.0 },
+        "actions": [
+          { "target": "all", "verb": "float", "amount": 0.14, "cycles": 1 },
+          { "target": "all", "verb": "spin", "amount": 360.0, "cycles": 1 }
+        ]
+      }
+    ]
+  }
+}

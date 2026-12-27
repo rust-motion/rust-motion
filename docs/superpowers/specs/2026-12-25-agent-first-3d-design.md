@@ -1,9 +1,14 @@
 # Rust Motion 3D art: words in, path-traced film out
 
-Status: **proposed, not approved**. Date: 2026-12-25. Code references are to `main` at `a04a14af`.
+Status: **M1 slice and all six preset artworks implemented** in `rust-motion-raytrace` and
+`rust-motion scene3d` (see [3D path-traced rendering](../../user-guide/scene3d-render.md)); the
+remaining milestones and document words (M2+) are **proposed, not approved**. Date: 2026-12-25.
+Code references are to `main` at `a04a14af`.
 This file and [the vocabulary](2026-12-25-agent-first-3d-vocabulary.md) replace the earlier rasterization-first proposal; the rules
 kept from it are in the vocabulary.
-Nothing here is implemented in the engine, and no document below has been parsed by one.
+The M1 hearts document, the six preset artworks (hearts/quill on the CPU path tracer and
+jelly/glass/cluster/creature as GPU SDF presets behind `--features gpu`), the CLI and the CPU
+reference path tracer are implemented in the engine; nothing else below has been parsed by one.
 
 Companion files (`vocabulary.md` is committed beside this one; the others are evidence kept in
 `$S/design2`, outside the repository):
@@ -368,7 +373,7 @@ and Khronos Apache-2.0 notices (the Khronos port stays Apache-2.0).
 
 ## 8. Oracle and determinism
 
-This becomes **ADR 0010**, extending ADR 0001.
+This becomes **ADR 0014**, extending ADR 0001.
 
 - The CPU path tracer defines the frame for (document, settings, seed, frame index). A feature
   lands on the CPU first.
@@ -392,7 +397,7 @@ This becomes **ADR 0010**, extending ADR 0001.
 - Shaders never test `x != x`, use compensated summation or rely on subnormals (measured on Metal:
   fused multiply-add, flushed subnormals). Samples per dispatch is fixed (measured: batch 4
   against 16 changes pixels by up to one level; band height did not).
-- Before M7, ADR 0010 is amended with the heterogeneous-medium method (ray marching or delta
+- Before M7, ADR 0014 is amended with the heterogeneous-medium method (ray marching or delta
   tracking) and the spectral sampling scheme, chosen by measurement.
 
 A CPU/GPU comparison cannot see a mistake both share, so there are both kinds of check:
@@ -507,7 +512,7 @@ No denoiser.
 - `wgpu` in workspace dependencies; MSRV checked in CI or the claim removed.
 
 **M3. GPU twin, preview and the timeline node (L).** Needs M1, M2. `Render3D`, service, both
-backends, ADR 0010, denoiser, `preview`, host settings and report, Rust builders, Rhai
+backends, ADR 0014, denoiser, `preview`, host settings and report, Rust builders, Rhai
 `scene3d(document, x, y, w, h)` (the `t` argument arrives with timelines at M6).
 - Kernel differentials pass; image gates go from report-only to blocking in the closing PR.
 - `--strict-gpu` renders the node with no CPU island.
@@ -555,7 +560,7 @@ motion blur, MP4 with the built-in encoder, `--estimate`, `--resume`, the layer 
 - `--estimate` is within 30% of the measured time of a hearts camera move (p).
 - Two clips of one moving scene, fixed and animated noise, are watched and the default recorded.
 
-**M7. Glass and jelly (L).** Needs M5, M6 and the ADR 0010 amendment. Thin film, dispersion,
+**M7. Glass and jelly (L).** Needs M5, M6 and the ADR 0014 amendment. Thin film, dispersion,
 heterogeneous media and particles, mould and the glass shapes, `float`, the warp verbs, `springy`,
 surface emission, `halo`, floor light exclusion, glints; looks `jelly_night`, `crystal_night`.
 - Snell, Fresnel, Beer-Lambert and prism-deviation closed forms pass; GPU gates pass for the new
@@ -698,7 +703,7 @@ input validation first (all written out in `vocabulary.md`).
 11. **Jelly look:** accept the declared floor light exclusion, halo and cherry emission (see
     `spike/out/compare_jelly.png`), or lower M7 to the boosts-removed image. Default: accept.
 12. **Noise for finals.** Default: fixed; decided by watching at M6.
-13. **Pixel differences across GPU vendors** in finals. Default: acceptable within ADR 0010.
+13. **Pixel differences across GPU vendors** in finals. Default: acceptable within ADR 0014.
 14. **Glass refracting 2D layers beneath.** Default: not in the first release.
 15. **Version 1 glTF against maintainer decision 4.** Default: kept for version 1 only.
 16. **Publish `rust-motion-mcp`** and add `rust-motion mcp` at M11. Default: yes.
