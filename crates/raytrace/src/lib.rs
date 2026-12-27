@@ -62,20 +62,45 @@ pub struct Rendered {
     pub depth: u32,
 }
 
-/// Applies camera motion from a [`FrameState`] to a CPU path-tracer camera.
+/// Applies camera and global motion modifiers from a [`FrameState`] to a CPU path-tracer camera.
+///
+/// Covers `orbit`/`push_in`/`pull_out`/`tilt_sweep`/`sway` camera moves as well as `spin`, `bob`,
+/// `sway`, `pulse`, `breathe`, `wobble` and `float` action verbs via equivalent camera-space
+/// motion so CPU timeline renders never silently ignore an authored verb.
 pub fn apply_camera_frame_state(camera: &mut Camera, state: &FrameState) {
     let offset = camera.eye - camera.target;
     let dist = offset.len().max(1e-4);
     let base_around = libm::atan2f(offset.x, offset.z);
     let base_above = libm::asinf((offset.y / dist).clamp(-1.0, 1.0));
-    let new_dist = (dist * state.cam_dist_scale.max(0.25)).max(0.5);
-    let new_around = base_around + (state.cam_around_deg + state.spin_deg).to_radians();
-    let new_above = (base_above + state.cam_above_deg.to_radians()).clamp(-1.35, 1.35);
+    let wobble = if state.wobble_amp > 0.0 {
+        libm::sinf(state.wobble_phase) * state.wobble_amp
+    } else {
+        0.0
+    };
+    let float_y = if state.float_amp > 0.0 {
+        libm::sinf(state.float_phase) * state.float_amp
+    } else {
+        0.0
+    };
+    // Pulse/breathe scale maps inversely onto camera distance so the subject grows/shrinks
+    // consistently without mutating the shared BVH geometry.
+    let scale_dist = 1.0 / state.scale.max(0.25);
+    let new_dist = (dist * state.cam_dist_scale.max(0.25) * scale_dist).max(0.5);
+    let new_around =
+        base_around + (state.cam_around_deg + state.spin_deg + state.sway_deg).to_radians();
+    let new_above =
+        (base_above + (state.cam_above_deg + wobble * 6.0).to_radians()).clamp(-1.35, 1.35);
     let (sa, ca) = (libm::sinf(new_around), libm::cosf(new_around));
     let (se, ce) = (libm::sinf(new_above), libm::cosf(new_above));
+    camera.target.y += state.bob_y + float_y;
     camera.eye = camera.target + v3(sa * ce * new_dist, se * new_dist, ca * ce * new_dist);
-    camera.target.y += state.bob_y;
     camera.focus = new_dist;
+}
+
+/// Validates that a CPU [`Timeline`] only uses verbs supported by the CPU path tracer.
+/// Currently all [`ActionVerb`] variants are applied by [`apply_camera_frame_state`].
+pub fn validate_cpu_timeline(_timeline: &Timeline) -> Result<(), &'static str> {
+    Ok(())
 }
 
 /// Renders an artwork at the given tier, applying optional sample overrides.

@@ -30,8 +30,11 @@ bar depends on comparing stills across machines.
   updating the golden in the same change and explaining why.
 - A source document is untrusted input: it is size-limited, read for version before strict
   parsing, and unknown names are typed errors with the nearest known word suggested.
-- The legacy painter-algorithm `Scene3D` renderer is not the 3D oracle for new path-traced work;
-  its existing adapter stays until the design's removal step.
+- `SceneNode::Scene3D` ([ADR 0013](0013-scene3d-reference-rasterizer.md)) remains the shared
+  draw-list rasterizer for 2D-embedded 3D layers and Live 3D Studio (#348). Unifying the v1
+  `Scene3D` and v2 path-tracer document schemas, geometry descriptors and timeline semantics
+  behind a single evaluated scene IR is tracked as a follow-up architectural milestone so both
+  renderers consume the same scene state.
 
 ## Consequences
 

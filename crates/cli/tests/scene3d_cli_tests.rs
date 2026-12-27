@@ -444,6 +444,154 @@ fn scene3d_cpu_animation_sequence_resume_and_mp4() {
     assert!(fs::metadata(&mp4).unwrap().len() > 200);
 }
 
+#[test]
+fn scene3d_mp4_never_deletes_existing_user_frames_directory() {
+    let dir = tmp_dir("preserve_user_dir");
+    let user_dir = dir.join("movie_frames");
+    fs::create_dir_all(&user_dir).unwrap();
+    let sentinel = user_dir.join("keep.txt");
+    fs::write(&sentinel, b"do not delete user data").unwrap();
+
+    let mp4 = dir.join("movie.mp4");
+    let output = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--width",
+        "32",
+        "--height",
+        "32",
+        "--spp",
+        "1",
+        "--depth",
+        "1",
+        "--duration",
+        "0.2",
+        "--fps",
+        "10",
+        "--out",
+        mp4.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        sentinel.exists(),
+        "pre-existing movie_frames/keep.txt must not be deleted"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not delete user data");
+}
+
+#[test]
+fn scene3d_resume_rerenders_corrupted_frame_and_enforces_scale_budget() {
+    let dir = tmp_dir("resume_integrity");
+    let seq_dir = dir.join("seq");
+    let base_args = [
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--width",
+        "16",
+        "--height",
+        "20",
+        "--spp",
+        "1",
+        "--depth",
+        "1",
+        "--duration",
+        "0.2",
+        "--fps",
+        "10",
+        "--loop",
+        "--out",
+        seq_dir.to_str().unwrap(),
+        "--json",
+    ];
+    let first = run(&base_args);
+    assert!(first.status.success(), "{first:?}");
+
+    // Corrupt frame 0 after completion.
+    let f0 = seq_dir.join("frame_0000.png");
+    fs::write(&f0, b"corrupted png bytes").unwrap();
+
+    let mut resume_args = base_args.to_vec();
+    resume_args.push("--resume");
+    let resumed = run(&resume_args);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let rv: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(rv["rendered_frames"], 1, "corrupted frame 0 must re-render");
+    assert_eq!(rv["skipped_frames"], 1, "intact frame 1 must be skipped");
+    assert_eq!(
+        image::open(&f0)
+            .expect("re-rendered PNG decodes")
+            .dimensions(),
+        (16, 20)
+    );
+
+    // Extreme --scale (1080*16 = 17280) must be rejected by the final resolution budget.
+    let out = dir.join("huge.png");
+    let huge = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--scale",
+        "16",
+        "--spp",
+        "1",
+        "--out",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(huge.status.code(), Some(4), "{huge:?}");
+    let hv: serde_json::Value = serde_json::from_slice(&huge.stdout).unwrap();
+    assert_eq!(hv["code"], "resource_limit");
+    assert!(!out.exists());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn scene3d_animation_respects_gpu_bvh_backend() {
+    let dir = tmp_dir("anim_gpu_bvh");
+    let mp4 = dir.join("hearts_gpu_bvh.mp4");
+    let output = run(&[
+        "scene3d",
+        "render",
+        "--preset",
+        "hearts",
+        "--backend",
+        "gpu-bvh",
+        "--width",
+        "32",
+        "--height",
+        "32",
+        "--spp",
+        "1",
+        "--depth",
+        "1",
+        "--duration",
+        "0.2",
+        "--fps",
+        "10",
+        "--out",
+        mp4.to_str().unwrap(),
+        "--json",
+    ]);
+    if output.status.success() {
+        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(v["device"], "gpu-bvh", "{v}");
+        assert_eq!(v["frames"], 2);
+        assert!(v["adapter"].is_string(), "expected GPU adapter name: {v}");
+        assert!(fs::metadata(&mp4).unwrap().len() > 200);
+    } else {
+        // Without a hardware GPU adapter, fail explicitly rather than falling back to CPU.
+        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_ne!(v["device"], "cpu");
+    }
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 fn scene3d_gpu_editable_docs_render_still_and_mp4() {

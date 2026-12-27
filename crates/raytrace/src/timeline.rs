@@ -384,4 +384,46 @@ mod tests {
             assert_eq!(ActionVerb::parse(word).unwrap().name(), *word);
         }
     }
+
+    #[test]
+    fn every_action_verb_moves_cpu_camera_state() {
+        let base_cam = crate::Camera {
+            eye: crate::v3(0.0, 0.0, 15.0),
+            target: crate::v3(0.0, 0.0, 0.0),
+            up: crate::v3(0.0, 1.0, 0.0),
+            fov: 21.0,
+            aperture: 0.0,
+            focus: 15.0,
+        };
+        for word in ActionVerb::KNOWN {
+            let verb = ActionVerb::parse(word).unwrap();
+            let tl = Timeline {
+                duration: 2.0,
+                fps: 10.0,
+                loop_seamless: true,
+                shots: vec![Shot {
+                    from: 0.0,
+                    to: 2.0,
+                    camera: None,
+                    actions: vec![Action {
+                        target: "all".to_string(),
+                        verb,
+                        amount: verb.default_amount(),
+                        cycles: 1,
+                    }],
+                }],
+            };
+            let mut moved = false;
+            for frame in 0..tl.frame_count() {
+                let mut cam = base_cam;
+                crate::apply_camera_frame_state(&mut cam, &tl.evaluate(frame));
+                let delta = (cam.eye - base_cam.eye).len() + (cam.target - base_cam.target).len();
+                if delta > 1e-3 {
+                    moved = true;
+                    break;
+                }
+            }
+            assert!(moved, "ActionVerb::{verb:?} produced no CPU camera change");
+        }
+    }
 }

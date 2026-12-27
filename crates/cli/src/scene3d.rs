@@ -204,6 +204,14 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
             Scene3dPreset::Quill => art::quill(),
             _ => unreachable!(),
         };
+        let (rw, rh, _) = resolved_dimensions(
+            artwork.width,
+            artwork.height,
+            tier,
+            overrides,
+            args.seed.unwrap_or(artwork.seed),
+        );
+        validate_render_budget(rw, rh)?;
         artwork.grade.exposure *= args.exposure;
         artwork.camera.aperture *= args.aperture;
         let (rendered, device_label) = match args.backend {
@@ -237,6 +245,14 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
     match parsed {
         ParsedDocument::Cpu(doc) => {
             let mut artwork = doc.resolve().artwork;
+            let (rw, rh, _) = resolved_dimensions(
+                artwork.width,
+                artwork.height,
+                tier,
+                overrides,
+                args.seed.unwrap_or(artwork.seed),
+            );
+            validate_render_budget(rw, rh)?;
             artwork.grade.exposure *= args.exposure;
             artwork.camera.aperture *= args.aperture;
             let (rendered, device_label) = match args.backend {
@@ -290,6 +306,7 @@ fn run_inspect_gpu_preset(
         _ => 1,
     });
     let (width, height, spp) = resolved_dimensions(1080, 1350, tier, overrides, seed);
+    validate_render_budget(width, height)?;
     let options = GpuRenderOptions {
         width,
         height,
@@ -337,6 +354,7 @@ fn run_inspect_gpu_doc(
         overrides,
         seed,
     );
+    validate_render_budget(width, height)?;
     let options = GpuRenderOptions {
         width,
         height,
@@ -658,12 +676,59 @@ fn validate_render_args(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> 
     Ok(())
 }
 
+/// Hard resource caps enforced on final resolved dimensions (after `--scale` and even rounding).
+const MAX_RENDER_DIM: usize = 8192;
+const MAX_RENDER_PIXELS: u64 = 33_554_432; // 32 Mi pixels (e.g. 8192x4096)
+const MAX_ESTIMATED_BUFFER_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const RENDERER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Checks final post-scale dimensions and estimated frame/guide buffer footprint before allocation.
+fn validate_render_budget(width: usize, height: usize) -> Result<(), Scene3dFailure> {
+    if width == 0 || height == 0 {
+        return Err(Scene3dFailure::validation(
+            format!("resolved dimensions must be positive, got {width}x{height}"),
+            "invalid_value",
+        ));
+    }
+    if width > MAX_RENDER_DIM || height > MAX_RENDER_DIM {
+        return Err(Scene3dFailure::validation(
+            format!(
+                "resolved dimensions {width}x{height} exceed the maximum of {MAX_RENDER_DIM}px per side"
+            ),
+            "resource_limit",
+        ));
+    }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if pixels > MAX_RENDER_PIXELS {
+        return Err(Scene3dFailure::validation(
+            format!(
+                "resolved frame has {pixels} pixels ({width}x{height}), exceeding the {MAX_RENDER_PIXELS} pixel budget"
+            ),
+            "resource_limit",
+        ));
+    }
+    // Estimate accum (16B) + guide_a (16B) + guide_n (16B) + staging (16B) + RGB8 (3B) = 67 B/px.
+    let est_bytes = pixels.saturating_mul(67);
+    if est_bytes > MAX_ESTIMATED_BUFFER_BYTES {
+        return Err(Scene3dFailure::validation(
+            format!(
+                "estimated render buffers ({} MiB) exceed the {} MiB budget",
+                est_bytes / (1024 * 1024),
+                MAX_ESTIMATED_BUFFER_BYTES / (1024 * 1024)
+            ),
+            "resource_limit",
+        ));
+    }
+    Ok(())
+}
+
 /// Output mode inferred from `--out` and whether a timeline is active.
 enum OutputTarget {
     VideoMp4 {
         video_path: PathBuf,
         frames_dir: PathBuf,
-        keep_frames: bool,
+        /// Only true when this run created a fresh unique temp directory that it owns.
+        owns_frames_dir: bool,
     },
     FrameSequence {
         frames_dir: PathBuf,
@@ -694,22 +759,33 @@ fn resolve_output_target(
     let out_str = out.to_string_lossy();
 
     if is_video_ext(&out) {
-        let frames_dir = args.frames_dir.clone().unwrap_or_else(|| {
-            let parent = out
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-            parent.join(format!("{stem}_frames"))
-        });
         ensure_parent_dir(&out)?;
-        fs::create_dir_all(&frames_dir)
-            .map_err(|e| Scene3dFailure::io(format!("{}: {e}", frames_dir.display())))?;
-        let keep_frames = args.keep_frames || args.resume || args.frames_dir.is_some();
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+
+        let (frames_dir, owns_frames_dir) = if let Some(explicit) = &args.frames_dir {
+            fs::create_dir_all(explicit)
+                .map_err(|e| Scene3dFailure::io(format!("{}: {e}", explicit.display())))?;
+            // Never delete a caller-provided directory.
+            (explicit.clone(), false)
+        } else if args.keep_frames || args.resume {
+            let stable = parent.join(format!("{stem}_frames"));
+            fs::create_dir_all(&stable)
+                .map_err(|e| Scene3dFailure::io(format!("{}: {e}", stable.display())))?;
+            (stable, false)
+        } else {
+            // Create a unique scratch directory owned exclusively by this run so any pre-existing
+            // `<stem>_frames` directory containing user files is never touched or removed.
+            let unique = create_owned_temp_dir(parent, stem)?;
+            (unique, true)
+        };
         return Ok(OutputTarget::VideoMp4 {
             video_path: out,
             frames_dir,
-            keep_frames,
+            owns_frames_dir,
         });
     }
 
@@ -804,8 +880,60 @@ fn write_png_atomic(
     })
 }
 
+/// Atomically creates a new directory guaranteed not to have existed before this invocation.
+fn create_owned_temp_dir(parent: &Path, stem: &str) -> Result<PathBuf, Scene3dFailure> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..32u64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}_frames_{pid}_{nanos}_{seq}_{attempt}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Scene3dFailure::io(format!("{}: {e}", candidate.display())));
+            }
+        }
+    }
+    Err(Scene3dFailure::io(format!(
+        "could not create a unique temporary frames directory under {}",
+        parent.display()
+    )))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn file_sha256_and_len(path: &Path) -> Option<(String, u64)> {
+    let bytes = fs::read(path).ok()?;
+    let len = bytes.len() as u64;
+    Some((sha256_hex(&bytes), len))
+}
+
 fn write_png(output: &Path, rgb: &[u8], width: usize, height: usize) -> Result<(), Scene3dFailure> {
     write_png_atomic(output, rgb, width, height)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct FrameRecord {
+    sha256: String,
+    bytes: u64,
+    width: usize,
+    height: usize,
+    backend: String,
+    renderer_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -816,7 +944,76 @@ struct ResumeManifest {
     height: usize,
     total_frames: u32,
     fps: f64,
+    #[serde(default)]
+    backend: String,
+    #[serde(default)]
+    renderer_version: String,
     completed_frames: Vec<u32>,
+    #[serde(default)]
+    frame_records: std::collections::BTreeMap<u32, FrameRecord>,
+}
+
+fn frame_matches_manifest(
+    manifest: &ResumeManifest,
+    frame: u32,
+    frame_path: &Path,
+    width: usize,
+    height: usize,
+    backend: &str,
+) -> bool {
+    if !manifest.completed_frames.contains(&frame) || !frame_path.exists() {
+        return false;
+    }
+    let Some(record) = manifest.frame_records.get(&frame) else {
+        return false;
+    };
+    if record.width != width
+        || record.height != height
+        || record.backend != backend
+        || record.renderer_version != RENDERER_VERSION
+    {
+        return false;
+    }
+    let Some((digest, len)) = file_sha256_and_len(frame_path) else {
+        return false;
+    };
+    if len != record.bytes || digest != record.sha256 {
+        return false;
+    }
+    // Verify the PNG header dimensions match the expected frame dimensions.
+    image::image_dimensions(frame_path)
+        .is_ok_and(|(w, h)| w as usize == width && h as usize == height)
+}
+
+fn record_completed_frame(
+    manifest: &mut ResumeManifest,
+    frame: u32,
+    frame_path: &Path,
+    width: usize,
+    height: usize,
+    backend: &str,
+) -> Result<(), Scene3dFailure> {
+    let (sha256, bytes) = file_sha256_and_len(frame_path).ok_or_else(|| {
+        Scene3dFailure::io(format!(
+            "{}: could not hash written frame",
+            frame_path.display()
+        ))
+    })?;
+    if !manifest.completed_frames.contains(&frame) {
+        manifest.completed_frames.push(frame);
+    }
+    manifest.frame_records.insert(
+        frame,
+        FrameRecord {
+            sha256,
+            bytes,
+            width,
+            height,
+            backend: backend.to_string(),
+            renderer_version: RENDERER_VERSION.to_string(),
+        },
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -839,6 +1036,7 @@ fn manifest_fingerprint(
 ) -> String {
     let mut hasher = Sha256::new();
     let payload = json!({
+        "renderer_version": RENDERER_VERSION,
         "source": source_tag,
         "device": device,
         "width": width,
@@ -869,6 +1067,7 @@ fn manifest_fingerprint(
 fn load_or_init_manifest(
     frames_dir: &Path,
     fingerprint: &str,
+    backend: &str,
     width: usize,
     height: usize,
     total_frames: u32,
@@ -889,6 +1088,8 @@ fn load_or_init_manifest(
             || manifest.width != width
             || manifest.height != height
             || manifest.total_frames != total_frames
+            || manifest.backend != backend
+            || manifest.renderer_version != RENDERER_VERSION
         {
             return Err(Scene3dFailure::validation(
                 format!(
@@ -901,13 +1102,16 @@ fn load_or_init_manifest(
         return Ok(manifest);
     }
     let manifest = ResumeManifest {
-        version: 1,
+        version: 2,
         fingerprint: fingerprint.to_string(),
         width,
         height,
         total_frames,
         fps,
+        backend: backend.to_string(),
+        renderer_version: RENDERER_VERSION.to_string(),
         completed_frames: Vec::new(),
+        frame_records: std::collections::BTreeMap::new(),
     };
     save_manifest(frames_dir, &manifest)?;
     Ok(manifest)
@@ -1108,6 +1312,184 @@ fn backend_label(backend: Scene3dBackend) -> &'static str {
     }
 }
 
+/// Reusable backend session for multi-frame CPU-oracle animations (`cpu`, `gpu-bvh`, `metal-rt`).
+/// Compiles shaders, initializes the GPU device and flattens static BVH geometry once per run.
+enum AnimBackendSession {
+    Cpu,
+    #[cfg(feature = "gpu")]
+    GpuBvh {
+        session: GpuBvhSession,
+        flattened: Box<rust_motion_raytrace::gpu::FlattenedScene>,
+        denoise: bool,
+    },
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    MetalRt {
+        session: rust_motion_raytrace::gpu::MetalRtSession,
+        denoise: bool,
+    },
+}
+
+impl AnimBackendSession {
+    fn new(
+        backend: Scene3dBackend,
+        artwork: &Artwork,
+        denoise: bool,
+    ) -> Result<Self, Scene3dFailure> {
+        match backend {
+            Scene3dBackend::Cpu => Ok(Self::Cpu),
+            #[cfg(feature = "gpu")]
+            Scene3dBackend::GpuBvh => {
+                let session = GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?;
+                let flattened = Box::new(rust_motion_raytrace::gpu::flatten_scene(&artwork.scene));
+                Ok(Self::GpuBvh {
+                    session,
+                    flattened,
+                    denoise,
+                })
+            }
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Scene3dBackend::MetalRt => {
+                let session =
+                    rust_motion_raytrace::gpu::MetalRtSession::new().map_err(gpu_failure)?;
+                Ok(Self::MetalRt { session, denoise })
+            }
+            #[cfg(not(all(target_os = "macos", feature = "metal")))]
+            Scene3dBackend::MetalRt => {
+                let _ = (artwork, denoise);
+                Err(Scene3dFailure {
+                    exit_code: EXIT_GENERAL_ERROR,
+                    message: "backend `metal-rt` requires macOS and --features metal".to_string(),
+                    code: Some("metal_rt_unavailable"),
+                })
+            }
+            #[cfg(feature = "gpu")]
+            Scene3dBackend::Optix => {
+                let _ = GpuBvhSession::new(AccelBackend::Optix).map_err(gpu_failure)?;
+                unreachable!()
+            }
+            #[cfg(not(feature = "gpu"))]
+            Scene3dBackend::GpuBvh | Scene3dBackend::Optix => {
+                let _ = (artwork, denoise);
+                Err(Scene3dFailure {
+                    exit_code: EXIT_GENERAL_ERROR,
+                    message: format!(
+                        "backend `{backend:?}` needs a GPU build: rebuild with --features gpu"
+                    ),
+                    code: Some("gpu_unavailable"),
+                })
+            }
+        }
+    }
+
+    fn adapter(&self) -> Option<&str> {
+        match self {
+            Self::Cpu => None,
+            #[cfg(feature = "gpu")]
+            Self::GpuBvh { session, .. } => Some(&session.adapter),
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::MetalRt { session, .. } => Some(&session.adapter),
+        }
+    }
+
+    fn render_frame(
+        &mut self,
+        artwork: &Artwork,
+        tier: Tier,
+        seed: u32,
+        overrides: SampleOverrides,
+    ) -> Result<rust_motion_raytrace::Rendered, Scene3dFailure> {
+        match self {
+            Self::Cpu => Ok(render_artwork(artwork, tier, Some(seed), overrides)),
+            #[cfg(feature = "gpu")]
+            Self::GpuBvh {
+                session,
+                flattened,
+                denoise,
+            } => {
+                let (settings, grade) =
+                    resolved_cpu_settings_and_grade(artwork, tier, seed, overrides);
+                let out = session.render_flattened(
+                    &artwork.scene,
+                    flattened,
+                    &artwork.camera,
+                    &settings,
+                    &grade,
+                    *denoise,
+                );
+                Ok(rust_motion_raytrace::Rendered {
+                    rgb: out.rgb,
+                    width: out.width,
+                    height: out.height,
+                    max_spp: out.max_spp,
+                    mean_spp: f64::from(out.max_spp),
+                    depth: settings.depth,
+                })
+            }
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::MetalRt { session, denoise } => {
+                let (settings, grade) =
+                    resolved_cpu_settings_and_grade(artwork, tier, seed, overrides);
+                let out = session.render_scene(
+                    &artwork.scene,
+                    &artwork.camera,
+                    &settings,
+                    &grade,
+                    *denoise,
+                );
+                Ok(rust_motion_raytrace::Rendered {
+                    rgb: out.rgb,
+                    width: out.width,
+                    height: out.height,
+                    max_spp: out.max_spp,
+                    mean_spp: f64::from(out.max_spp),
+                    depth: settings.depth,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn resolved_cpu_settings_and_grade(
+    artwork: &Artwork,
+    tier: Tier,
+    seed: u32,
+    overrides: SampleOverrides,
+) -> (rust_motion_raytrace::Settings, rust_motion_raytrace::Grade) {
+    let mut settings = tier.settings(artwork.width, artwork.height, seed);
+    if let Some(spp) = overrides.spp {
+        settings.spp = spp.max(1);
+    }
+    if let Some(depth) = overrides.depth {
+        settings.depth = depth.max(1);
+    }
+    if let Some(scale) = overrides.scale {
+        let scale = scale.max(0.01);
+        settings.width = ((artwork.width as f32 * scale).round() as usize).max(1);
+        settings.height = ((artwork.height as f32 * scale).round() as usize).max(1);
+    }
+    if let Some(w) = overrides.width {
+        settings.width = w.max(1);
+    }
+    if let Some(h) = overrides.height {
+        settings.height = h.max(1);
+    }
+    if let Some(multi_ggx) = overrides.multi_ggx {
+        settings.multi_ggx = multi_ggx;
+    }
+    if let Some(st) = overrides.shadow_terminator {
+        settings.shadow_terminator = st.clamp(0.0, 1.0);
+    }
+    let grade = rust_motion_raytrace::Grade {
+        exposure: artwork.grade.exposure * overrides.exposure.unwrap_or(1.0),
+        bloom: artwork.grade.bloom,
+        vignette: artwork.grade.vignette,
+        saturation: artwork.grade.saturation,
+        tonemap: overrides.tonemap.unwrap_or(artwork.grade.tonemap),
+    };
+    (settings, grade)
+}
+
 #[cfg(feature = "gpu")]
 fn render_scene_gpu_bvh(
     artwork: &Artwork,
@@ -1249,6 +1631,15 @@ fn run_cpu_render_inner(
         shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
     };
 
+    let (resolved_w, resolved_h, _) = resolved_dimensions(
+        artwork.width,
+        artwork.height,
+        tier,
+        overrides,
+        args.seed.unwrap_or(artwork.seed),
+    );
+    validate_render_budget(resolved_w, resolved_h)?;
+
     let Some(tl) = timeline else {
         let output = args
             .out
@@ -1333,21 +1724,21 @@ fn run_cpu_render_inner(
     );
     let seed = args.seed.unwrap_or(artwork.seed);
     let total_frames = tl.frame_count();
-    let (frames_dir, pattern, video_opt, keep_frames) = match &target {
+    let (frames_dir, pattern, video_opt, owns_frames_dir) = match &target {
         OutputTarget::VideoMp4 {
             video_path,
             frames_dir,
-            keep_frames,
+            owns_frames_dir,
         } => (
             frames_dir.as_path(),
             None,
             Some(video_path.as_path()),
-            *keep_frames,
+            *owns_frames_dir,
         ),
         OutputTarget::FrameSequence {
             frames_dir,
             pattern,
-        } => (frames_dir.as_path(), pattern.as_deref(), None, true),
+        } => (frames_dir.as_path(), pattern.as_deref(), None, false),
     };
     if video_opt.is_some() {
         if args.width.is_none() {
@@ -1363,22 +1754,27 @@ fn run_cpu_render_inner(
             ));
         }
     }
+    validate_render_budget(base_settings_w, base_settings_h)?;
+    rust_motion_raytrace::validate_cpu_timeline(&tl)
+        .map_err(|msg| Scene3dFailure::validation(msg, "invalid_value"))?;
     let overrides = SampleOverrides {
         width: Some(base_settings_w),
         height: Some(base_settings_h),
         ..overrides
     };
 
+    let device_label = backend_label(args.backend);
+    let use_denoise = args.backend != Scene3dBackend::Cpu && args.denoise;
     let fp = manifest_fingerprint(
         source_tag,
-        "cpu",
+        device_label,
         base_settings_w,
         base_settings_h,
         base_spp,
         seed,
         args.exposure,
         args.aperture,
-        false,
+        use_denoise,
         overrides.depth,
         overrides.noise,
         tonemap_of(args.tonemap),
@@ -1389,30 +1785,49 @@ fn run_cpu_render_inner(
     let mut manifest = load_or_init_manifest(
         frames_dir,
         &fp,
+        device_label,
         base_settings_w,
         base_settings_h,
         total_frames,
         tl.fps,
         args.resume,
     )?;
+
+    // Build reusable backend session (and pre-flattened BVH for gpu-bvh) ONCE per animation.
+    let mut anim_session = AnimBackendSession::new(args.backend, &artwork, use_denoise)?;
+
     let base_cam = artwork.camera;
     let mut rendered_count = 0u32;
     let mut skipped_count = 0u32;
     let render_start = Instant::now();
     for frame in 0..total_frames {
         let frame_path = frames_dir.join(format_frame_name(frame, pattern));
-        if args.resume && manifest.completed_frames.contains(&frame) && frame_path.exists() {
+        if args.resume
+            && frame_matches_manifest(
+                &manifest,
+                frame,
+                &frame_path,
+                base_settings_w,
+                base_settings_h,
+                device_label,
+            )
+        {
             skipped_count += 1;
             continue;
         }
         let state = tl.evaluate(frame);
         artwork.camera = base_cam;
         apply_camera_frame_state(&mut artwork.camera, &state);
-        let rendered = render_artwork(&artwork, tier, Some(seed), overrides);
+        let rendered = anim_session.render_frame(&artwork, tier, seed, overrides)?;
         write_png_atomic(&frame_path, &rendered.rgb, rendered.width, rendered.height)?;
-        if !manifest.completed_frames.contains(&frame) {
-            manifest.completed_frames.push(frame);
-        }
+        record_completed_frame(
+            &mut manifest,
+            frame,
+            &frame_path,
+            rendered.width,
+            rendered.height,
+            device_label,
+        )?;
         save_manifest(frames_dir, &manifest)?;
         rendered_count += 1;
     }
@@ -1431,18 +1846,19 @@ fn run_cpu_render_inner(
             args.crf,
         )?;
         encode_s = enc_start.elapsed().as_secs_f64();
-        if !keep_frames {
+        if owns_frames_dir {
             let _ = fs::remove_dir_all(frames_dir);
         }
         vp.display().to_string()
     } else {
         frames_dir.display().to_string()
     };
+    let adapter = anim_session.adapter();
     emit_anim_summary(
         json_mode,
         &name,
-        "cpu",
-        None,
+        device_label,
+        adapter,
         &out_display,
         base_settings_w,
         base_settings_h,
@@ -1454,7 +1870,7 @@ fn run_cpu_render_inner(
         tl.loop_seamless,
         base_spp,
         seed,
-        false,
+        use_denoise,
         render_elapsed.as_secs_f64(),
         encode_s,
         started.elapsed().as_secs_f64(),
@@ -1671,6 +2087,7 @@ fn run_gpu_common(
             height = round_even(height);
         }
     }
+    validate_render_budget(width, height)?;
     let options = GpuRenderOptions {
         width,
         height,
@@ -1755,21 +2172,21 @@ fn run_gpu_common(
 
     let target = resolve_output_target(args, name)?;
     let total_frames = tl.frame_count();
-    let (frames_dir, pattern, video_opt, keep_frames) = match &target {
+    let (frames_dir, pattern, video_opt, owns_frames_dir) = match &target {
         OutputTarget::VideoMp4 {
             video_path,
             frames_dir,
-            keep_frames,
+            owns_frames_dir,
         } => (
             frames_dir.as_path(),
             None,
             Some(video_path.as_path()),
-            *keep_frames,
+            *owns_frames_dir,
         ),
         OutputTarget::FrameSequence {
             frames_dir,
             pattern,
-        } => (frames_dir.as_path(), pattern.as_deref(), None, true),
+        } => (frames_dir.as_path(), pattern.as_deref(), None, false),
     };
     if video_opt.is_some() && (!width.is_multiple_of(2) || !height.is_multiple_of(2)) {
         return Err(Scene3dFailure::validation(
@@ -1798,6 +2215,7 @@ fn run_gpu_common(
     let mut manifest = load_or_init_manifest(
         frames_dir,
         &fp,
+        "gpu",
         width,
         height,
         total_frames,
@@ -1810,7 +2228,9 @@ fn run_gpu_common(
     let render_start = Instant::now();
     for frame in 0..total_frames {
         let frame_path = frames_dir.join(format_frame_name(frame, pattern));
-        if args.resume && manifest.completed_frames.contains(&frame) && frame_path.exists() {
+        if args.resume
+            && frame_matches_manifest(&manifest, frame, &frame_path, width, height, "gpu")
+        {
             skipped_count += 1;
             continue;
         }
@@ -1821,9 +2241,14 @@ fn run_gpu_common(
         }
         .map_err(gpu_failure)?;
         write_png_atomic(&frame_path, &rendered.rgb, rendered.width, rendered.height)?;
-        if !manifest.completed_frames.contains(&frame) {
-            manifest.completed_frames.push(frame);
-        }
+        record_completed_frame(
+            &mut manifest,
+            frame,
+            &frame_path,
+            rendered.width,
+            rendered.height,
+            "gpu",
+        )?;
         save_manifest(frames_dir, &manifest)?;
         rendered_count += 1;
     }
@@ -1842,7 +2267,7 @@ fn run_gpu_common(
             args.crf,
         )?;
         encode_s = enc_start.elapsed().as_secs_f64();
-        if !keep_frames {
+        if owns_frames_dir {
             let _ = fs::remove_dir_all(frames_dir);
         }
         vp.display().to_string()
