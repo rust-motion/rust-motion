@@ -4,7 +4,7 @@ use crate::bvh::{Aabb, Bvh};
 use crate::math::{v3, Affine, V3};
 use crate::rng::hash2;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Material {
     pub base: V3,
     pub roughness: f32,
@@ -82,10 +82,14 @@ mod tests {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MeshData {
     pub pos: Vec<V3>,
     pub nrm: Vec<V3>,
+    /// Optional per-vertex UV coordinates (`TEXCOORD_0`). Empty for legacy procedural meshes.
+    pub uv: Vec<[f32; 2]>,
+    /// Optional per-vertex tangent vector `(tx, ty, tz, handedness)`.
+    pub tangent: Vec<[f32; 4]>,
     /// Vertex indices and a material slot per triangle.
     pub tris: Vec<([u32; 3], u16)>,
 }
@@ -96,8 +100,70 @@ impl MeshData {
         self.nrm.push(n);
         self.pos.len() as u32 - 1
     }
+    pub fn push_uv(&mut self, p: V3, n: V3, uv: [f32; 2]) -> u32 {
+        let id = self.push(p, n);
+        if self.uv.len() < id as usize {
+            self.uv.resize(id as usize, [0.0, 0.0]);
+        }
+        self.uv.push(uv);
+        id
+    }
     pub fn tri(&mut self, a: u32, b: u32, c: u32, mat: u16) {
         self.tris.push(([a, b, c], mat));
+    }
+    /// Computes deterministic per-vertex orthogonalized tangents from positions, normals and UVs.
+    /// Does nothing when UV coordinates are absent.
+    pub fn compute_tangents(&mut self) {
+        let n = self.pos.len();
+        if n == 0 || self.uv.len() != n || self.nrm.len() != n {
+            return;
+        }
+        let mut tan1 = vec![V3::ZERO; n];
+        let mut tan2 = vec![V3::ZERO; n];
+        for &(tri, _) in &self.tris {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            let e1 = self.pos[i1] - self.pos[i0];
+            let e2 = self.pos[i2] - self.pos[i0];
+            let du1 = self.uv[i1][0] - self.uv[i0][0];
+            let dv1 = self.uv[i1][1] - self.uv[i0][1];
+            let du2 = self.uv[i2][0] - self.uv[i0][0];
+            let dv2 = self.uv[i2][1] - self.uv[i0][1];
+            let det = du1 * dv2 - du2 * dv1;
+            if det.abs() < 1e-8 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let sdir = (e1 * dv2 - e2 * dv1) * inv;
+            let tdir = (e2 * du1 - e1 * du2) * inv;
+            tan1[i0] += sdir;
+            tan1[i1] += sdir;
+            tan1[i2] += sdir;
+            tan2[i0] += tdir;
+            tan2[i1] += tdir;
+            tan2[i2] += tdir;
+        }
+        self.tangent.clear();
+        self.tangent.reserve(n);
+        for i in 0..n {
+            let nrm = self.nrm[i].norm();
+            let t = tan1[i];
+            let ortho = t - nrm * nrm.dot(t);
+            if ortho.len() > 1e-6 {
+                let u = ortho.norm();
+                let w = if nrm.cross(t).dot(tan2[i]) < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                self.tangent.push([u.x, u.y, u.z, w]);
+            } else {
+                let (b0, _) = crate::math::basis(nrm);
+                self.tangent.push([b0.x, b0.y, b0.z, 1.0]);
+            }
+        }
     }
 }
 

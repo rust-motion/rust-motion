@@ -17,17 +17,21 @@
 //! integrator follows standard published GGX/visible-normal/MIS methods. See the
 //! module docs for the exact references.
 
+pub mod anim_clip;
 pub mod art;
 pub mod denoise;
 pub mod depsgraph;
 pub mod document;
 pub mod document_ext;
 pub mod eval;
+pub mod gltf;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod material_graph;
 pub mod math;
 pub mod post;
 pub mod render;
+pub mod rig;
 pub mod scene;
 pub mod timeline;
 pub mod volume;
@@ -37,6 +41,10 @@ mod inflate;
 pub mod inspect;
 mod rng;
 
+pub use anim_clip::{
+    AnimationClip, AnimationLayer, AnimationMixer, BlendMode, ClipSample, Interpolation,
+    KeyframeCurve, MorphWeightCurve, Quat, TransformTrack, TrsPose,
+};
 pub use art::Artwork;
 pub use depsgraph::{DepsGraphStats, DirtyFlags, SceneDepsGraph, SceneSignature};
 pub use document::{
@@ -48,10 +56,22 @@ pub use eval::{
     apply_evaluated_nodes, compile_timeline_frame, validate_timeline_targets, CameraPose,
     EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose, NodeTransform,
 };
+pub use gltf::{
+    load_glb, load_gltf_json, GltfAsset, GltfError, GltfMaterial, GltfMesh, GltfNode, GltfPrimitive,
+};
 pub use inspect::{analyze_rgb, FrameReport, InspectWarning};
+pub use material_graph::{
+    MaterialError, MaterialGraph, MaterialNode, NodeRef, SocketType, SocketValue, SurfaceSample,
+    TextureImage, WrapMode,
+};
 pub use math::{hex, v3, Affine, V3};
 pub use post::{agx_map, develop, Grade, ToneMap};
 pub use render::{render, Camera, Settings, Tier};
+pub use rig::{
+    apply_morph_targets, apply_skinning, mat4_identity, mat4_mul, mat4_transform_point,
+    mat4_transform_vector, retarget_pose, solve_fabrik_ik, BoneMap, IkSolution, Joint, MorphTarget,
+    Skeleton, SkinVertex,
+};
 pub use scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
 pub use timeline::{Action, ActionVerb, CameraMotion, CameraMove, FrameState, Shot, Timeline};
 

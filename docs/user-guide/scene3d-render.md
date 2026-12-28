@@ -65,6 +65,25 @@ Scene evaluation foundation (`rust_motion_raytrace::depsgraph`, `rust_motion_ray
   transforms (`translation`, `rotation_xyz_rad`, `scale`) and rejects unknown targets explicitly;
   `EvaluatedSceneIr` defines the backend-neutral frame snapshot bridging ADR 0013 and ADR 0014.
 
+Asset import, material graphs and character animation (pure Rust, `libm`-only determinism):
+- **glTF 2.0 / GLB (`rust_motion_raytrace::gltf`)**: `load_gltf_json` (embedded `data:` base64
+  buffers) and `load_glb` parse nodes, meshes (`POSITION`/`NORMAL`/`TEXCOORD_0`/`TANGENT`/
+  `JOINTS_0`/`WEIGHTS_0`/morph targets), PBR materials, skins and `STEP`/`LINEAR`/`CUBICSPLINE`
+  animation clips with explicit resource limits. `GltfAsset::build_scene(clip, time_s)` converts
+  glTF `+Y`-up coordinates into the ray tracer's `+Z`-up frame with morph targets and skeletal
+  linear-blend skinning applied.
+- **Textures & Material Graph IR (`rust_motion_raytrace::material_graph`)**: `MeshData` carries
+  optional `uv`/`tangent` attributes (`compute_tangents()`, left empty on legacy procedural meshes
+  so M1 golden digests stay identical). `TextureImage` supports `Repeat`/`ClampToEdge`/
+  `MirroredRepeat`, bilinear sampling, sRGB-to-linear conversion and tangent-space normal maps;
+  `MaterialGraph` validates cycles, socket types and texture slots and compiles to `Material`.
+- **Animation Mixer (`rust_motion_raytrace::anim_clip`)**: `AnimationClip`, `KeyframeCurve`,
+  `MorphWeightCurve` and `AnimationMixer` support multi-layer `Override`/`Additive` blending,
+  crossfades and per-layer `node_mask` filtering.
+- **Rigging, IK & Retargeting (`rust_motion_raytrace::rig`)**: `Skeleton` FK and skinning
+  matrices, `apply_skinning` (LBS), `apply_morph_targets`, `solve_fabrik_ik` (segment-preserving
+  chain IK), and `retarget_pose` (cross-skeleton rotation-delta transfer via `BoneMap`).
+
 ```bash
 # Apple Silicon native hardware ray tracing (requires --features "gpu metal")
 cargo run -p rust-motion-cli --features "gpu metal" -- scene3d render --preset quill \
