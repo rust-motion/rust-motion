@@ -95,7 +95,7 @@ urlencoding       = "2.1"
 
 # Image / rasterizer
 gif               = "0.14"
-weezl             = "0.1"
+weezl             = "0.2"
 image             = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "rayon"] }
 tiny-skia         = "0.12"
 resvg             = { version = "0.51", default-features = false }
