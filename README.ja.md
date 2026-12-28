@@ -181,7 +181,7 @@ rust-motion render --composition HelloWorld --backend gpu -o video.mp4   # ま�
 - GPU の出力は [conformance の許容誤差](docs/architecture/backends.md)内で CPU リファレンスと一致しますが、バイト単位で同一ではありません。
 - GPU 経路が実装していない内容は CPU で描画し、結果にその数を記録します。`--strict-gpu` を指定するとエラーになります。
 - Apple Silicon と NVIDIA のハードウェアで検証済みです。AMD と Intel の GPU は未検証です。
-- 単純なシーンでは GPU が自動的に速いわけではありません。`--profile` か [GPU ベンチマーク](docs/performance/benchmarks.md#gpu-benchmark)で比較してください。
+- GPU が常に速いわけではありません。Apple M4 Pro で 1080p から 8K まで測定したところ、ベクター・エフェクト・ノイズ・3D のシーンでは CPU の 1.2〜4.3 倍のフレーム/秒でレンダリングし、テキストだけ、画像だけのシーンでは CPU のほうが速い結果でした (エンコードを除くレンダリングのみ: [測定結果](docs/performance/benchmarks.md#hardware-measurement-apple-m4-pro-2026-12-28))。
 
 `shader()` ノードは自分で書いた WGSL を実行します。これは GPU でのみ可能です。
 

@@ -181,7 +181,7 @@ rust-motion render --composition HelloWorld --backend gpu -o video.mp4   # 또�
 - GPU 출력은 [conformance 허용 오차](docs/architecture/backends.md) 안에서 CPU 기준과 일치하며, 바이트 단위로 같지는 않습니다.
 - GPU 경로가 구현하지 않은 내용은 CPU로 그리고 결과에 그 수를 기록합니다. `--strict-gpu`를 주면 오류가 됩니다.
 - Apple Silicon과 NVIDIA 하드웨어에서 검증했습니다. AMD와 Intel GPU는 검증하지 않았습니다.
-- 단순한 장면에서는 GPU가 자동으로 더 빠르지 않습니다. `--profile`이나 [GPU 벤치마크](docs/performance/benchmarks.md#gpu-benchmark)로 비교하세요.
+- GPU가 항상 더 빠른 것은 아닙니다. Apple M4 Pro에서 1080p~8K를 측정했을 때 벡터·효과·노이즈·3D 장면은 CPU보다 초당 1.2~4.3배 많은 프레임을 렌더링했고, 텍스트만 있거나 이미지만 있는 장면은 CPU가 더 빨랐습니다(인코딩을 뺀 렌더링만 측정: [측정 결과](docs/performance/benchmarks.md#hardware-measurement-apple-m4-pro-2026-12-28)).
 
 `shader()` 노드는 작성한 WGSL을 실행하며, 이는 GPU에서만 가능합니다.
 

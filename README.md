@@ -181,7 +181,7 @@ What to know before relying on it:
 - GPU output matches the CPU reference within the [conformance tolerances](docs/architecture/backends.md), not byte for byte.
 - Content the GPU path does not implement is drawn on the CPU and counted in the result; `--strict-gpu` makes that an error.
 - Verified on Apple Silicon and NVIDIA hardware. AMD and Intel GPUs are not verified.
-- A GPU is not automatically faster for simple scenes. Compare with `--profile`, or with the [GPU benchmark](docs/performance/benchmarks.md#gpu-benchmark).
+- The GPU is not always faster. On an Apple M4 Pro, from 1080p to 8K, it rendered 1.2 to 4.3 times as many frames per second as the CPU for vector, effect, noise and 3D scenes, while text-only and image-only scenes were faster on the CPU (rendering only, without encoding: [measurements](docs/performance/benchmarks.md#hardware-measurement-apple-m4-pro-2026-12-28)).
 
 `shader()` nodes run your WGSL, which only the GPU can do:
 

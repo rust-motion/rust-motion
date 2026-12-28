@@ -181,7 +181,7 @@ rust-motion render --composition HelloWorld --backend gpu -o video.mp4   # 或 a
 - GPU 输出在 [conformance 容差](docs/architecture/backends.md)内与 CPU 参考一致,但并非逐字节相同。
 - GPU 路径未实现的内容由 CPU 绘制并计入结果;使用 `--strict-gpu` 时视为错误。
 - 已在 Apple Silicon 和 NVIDIA 硬件上验证。AMD 和 Intel GPU 尚未验证。
-- 对简单场景,GPU 并不一定更快。请用 `--profile` 或 [GPU 基准测试](docs/performance/benchmarks.md#gpu-benchmark)进行比较。
+- GPU 并非总是更快。在 Apple M4 Pro 上对 1080p 到 8K 的测量中,矢量、特效、噪声和 3D 场景的每秒帧数是 CPU 的 1.2 到 4.3 倍,而只有文本或只有图像的场景是 CPU 更快(仅测渲染,不含编码:[测量结果](docs/performance/benchmarks.md#hardware-measurement-apple-m4-pro-2026-12-28))。
 
 `shader()` 节点运行你编写的 WGSL,这只有 GPU 能做到:
 
