@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "viewport": { "width": 1080, "height": 1350 },
+  "seed": 7,
+  "look": "candy_pop",
+  "backdrop": {
+    "type": "flat",
+    "colors": ["#f9d4c2", "#d6c6f4"],
+    "blend": "diagonal"
+  },
+  "camera": { "view": "flat_lay", "lens": "long", "tilt": "slight" },
+  "nodes": [
+    {
+      "id": "hearts",
+      "shape": {
+        "type": "inflate",
+        "outline": { "name": "heart" },
+        "puff": "balloon",
+        "back": "shallow"
+      },
+      "material": {
+        "preset": "candy",
+        "colors": { "palette": "candy", "assign": "neighbours_differ" }
+      },
+      "arrange": {
+        "type": "tile",
+        "pattern": "brick",
+        "across": 3,
+        "spacing": "snug",
+        "jitter": "lively",
+        "bleed": true
+      }
+    }
+  ]
+}

@@ -75,11 +75,37 @@ fn parse_cli() -> (Cli, ValidateOptions) {
     (cli, options)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Run the async CLI future on a heap-boxed Future with an 8 MiB stack so Windows debug builds
+    // (whose default main-thread stack is only 1 MiB) match Linux/macOS headroom and avoid
+    // stack overflows inside clap/tokio dispatch frames.
+    let run = || -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(Box::pin(run_main()))
+    };
+    #[cfg(target_os = "windows")]
+    {
+        return std::thread::Builder::new()
+            .name("rust-motion-main".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("CLI main thread panicked"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        run()
+    }
+}
+
+async fn run_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter("info,rust_motion_renderer=debug,rust_motion_rasterizer=debug")
+        .with_env_filter(
+            "info,rust_motion_renderer=debug,rust_motion_rasterizer=debug,wgpu_core=warn,wgpu_hal=warn,wgpu=warn,naga=warn",
+        )
         .init();
 
     let (mut cli, validate_options) = parse_cli();
@@ -189,6 +215,13 @@ async fn main() -> anyhow::Result<()> {
         Commands::Vector { command } => {
             let json_mode = cli.json || std::env::var_os("RUST_MOTION_JSON").is_some();
             if let Err(failure) = rust_motion_cli::vector::run(command, json_mode) {
+                failure.emit(json_mode);
+                std::process::exit(failure.exit_code);
+            }
+        }
+        Commands::Scene3d { command } => {
+            let json_mode = cli.json || std::env::var_os("RUST_MOTION_JSON").is_some();
+            if let Err(failure) = rust_motion_cli::scene3d::run(command, json_mode) {
                 failure.emit(json_mode);
                 std::process::exit(failure.exit_code);
             }

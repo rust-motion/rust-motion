@@ -80,9 +80,15 @@ cargo run --release -p rust-motion-cli -- render \
 
 出力は 1080x1350、4 秒の動画で、上の画像はその最初のフレームを縮小したものです。
 
-### 実験的な 3D の目標画像
+### 3D パストレースアート
 
-以下は今後の 3D 対応で目標とする画像です。[`examples/3d-art`](examples/3d-art) のプロトタイプレンダラーで描いたもので、**まだ Rust Motion エンジンでレンダリングしたものではありません**。画像、テクスチャ、メッシュのファイルは使っていません。
+6 枚すべてをエンジンが描画します。`hearts` はエンジン自身の CPU パストレーサー
+([`rust-motion-raytrace`](crates/raytrace)) が位置・回転・パスを持たない小さなバージョン 2 の
+JSON ドキュメント([`examples/3d/hearts.json`](examples/3d/hearts.json))から描画し、`quill` は
+組み込みの CPU プリセットです。`jelly`、`glass`、`flower cluster`、`toy creature` はプロトタイプから
+移植した GPU SDF パストレーサーのプリセットで、`--features gpu` で有効になります。上の画像は
+プロトタイプの描画で、同じ設定でエンジンがピクセル単位で再現します。画像、テクスチャ、メッシュ、
+フォントのファイルは使っていません。
 
 | ハート | クイリング | ゼリー |
 |---|---|---|
@@ -90,7 +96,26 @@ cargo run --release -p rust-motion-cli -- render \
 | **ガラス** | **花の束** | **おもちゃの生き物** |
 | ![宙に浮かぶ透明なガラスの形状](assets/3d-art/glass.jpg) | ![つやのあるおもちゃの花とブロックの束](assets/3d-art/flower-cluster.jpg) | ![棒付きキャンディーを持つ小さなおもちゃの生き物](assets/3d-art/toy-creature.jpg) |
 
-各プロジェクトの実行方法: [ハートとクイリング](examples/3d-art/hearts-quill/README.md)、[ゼリーとガラス](examples/3d-art/jelly-glass/README.md)、[花の束とおもちゃの生き物](examples/3d-art/toys/README.md)。
+```bash
+# CPU パストレーサー: プレビュー約 3 秒、スケッチ 1 秒未満、512 spp の最終出力は約 2 分
+cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json --tier preview -o hearts.png
+cargo run --release -p rust-motion-cli -- scene3d render --preset quill --tier preview -o quill.png
+cargo run --release -p rust-motion-cli -- scene3d explain examples/3d/hearts.json
+
+# GPU SDF プリセット(wgpu の Metal/Vulkan/DX12): プレビュー 1〜2 秒、最終出力は 1 分未満
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly --tier final --spp 1024 -o jelly.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset glass --tier final --spp 1024 -o glass.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset cluster --tier final --spp 512 -o cluster.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature --tier final --spp 512 -o creature.png
+```
+
+ドキュメントの語句、ティア、実測時間、現在の範囲(M1 ドキュメントと 6 種のプリセット作品、
+M2〜M10 のドキュメント語彙とタイムラインはまだ提案段階)は
+[3D パストレースレンダリング](docs/user-guide/scene3d-render.md)を参照してください。参考用の
+独立プロトタイプは [`examples/3d-art`](examples/3d-art) に残っています:
+[ハートとクイリング](examples/3d-art/hearts-quill/README.md)、
+[ゼリーとガラス](examples/3d-art/jelly-glass/README.md)、
+[花の束とおもちゃの生き物](examples/3d-art/toys/README.md)。
 
 ---
 
@@ -123,6 +148,8 @@ cargo install --locked rust-motion-cli
 # Homebrew (macOS, Linux x86-64)
 brew install rust-motion/tap/rust-motion
 ```
+
+> **1.3.0 にはまだ含まれていません:** `--codec lossless`、`rust-motion remotion`、`rust-motion vector`、`rust-motion scene3d`、フォントのフォールバックリストは `main` にあり、次のリリースに含まれます。今すぐ使うにはソースからビルドしてください: `cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`。
 
 ### ライブラリ
 
@@ -360,6 +387,7 @@ rust_motion.render_still("HelloWorld", frame=30, output="thumbnail.png")
 | [`rust-motion-cli`](crates/cli) | `rust-motion` バイナリ: render、serve、validate、inspect、probe、doctor、migrate。Rhai ランタイム |
 | [`rust-motion-composition`](crates/composition) | `SceneEmitter`、シーケンス制御、タイムイベント、Taffy レイアウト、3D シーンヘルパー |
 | [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR、CPU(`tiny-skia`)および GPU(`wgpu`)ラスタライザ、フィルター、テキスト |
+| [`rust-motion-raytrace`](crates/raytrace) | CPU パストレーサー、GPU SDF プリセット、バージョン 2 の 3D シーンドキュメント |
 | [`rust-motion-typeface`](crates/typeface) | コードで描く内蔵書体: フォントファイルなしでラテン、ギリシャ、キリル文字、ハングルと記号を表示 |
 | [`rust-motion-animation`](crates/animation) | 補間、スプリング物理、イージング、カラートランジション |
 | [`rust-motion-transitions`](crates/transitions) | フェード、スライド、ワイプ、フリップ、アイリス、ズーム |

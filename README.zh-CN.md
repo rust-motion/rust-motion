@@ -80,9 +80,14 @@ cargo run --release -p rust-motion-cli -- render \
 
 输出为一段 1080x1350、时长 4 秒的视频,上图是它的第一帧(已缩小)。
 
-### 实验性 3D 目标图像
+### 3D 路径追踪艺术
 
-下面这些图像是后续 3D 工作的目标。它们由 [`examples/3d-art`](examples/3d-art) 中的原型渲染器渲染,**目前还不是由 Rust Motion 引擎渲染的**,并且不使用任何图像、纹理或网格文件。
+六张图像全部由引擎渲染。`hearts` 由引擎自带的 CPU 路径追踪器
+([`rust-motion-raytrace`](crates/raytrace)) 从一份不含位置、旋转或路径数据的小型版本 2 JSON
+文档([`examples/3d/hearts.json`](examples/3d/hearts.json))渲染，`quill` 是内置 CPU 预设。
+`jelly`、`glass`、`flower cluster` 和 `toy creature` 是从原型移植的 GPU SDF 路径追踪器预设，
+通过 `--features gpu` 启用。上面的图片来自原型，在相同设置下引擎会逐像素复现。全程不使用任何
+图像、纹理、网格或字体文件。
 
 | 爱心 | 衍纸 | 果冻 |
 |---|---|---|
@@ -90,7 +95,24 @@ cargo run --release -p rust-motion-cli -- render \
 | **玻璃** | **花束** | **玩具小生物** |
 | ![悬浮的透明玻璃造型](assets/3d-art/glass.jpg) | ![一簇光亮的玩具花朵和积木](assets/3d-art/flower-cluster.jpg) | ![拿着棒棒糖的小玩具生物](assets/3d-art/toy-creature.jpg) |
 
-各项目的运行方法:[爱心与衍纸](examples/3d-art/hearts-quill/README.md)、[果冻与玻璃](examples/3d-art/jelly-glass/README.md)、[花束与玩具小生物](examples/3d-art/toys/README.md)。
+```bash
+# CPU 路径追踪器:预览约 3 秒,草图不到 1 秒,512 spp 最终输出约 2 分钟
+cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json --tier preview -o hearts.png
+cargo run --release -p rust-motion-cli -- scene3d render --preset quill --tier preview -o quill.png
+cargo run --release -p rust-motion-cli -- scene3d explain examples/3d/hearts.json
+
+# GPU SDF 预设(wgpu 的 Metal/Vulkan/DX12):预览 1~2 秒,最终输出不到 1 分钟
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly --tier final --spp 1024 -o jelly.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset glass --tier final --spp 1024 -o glass.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset cluster --tier final --spp 512 -o cluster.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature --tier final --spp 512 -o creature.png
+```
+
+文档词汇、渲染档位、实测时间和当前范围(M1 文档与六种预设作品；M2–M10 文档词汇和时间线仍处于
+提案阶段)请见[3D 路径追踪渲染](docs/user-guide/scene3d-render.md)。独立原型项目仍保留在
+[`examples/3d-art`](examples/3d-art):[爱心与衍纸](examples/3d-art/hearts-quill/README.md)、
+[果冻与玻璃](examples/3d-art/jelly-glass/README.md)、
+[花束与玩具小生物](examples/3d-art/toys/README.md)。
 
 ---
 
@@ -123,6 +145,8 @@ cargo install --locked rust-motion-cli
 # Homebrew (macOS, Linux x86-64)
 brew install rust-motion/tap/rust-motion
 ```
+
+> **1.3.0 尚未包含:** `--codec lossless`、`rust-motion remotion`、`rust-motion vector`、`rust-motion scene3d` 和字体回退列表位于 `main`,将随下一个版本发布。如需立即使用,请从源码构建:`cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`。
 
 ### 库
 
@@ -360,6 +384,7 @@ rust_motion.render_still("HelloWorld", frame=30, output="thumbnail.png")
 | [`rust-motion-cli`](crates/cli) | `rust-motion` 二进制文件:render、serve、validate、inspect、probe、doctor、migrate;Rhai 运行时 |
 | [`rust-motion-composition`](crates/composition) | `SceneEmitter`、序列编排、时间事件、Taffy 布局、3D 场景辅助 |
 | [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR、CPU(`tiny-skia`)和 GPU(`wgpu`)光栅化器、滤镜、文本 |
+| [`rust-motion-raytrace`](crates/raytrace) | CPU 路径追踪器、GPU SDF 预设和版本 2 的 3D 场景文档 |
 | [`rust-motion-typeface`](crates/typeface) | 由代码绘制的内置字体:无需字体文件即可显示拉丁、希腊、西里尔字母、韩文和符号 |
 | [`rust-motion-animation`](crates/animation) | 插值、弹簧物理、缓动、颜色过渡 |
 | [`rust-motion-transitions`](crates/transitions) | 淡入淡出、滑动、擦除、翻转、光圈、缩放 |

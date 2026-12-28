@@ -76,9 +76,15 @@ cargo run --release -p rust-motion-cli -- render \
 
 The result is a 4-second 1080x1350 video; the image above is its first frame, scaled down.
 
-### Experimental 3D targets
+### 3D path-traced art
 
-These images are targets for future 3D work. They are rendered by the prototype renderers in [`examples/3d-art`](examples/3d-art), **not by the Rust Motion engine yet**, with no image, texture or mesh files.
+All six images are rendered by the engine. `hearts` runs on the CPU path tracer
+([`rust-motion-raytrace`](crates/raytrace)) from a small version 2 JSON document with no
+positions, rotations or paths ([`examples/3d/hearts.json`](examples/3d/hearts.json)); `quill` is a
+built-in CPU preset. `jelly`, `glass`, `flower cluster` and `toy creature` are GPU SDF path-tracer
+presets ported from the prototypes and enabled with `--features gpu`. The pictures above are
+those prototypes' renders; at identical settings the engine reproduces them pixel for pixel. No
+image, texture, mesh or font file is used.
 
 | Hearts | Quill | Jelly |
 |---|---|---|
@@ -86,7 +92,26 @@ These images are targets for future 3D work. They are rendered by the prototype 
 | **Glass** | **Flower cluster** | **Toy creature** |
 | ![Floating clear glass shapes](assets/3d-art/glass.jpg) | ![A cluster of glossy toy flowers and blocks](assets/3d-art/flower-cluster.jpg) | ![A small toy creature holding a lollipop](assets/3d-art/toy-creature.jpg) |
 
-How to run each project: [hearts and quill](examples/3d-art/hearts-quill/README.md), [jelly and glass](examples/3d-art/jelly-glass/README.md), [flower cluster and toy creature](examples/3d-art/toys/README.md).
+```bash
+# CPU path tracer: preview about 3 seconds, sketch under 1 second, final 512 spp about 2 minutes
+cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json --tier preview -o hearts.png
+cargo run --release -p rust-motion-cli -- scene3d render --preset quill --tier preview -o quill.png
+cargo run --release -p rust-motion-cli -- scene3d explain examples/3d/hearts.json
+
+# GPU SDF presets (Metal/Vulkan/DX12 through wgpu): preview 1-2 seconds, final under a minute
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly --tier final --spp 1024 -o jelly.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset glass --tier final --spp 1024 -o glass.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset cluster --tier final --spp 512 -o cluster.png
+cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature --tier final --spp 512 -o creature.png
+```
+
+See [3D path-traced rendering](docs/user-guide/scene3d-render.md) for document words, tiers,
+measured timings and the current scope (M1 documents and the six preset artworks; the M2–M10
+document vocabulary and timeline are still proposed). The standalone prototype projects remain
+at [`examples/3d-art`](examples/3d-art) for reference:
+[hearts and quill](examples/3d-art/hearts-quill/README.md),
+[jelly and glass](examples/3d-art/jelly-glass/README.md),
+[flower cluster and toy creature](examples/3d-art/toys/README.md).
 
 ---
 
@@ -119,6 +144,8 @@ cargo install --locked rust-motion-cli
 # Homebrew (macOS, Linux x86-64)
 brew install rust-motion/tap/rust-motion
 ```
+
+> **Not in 1.3.0 yet:** `--codec lossless`, `rust-motion remotion`, `rust-motion vector`, `rust-motion scene3d` and font fallback lists are on `main` and ship with the next release. To use them now, build from source: `cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`.
 
 ### Libraries
 
@@ -358,6 +385,7 @@ The workspace has many crates; the ones most users touch are:
 | [`rust-motion-cli`](crates/cli) | `rust-motion` binary: render, serve, validate, inspect, probe, doctor, migrate; Rhai runtime |
 | [`rust-motion-composition`](crates/composition) | `SceneEmitter`, sequencing, time events, Taffy layout, 3D scene helpers |
 | [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR, CPU (`tiny-skia`) and GPU (`wgpu`) rasterizers, filters, text |
+| [`rust-motion-raytrace`](crates/raytrace) | CPU path tracer, GPU SDF presets and version 2 3D scene documents |
 | [`rust-motion-typeface`](crates/typeface) | Built-in typefaces drawn by code: Latin, Greek, Cyrillic, Hangul and symbols without a font file |
 | [`rust-motion-animation`](crates/animation) | Interpolation, spring physics, easing, color transitions |
 | [`rust-motion-transitions`](crates/transitions) | Fade, slide, wipes, flip, iris, zoom |

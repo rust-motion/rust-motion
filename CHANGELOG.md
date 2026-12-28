@@ -78,6 +78,148 @@
 
 ### Added
 
+- **CPU-path-traced 3D with version 2 scene documents (`rust-motion-raytrace`, `rust-motion scene3d`)**:
+  - New crate `rust-motion-raytrace` containing the CPU reference path tracer (GGX coat + Lambert,
+    softbox next-event estimation with power-heuristic MIS, thin-lens camera, Owen-scrambled Sobol
+    sampling, binned-SAH BVH, `libm`-only transcendental math), the Poisson inflation solver
+    (`Δu = -4`, `u = 0` on the outline, `z = sqrt(u)`), the procedural `hearts` and `quill`
+    artworks ported from `examples/3d-art/hearts-quill`, and post (exposure, soft bloom, Khronos
+    PBR Neutral tone map, vignette, saturation, fixed dither).
+  - `rust-motion scene3d check|explain|render <document>` renders the checked-in M1 document
+    `examples/3d/hearts.json` (35 inflated hearts tiled in brick rows, candy palette) and built-in
+    `--preset hearts|quill` artworks. Tiers are host settings: `sketch` (long side ≤ 480, 1 sample,
+    depth 1), `preview` (0.5 scale, 32 samples, depth 6) and `final` (full size, 512 samples,
+    depth 6), with `--spp`, `--noise`, `--depth`, `--seed`, `--scale`, `--width`, `--height`,
+    `--exposure`, `--aperture`, `--out` and `--json` overrides.
+  - Version 2 documents are parsed strictly and read for `version` before the strict pass. Unknown
+    names fail with typed errors (`unknown_name`, `missing_field`, `invalid_value`,
+    `invalid_color`, `duplicate_id`, `too_large`, `unsupported_version`, `parse`) and the nearest
+    known word suggested; `explain` prints every resolved camera, light, grade, material and tile
+    constant. Implemented M1 words: `viewport`, `seed`, `look` (`candy_pop`, `plain`), `backdrop`
+    (`flat`, 1–2 colors, `diagonal`), `camera` (`flat_lay`, `long`/`normal`, `tilt`), nodes with
+    `shape` (`inflate` `heart` with `puff`/`back`), `material` (`candy`/`matte`, single `color` or
+    `candy` palette with `neighbours_differ`) and `arrange` (`tile` `brick`, `across`, `spacing`,
+    `jitter`, `bleed`).
+  - Determinism: pixels are independent per sample, so thread count and scheduling cannot change
+    bytes (tested with 1 vs 4 rayon threads); a 16×20 golden digest is checked in
+    `crates/raytrace/tests/determinism.rs`; the hearts document matches the built-in artwork pixel
+    for pixel, and both artworks reproduce the standalone prototypes pixel for pixel at 108×135,
+    8 spp. Recorded in ADR 0014.
+  - Measured on an Apple M4 Pro (14 cores, single process): `hearts` sketch 0.61 s, preview 2.71 s,
+    final 1080×1350 at 512 spp 123.7 s; `quill` sketch 0.48 s, preview 2.41 s, final 121.7 s.
+    `cargo bench -p rust-motion-raytrace --bench micro` covers a 48×60 tiny render.
+  - Docs: [3D path-traced rendering](docs/user-guide/scene3d-render.md), updated READMEs (en, ko,
+    ja, zh-CN) and [ADR 0014](docs/adr/0014-cpu-ray-tracer-is-the-3d-oracle.md).
+
+- **GPU SDF path-tracer presets for the four remaining 3D artworks (`scene3d render --preset
+  jelly|glass|cluster|creature`, optional `gpu` feature)**:
+  - Ported the standalone prototypes `examples/3d-art/jelly-glass` and `examples/3d-art/toys` into
+    `rust-motion-raytrace::gpu` behind a new `gpu` feature (`wgpu 22`, `pollster 1.0`, `bytemuck`);
+    the CLI `gpu` feature forwards to `rust-motion-raytrace/gpu`. Without the feature the GPU
+    presets fail with code `gpu_unavailable` and exit 1 instead of silently using the CPU.
+  - Presets: `jelly` and `glass` (WGSL SDF spectral path tracer, 1024 spp README setting, default
+    seed 7, fixed batch 8 / 135-row bands) and `cluster` (alias `flower-cluster`) and `creature`
+    (alias `toy-creature`) (WGSL SDF toy path tracer, 512 spp, default seed 1, 225-row strips,
+    one sample per pass), with CPU post (bloom, glints, Khronos PBR Neutral tone map, dither) and
+    the edge-avoiding à-trous denoiser for the toy presets (`--denoise`; automatic on `--tier
+    preview`).
+  - CLI options for GPU presets: `--tier sketch|preview|final`, `--spp`, `--seed`, `--scale`,
+    `--width`, `--height`, `--exposure`, `--out`, `--json`; CPU-only `--noise`, `--depth` and
+    `--aperture` are rejected with exit 4, as is `--denoise` on jelly/glass. `--tier sketch` is
+    384×480 at 1 spp, `preview` 540×675 at 32 spp, `final` 1080×1350 at 512 spp by default
+    (`--spp 1024` matches the jelly/glass README stills).
+  - Verified pixel-identical to the standalone prototypes at 108×135, 4 spp for all four presets
+    on Apple M4 Pro Metal (jelly/glass batch 8, toys seed 1), and tested for repeat-render byte
+    equality on the same adapter (`crates/raytrace/tests/gpu.rs`, tests skip without a hardware
+    adapter). GPU images are not the 3D oracle; ADR 0014 still defines the CPU path tracer as
+    reference.
+  - Measured on Apple M4 Pro (14 cores, Metal), CLI totals: jelly sketch 0.19 s, preview 0.53 s,
+    final 1024 spp 31.1 s; glass sketch 0.15 s, preview 0.58 s, final 1024 spp 32.4 s; cluster
+    sketch 0.16 s, preview 1.11 s (denoised), final 512 spp 52.3 s; creature sketch 0.15 s,
+    preview 1.10 s (denoised), final 512 spp 52.8 s. The first GPU call in a new process adds
+    about 2 s of shader/device init.
+  - Docs: [GPU SDF presets](docs/user-guide/scene3d-render.md), READMEs (en, ko, ja, zh-CN) now
+    state all six README artworks render in the engine; third-party notices for the ported GPU
+    kernels in `crates/raytrace/THIRD_PARTY.md`.
+
+- **Editable v2 documents and animation timelines for `scene3d` (frames, MP4, `--resume`)**:
+  - Added `rust-motion-raytrace::timeline` (`Timeline`, `Shot`, `CameraMove`, `ActionVerb`,
+    `FrameState`) with seamless looping, and `document_ext` extending version 2 scene documents
+    with `jelly_dome`, `glass_form`, `toy` and `creature` nodes, `jelly_neon`/`glass_prism`/
+    `toy_studio`/`twilight_bokeh` looks, `orbit` camera controls, `sweep`/`dark` backdrops,
+    `bouquet`/`float`/`center` arrangements, and `timeline`. Checked-in editable examples:
+    `examples/3d/{jelly,glass,cluster,creature}.json`.
+  - Parameterized `jelly.wgsl` with a uniform `JellyConfig` (defaulting to exact preset
+    constants) and added reusable `GpuSession` pipelines so multi-frame GPU animations compile
+    WGSL once per run.
+  - Added `rust_motion_rasterizer::render::NativeMp4Writer` (reusing the built-in pure-Rust /
+    VideoToolbox H.264 encoder and `Mp4Muxer`, zero external FFmpeg required) and wired
+    `rust-motion scene3d render` with `--duration`, `--fps`, `--loop`, `--camera-move`,
+    `--frames-dir`, `--keep-frames`, `--resume` (SHA-256 `manifest.json` verification), and
+    `.mp4`/`.m4v`/`.mov` or PNG sequence output.
+  - `scene3d check` and `scene3d explain` now validate all extended GPU documents and timelines
+    even without `--features gpu`.
+  - Cycles-inspired shading, color and layout improvements: added closed-form Blender 4.x `AgX` /
+    `AgX Punchy` tone mapping (`--tonemap neutral|agx|agx-punchy`, keeping `neutral` as the
+    default for digest parity), deterministic Turquin / `multi_ggx` energy compensation
+    (`--multi-ggx`) and Cycles-style shadow terminator smoothing/offset (`--shadow-terminator`)
+    on the CPU path tracer; added overlap relaxation to `glass` `float` layout, outer-rim
+    clearance for `cluster` `loose` accent pieces, unified hero-only motion for `creature` (keeps
+    floor props grounded), and automatic even-dimension rounding for tier-scaled MP4 renders.
+  - Added persistent BLAS/TLAS caching to `MetalRtSession::render_scene_cached` driven by a new
+    `rust-motion-raytrace::depsgraph` (`SceneDepsGraph`, `DirtyFlags`, `SceneSignature`): camera-only
+    frames reuse geometry, material, BLAS and TLAS buffers verbatim; material-only edits upload
+    only the material buffer; transform-only edits rebuild only the TLAS (BLAS stays resident).
+    Measured 10-frame `hearts` orbit (540×676, 32 spp) on Apple M4 Pro: 2.98 s render (0.30 s/frame)
+    + 0.17 s H.264 MP4 encode.
+  - Added `rust-motion-raytrace::eval` (`EvaluatedSceneIr`, `EvaluatedFrame`, `NodeTransform`,
+    `compile_timeline_frame`, `apply_evaluated_nodes`, `validate_timeline_targets`) compiling
+    `ActionVerb` intents into true per-target world-space transforms instead of camera fakes and
+    rejecting unknown targets explicitly.
+  - Added native Apple Silicon **MetalRT** hardware ray-tracing backend
+    (`rust-motion-raytrace::gpu::metal_rt`, behind macOS `--features metal-rt`, forwarded by CLI
+    `--features metal`): builds hardware BLAS (`MTLPrimitiveAccelerationStructureDescriptor`) and
+    TLAS (`MTLInstanceAccelerationStructureDescriptor`) using `metal = "0.33"` and traces paths
+    with `metal::raytracing::intersector<triangle_data, instancing>` in unified shared memory.
+    Exposed via `rust-motion scene3d render --backend metal-rt`. Measured on Apple M4 Pro
+    (1080×1350, 512 spp, depth 6): `hearts` 7.74 s (vs 52.3 s `gpu-bvh`, 123.7 s CPU), `quill`
+    7.40 s (vs 28.3 s `gpu-bvh`, 121.7 s CPU).
+  - Added unified GPU triangle BVH path tracer (`rust-motion-raytrace::gpu::bvh`, behind
+    `--features gpu`): flattens any CPU reference `Scene` (TLAS + per-mesh binned-SAH BLAS,
+    Möller-Trumbore triangles, smooth normals, instances, materials, softboxes and ground plane)
+    into `wgpu 22` compute buffers with iterative stack traversal, GGX VNDF + Lambert + Charlie
+    sheen, softbox NEE + MIS, thin-lens camera, and bounce-0 guiding passes for `denoise.rs`.
+    Exposed via `rust-motion scene3d render --backend gpu-bvh` (with `AccelBackend::MetalRt` and
+    `AccelBackend::Optix` reserved for native hardware RT backends; CPU path tracer remains the
+    oracle per ADR 0014).
+  - Added `rust-motion-raytrace::volume` (Henyey-Greenstein phase function, equiangular
+    importance sampling, Veach power-heuristic MIS, and unbiased Woodcock / null-scattering
+    free-flight sampling, inspired by Cycles' `shade_volume.h`).
+  - Added `rust-motion-raytrace::denoise` (albedo-demodulated, variance-guided 4-level à-trous
+    wavelet denoiser with 3×3 normal/depth guiding-pass prefiltering, inspired by Cycles'
+    `denoiser_oidn.cpp` architecture). Wired auxiliary bounce-0 guide buffers (`albedo`, `normal`,
+    `depth`, `variance`) and equiangular-sampled shadowed volumetric searchlight shafts into
+    `megacity.wgsl`, enabling `--denoise` on `megacity`/`diorama` documents.
+  - Added retroreflective microfiber `sheen` (Charlie / Estevez & Kulla approximation) and
+    deterministic bounded random-walk subsurface scattering (`sss`, `sss_radius`) to CPU
+    `Material` in `rust-motion-raytrace::render` (defaulting to `0.0` so existing golden digests
+    remain byte-identical).
+  - Added `rust-motion-raytrace::inspect` and `rust-motion scene3d inspect` for fast quantitative
+    composition/exposure/focus/clipping checks with typed warnings and suggestions.
+  - Added two agent-first procedural GPU world families (`rust-motion-raytrace::gpu::worlds`,
+    behind `--features gpu`):
+    - `megacity` (`megacity_day` / `diorama_night`): 2D-DDA skyscraper grid, setbacks, rooftop
+      AC/gardens, multi-level skybridges with moving traffic and pedestrians, waterfall/mist/
+      searchlight volumetrics, and crisp neon billboard signage baked directly from
+      `rust-motion-typeface` (supports Latin and Hangul with zero font or image files). Checked-in
+      examples: `examples/3d/megacity.json`, `examples/3d/diorama.json`.
+    - `cyberdeck` (`crt_retro`): 3D perspective wireframe corridor, raymarched volumetric cumulus
+      clouds, 4×2 curved CRT monitor bank with live procedural telemetry/earth/spectrum/rainbow
+      screens and scanlines, and backlit command console. Checked-in example:
+      `examples/3d/cyberdeck.json`.
+
+- **Gallery in the README**: `examples/luna-moth-collage.rhai` draws a collage with one script and WGSL shaders, without image files; it needs `--backend gpu`. Six experimental 3D target images are shown with the standalone prototype renderers that draw them, in `examples/3d-art/`. The prototypes are outside the workspace and are not part of the engine.
+
 - **Gradients with many stops on the GPU**: a `LinearGradient` or `RadialGradient` with more than 16 stops sent the frame to the CPU on `wgpu`. It is now drawn there in runs of 16 stops.
 
 - **Large displacement maps on the GPU**: a `DisplacementMap` filter with a `map_source` over 4 MiB, such as a map the size of a video frame, used the CPU. `wgpu` now takes maps up to 128 MiB, which holds an 8K RGBA map.

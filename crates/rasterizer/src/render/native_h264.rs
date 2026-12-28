@@ -369,6 +369,345 @@ impl<'a> NativeH264FrameSink<'a> {
     }
 }
 
+/// Standalone native MP4 writer for ordered RGB8/RGBA8 frames (used by `scene3d` animation output).
+///
+/// Uses Apple VideoToolbox H.264 on macOS when `hw_accel` selects it and it is available, and the
+/// built-in pure-Rust H.264 encoder everywhere else. Never calls an external FFmpeg binary.
+pub struct NativeMp4Writer {
+    width: u32,
+    height: u32,
+    frame_duration_ticks: i64,
+    y_stride: usize,
+    uv_stride: usize,
+    y_plane: Vec<u8>,
+    u_plane: Vec<u8>,
+    v_plane: Vec<u8>,
+    rgba_scratch: Vec<u8>,
+    encoder: NativeVideoEncoderImpl,
+    muxer: Mp4Muxer<File>,
+    codec_config_written: bool,
+    output: PathBuf,
+    temp_path: Option<PathBuf>,
+}
+
+impl NativeMp4Writer {
+    /// Creates a new MP4 writer beside `output`, moving the finished file into place on [`finish`](Self::finish).
+    pub fn new(
+        output: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        crf: u32,
+        preset: &str,
+        hw_accel: HwAccel,
+    ) -> Result<Self, RasterError> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(RasterError::ImageEncode(format!(
+                "MP4 H.264 output requires non-zero even dimensions, got {width}x{height}"
+            )));
+        }
+        if !fps.is_finite() || fps <= 0.0 {
+            return Err(RasterError::ImageEncode(format!(
+                "MP4 fps must be a positive finite number, got {fps}"
+            )));
+        }
+        let ext_ok = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                ["mp4", "m4v", "mov"]
+                    .iter()
+                    .any(|s| e.eq_ignore_ascii_case(s))
+            });
+        if !ext_ok {
+            return Err(RasterError::ImageEncode(format!(
+                "the built-in encoder only writes MP4 (.mp4, .m4v, .mov), got {}",
+                output.display()
+            )));
+        }
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| {
+            RasterError::ImageEncode(format!(
+                "Failed to create output directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+        let suffix = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let temp_file = tempfile::Builder::new()
+            .prefix(".rust-motion-scene3d-")
+            .suffix(&suffix)
+            .tempfile_in(parent)
+            .map_err(|e| {
+                RasterError::ImageEncode(format!(
+                    "Failed to create temporary MP4 beside {}: {e}",
+                    output.display()
+                ))
+            })?;
+        let (_, temp_path) = temp_file.keep().map_err(|e| {
+            RasterError::ImageEncode(format!("Failed to keep temporary MP4 path: {e}"))
+        })?;
+
+        let rational_fps = Rational::from_fps(fps);
+        let use_hardware = hw_accel == HwAccel::VideoToolbox && is_videotoolbox_available();
+        let (encoder, initial_codec_config, allocate_yuv) = if use_hardware {
+            let mut hw = HardwareVideoEncoder::new(VideoCodecId::H264).map_err(|e| {
+                RasterError::ImageEncode(format!("Failed to create hardware video encoder: {e}"))
+            })?;
+            hw.configure(&VideoEncodeConfig {
+                width,
+                height,
+                fps: rational_fps,
+                codec: VideoCodecId::H264,
+                crf: crf.min(51),
+                preset: preset.to_string(),
+                color: ColorDescription::bt709_limited(),
+            })
+            .map_err(|e| {
+                RasterError::ImageEncode(format!("Failed to configure hardware video encoder: {e}"))
+            })?;
+            let cfg = hw.codec_config();
+            (NativeVideoEncoderImpl::Hardware(Box::new(hw)), cfg, false)
+        } else {
+            let (enc_preset, profile, bframes) = match preset.to_ascii_lowercase().as_str() {
+                "ultrafast" | "superfast" | "veryfast" => (Preset::Speed, Profile::Baseline, 0),
+                "faster" | "fast" => (Preset::Speed, Profile::Main, 0),
+                "slow" | "slower" | "veryslow" | "placebo" => (Preset::Quality, Profile::High, 2),
+                _ => (Preset::Balanced, Profile::High, 0),
+            };
+            let mut enc_cfg = EncoderConfig::new(width, height, rational_fps.num, rational_fps.den);
+            enc_cfg.rate = RateControl::Crf(crf.min(51) as f32);
+            enc_cfg.preset = enc_preset;
+            enc_cfg.profile = profile;
+            enc_cfg.bframes = bframes;
+            enc_cfg.color = ColorConfig {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                full_range: false,
+            };
+            enc_cfg.format = PacketFormat::LengthPrefixed;
+            let encoder = Encoder::new(enc_cfg).map_err(|e| {
+                RasterError::ImageEncode(format!("Failed to initialize native H.264 encoder: {e}"))
+            })?;
+            let avcc = encoder.avcc();
+            (
+                NativeVideoEncoderImpl::PureRustH264(Box::new(encoder)),
+                avcc,
+                true,
+            )
+        };
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)
+            .map_err(|e| {
+                RasterError::ImageEncode(format!(
+                    "Failed to open temporary MP4 {}: {e}",
+                    temp_path.display()
+                ))
+            })?;
+        let codec_config_written = !initial_codec_config.is_empty();
+        let tracks = vec![TrackConfig::Video(VideoTrackConfig {
+            width,
+            height,
+            timescale: rational_fps.num,
+            fps: rational_fps,
+            codec: VideoCodecId::H264,
+            codec_config: initial_codec_config,
+            color: ColorDescription::bt709_limited(),
+        })];
+        let muxer = Mp4Muxer::new(file, &tracks, Mp4MuxerOptions::default()).map_err(|e| {
+            RasterError::ImageEncode(format!("Failed to initialize native MP4 muxer: {e}"))
+        })?;
+        let y_stride = width as usize;
+        let uv_stride = y_stride / 2;
+        let (y_plane, u_plane, v_plane) = if allocate_yuv {
+            (
+                vec![0u8; y_stride * (height as usize)],
+                vec![0u8; uv_stride * ((height as usize) / 2)],
+                vec![0u8; uv_stride * ((height as usize) / 2)],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        Ok(Self {
+            width,
+            height,
+            frame_duration_ticks: i64::from(rational_fps.den),
+            y_stride,
+            uv_stride,
+            y_plane,
+            u_plane,
+            v_plane,
+            rgba_scratch: vec![255u8; (width as usize) * (height as usize) * 4],
+            encoder,
+            muxer,
+            codec_config_written,
+            output: output.to_path_buf(),
+            temp_path: Some(temp_path),
+        })
+    }
+
+    fn sync_codec_config(&mut self) -> Result<(), RasterError> {
+        if self.codec_config_written {
+            return Ok(());
+        }
+        if let NativeVideoEncoderImpl::Hardware(hw) = &self.encoder {
+            let cfg = hw.codec_config();
+            if !cfg.is_empty() {
+                self.muxer.set_video_codec_config(0, cfg).map_err(|e| {
+                    RasterError::ImageEncode(format!("Native MP4 codec config error: {e}"))
+                })?;
+                self.codec_config_written = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_media_packets(&mut self, packets: Vec<EncodedPacket>) -> Result<(), RasterError> {
+        self.sync_codec_config()?;
+        let den = self.frame_duration_ticks;
+        for mut pkt in packets {
+            pkt.stream_index = 0;
+            pkt.pts = pkt.pts.saturating_mul(den);
+            pkt.dts = pkt.dts.saturating_mul(den);
+            pkt.duration = den;
+            self.muxer.write_packet(&pkt).map_err(|e| {
+                RasterError::ImageEncode(format!("Native MP4 mux write error: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Encodes one row-major RGB8 frame (`width * height * 3` bytes).
+    pub fn write_rgb_frame(&mut self, frame: u32, rgb: &[u8]) -> Result<(), RasterError> {
+        let expected = (self.width as usize) * (self.height as usize) * 3;
+        if rgb.len() != expected {
+            return Err(RasterError::ImageEncode(format!(
+                "RGB frame {frame} has {} bytes, expected {expected}",
+                rgb.len()
+            )));
+        }
+        for (dst, src) in self
+            .rgba_scratch
+            .chunks_exact_mut(4)
+            .zip(rgb.chunks_exact(3))
+        {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            dst[3] = 255;
+        }
+        match &mut self.encoder {
+            NativeVideoEncoderImpl::PureRustH264(enc) => {
+                rgba_to_yuv420_bt709(
+                    &self.rgba_scratch,
+                    self.width as usize,
+                    self.height as usize,
+                    &mut self.y_plane,
+                    &mut self.u_plane,
+                    &mut self.v_plane,
+                );
+                let yuv = YuvFrame {
+                    y: &self.y_plane,
+                    u: &self.u_plane,
+                    v: &self.v_plane,
+                    y_stride: self.y_stride,
+                    uv_stride: self.uv_stride,
+                };
+                let packets = enc.encode(&yuv, i64::from(frame)).map_err(|e| {
+                    RasterError::ImageEncode(format!(
+                        "Native H.264 encode error on frame {frame}: {e}"
+                    ))
+                })?;
+                let converted = packets
+                    .into_iter()
+                    .map(|pkt| EncodedPacket {
+                        stream_index: 0,
+                        data: pkt.data,
+                        pts: pkt.pts,
+                        dts: pkt.dts,
+                        duration: 1,
+                        is_keyframe: pkt.keyframe,
+                    })
+                    .collect();
+                self.write_media_packets(converted)?;
+            }
+            NativeVideoEncoderImpl::Hardware(hw) => {
+                let packets = hw
+                    .encode_rgba(&self.rgba_scratch, i64::from(frame), 1)
+                    .map_err(|e| {
+                        RasterError::ImageEncode(format!(
+                            "Hardware video encode error on frame {frame}: {e}"
+                        ))
+                    })?;
+                self.write_media_packets(packets)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes the encoder, finalizes the faststart MP4 container, and moves it into place.
+    pub fn finish(mut self) -> Result<(), RasterError> {
+        match &mut self.encoder {
+            NativeVideoEncoderImpl::PureRustH264(enc) => {
+                let converted = enc
+                    .flush()
+                    .into_iter()
+                    .map(|pkt| EncodedPacket {
+                        stream_index: 0,
+                        data: pkt.data,
+                        pts: pkt.pts,
+                        dts: pkt.dts,
+                        duration: 1,
+                        is_keyframe: pkt.keyframe,
+                    })
+                    .collect();
+                self.write_media_packets(converted)?;
+            }
+            NativeVideoEncoderImpl::Hardware(hw) => {
+                let trailing = hw.flush().map_err(|e| {
+                    RasterError::ImageEncode(format!("Hardware encoder flush error: {e}"))
+                })?;
+                self.write_media_packets(trailing)?;
+            }
+        }
+        self.sync_codec_config()?;
+        self.muxer
+            .finish()
+            .map_err(|e| RasterError::ImageEncode(format!("Native MP4 finish error: {e}")))?;
+        if let Some(temp_path) = self.temp_path.take() {
+            std::fs::rename(&temp_path, &self.output).map_err(|e| {
+                let _ = std::fs::remove_file(&temp_path);
+                RasterError::ImageEncode(format!(
+                    "Failed to move temporary MP4 {} to {}: {e}",
+                    temp_path.display(),
+                    self.output.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NativeMp4Writer {
+    fn drop(&mut self) {
+        if let Some(temp_path) = self.temp_path.take() {
+            let _ = std::fs::remove_file(temp_path);
+        }
+    }
+}
+
 impl FrameSink for NativeH264FrameSink<'_> {
     fn consume(&mut self, frame: u32, rgba: &[u8]) -> Result<(), RasterError> {
         self.control.check(self.started)?;
