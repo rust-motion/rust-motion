@@ -61,8 +61,12 @@ fn gpu_bvh_matches_cpu_oracle_on_hearts_and_quill() {
         let cpu_rgb =
             rust_motion_raytrace::post::develop(&cpu_lin, set.width, set.height, &art.grade);
 
-        let gpu_first = session.render_scene(&art.scene, &art.camera, &set, &art.grade, false);
-        let gpu_second = session.render_scene(&art.scene, &art.camera, &set, &art.grade, false);
+        let gpu_first = session
+            .try_render_scene(&art.scene, &art.camera, &set, &art.grade, false)
+            .expect("gpu-bvh render");
+        let gpu_second = session
+            .try_render_scene(&art.scene, &art.camera, &set, &art.grade, false)
+            .expect("gpu-bvh repeat");
         assert_eq!(
             gpu_first.rgb, gpu_second.rgb,
             "{name}: gpu-bvh must repeat deterministically"
@@ -81,7 +85,9 @@ fn gpu_bvh_matches_cpu_oracle_on_hearts_and_quill() {
             "{name}: GPU BVH PSNR too low vs CPU oracle ({psnr:.2} dB)"
         );
 
-        let gpu_dn = session.render_scene(&art.scene, &art.camera, &set, &art.grade, true);
+        let gpu_dn = session
+            .try_render_scene(&art.scene, &art.camera, &set, &art.grade, true)
+            .expect("gpu-bvh denoise");
         assert!(gpu_dn.denoised);
         assert_eq!(gpu_dn.rgb.len(), set.width * set.height * 3);
     }

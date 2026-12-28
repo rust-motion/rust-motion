@@ -3749,13 +3749,16 @@ name = "rust-motion-raytrace"
 version = "2.0.0"
 dependencies = [
  "ab_glyph",
+ "base64 0.23.1",
  "bytemuck",
  "criterion",
+ "image",
  "libm",
  "metal 0.33.0",
  "pollster",
  "rayon",
  "rust-motion-typeface",
+ "serde",
  "serde_json",
  "svgtypes",
  "thiserror 2.0.21",

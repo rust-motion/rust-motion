@@ -45,6 +45,9 @@ struct RtInstance {
 struct RtMaterial {
     base_rough: [f32; 4],
     props: [f32; 4],
+    emission_metal: [f32; 4],
+    tex_ids: [i32; 4],
+    tex_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -90,11 +93,34 @@ fn buffer_from_slice<T>(device: &Device, data: &[T]) -> Buffer {
 fn pack_materials(scene: &Scene) -> Vec<RtMaterial> {
     let mut rt_materials: Vec<RtMaterial> = Vec::new();
     for inst in &scene.instances {
-        for m in &inst.materials {
-            rt_materials.push(RtMaterial {
-                base_rough: [m.base.x, m.base.y, m.base.z, m.roughness],
-                props: [m.f0, m.glow, m.grain, m.sheen],
-            });
+        for (slot, m) in inst.materials.iter().enumerate() {
+            if let Some(lm) = scene.lowered_material_for(inst, slot) {
+                rt_materials.push(RtMaterial {
+                    base_rough: [
+                        lm.base_color.x,
+                        lm.base_color.y,
+                        lm.base_color.z,
+                        lm.roughness,
+                    ],
+                    props: [lm.f0, 0.0, 0.0, lm.sheen],
+                    emission_metal: [lm.emission.x, lm.emission.y, lm.emission.z, lm.metallic],
+                    tex_ids: [
+                        lm.base_color_tex.map_or(-1, |i| i as i32),
+                        lm.metallic_roughness_tex.map_or(-1, |i| i as i32),
+                        lm.normal_tex.map_or(-1, |i| i as i32),
+                        lm.emissive_tex.map_or(-1, |i| i as i32),
+                    ],
+                    tex_params: [lm.normal_scale, 0.0, 0.0, 0.0],
+                });
+            } else {
+                rt_materials.push(RtMaterial {
+                    base_rough: [m.base.x, m.base.y, m.base.z, m.roughness],
+                    props: [m.f0, m.glow, m.grain, m.sheen],
+                    emission_metal: [0.0; 4],
+                    tex_ids: [-1; 4],
+                    tex_params: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
         }
     }
     rt_materials
@@ -142,6 +168,8 @@ fn pack_instances(
 struct MetalRtCache {
     pos_buf: Buffer,
     nrm_buf: Buffer,
+    uv_buf: Buffer,
+    tan_buf: Buffer,
     idx_buf: Buffer,
     tri_mat_buf: Buffer,
     mesh_meta: Vec<(u32, u32, u32, usize)>,
@@ -149,6 +177,8 @@ struct MetalRtCache {
     inst_desc_buf: Buffer,
     rt_inst_buf: Buffer,
     rt_mat_buf: Buffer,
+    tex_atlas_buf: Buffer,
+    tex_table_buf: Buffer,
     tlas: AccelerationStructure,
     tlas_size: u64,
     scratch: Buffer,
@@ -215,9 +245,49 @@ impl MetalRtSession {
         self.depsgraph.invalidate();
     }
 
+    /// Fallible variant of [`Self::render_scene`] that rejects scenes using custom
+    /// [`crate::MaterialGraph`] topologies not lowerable to MSL (ADR 0014).
+    pub fn try_render_scene(
+        &self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> Result<GpuRendered, &'static str> {
+        if scene.has_unsupported_gpu_materials() {
+            return Err(
+                "metal-rt backend does not support this custom MaterialGraph topology; use --backend cpu",
+            );
+        }
+        #[allow(deprecated)]
+        Ok(self.render_scene(scene, cam, set, grade, denoise))
+    }
+
+    /// Fallible variant of [`Self::render_scene_cached`] that rejects scenes using custom
+    /// [`crate::MaterialGraph`] topologies not lowerable to MSL (ADR 0014).
+    pub fn try_render_scene_cached(
+        &mut self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> Result<GpuRendered, &'static str> {
+        if scene.has_unsupported_gpu_materials() {
+            return Err(
+                "metal-rt backend does not support this custom MaterialGraph topology; use --backend cpu",
+            );
+        }
+        #[allow(deprecated)]
+        Ok(self.render_scene_cached(scene, cam, set, grade, denoise))
+    }
+
     /// Convenience one-shot wrapper for callers that only hold `&self`.
-    /// Prefer [`Self::render_scene_cached`] for multi-frame animations and interactive orbits so
-    /// hardware BLAS/TLAS acceleration structures stay resident.
+    /// Prefer [`Self::try_render_scene_cached`] for multi-frame animations and interactive orbits.
+    #[deprecated(
+        note = "use try_render_scene to fail explicitly on unsupported MaterialGraph scenes"
+    )]
     pub fn render_scene(
         &self,
         scene: &Scene,
@@ -226,6 +296,10 @@ impl MetalRtSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
+        assert!(
+            !scene.has_unsupported_gpu_materials(),
+            "metal-rt backend does not support this custom MaterialGraph topology; call try_render_scene or use --backend cpu"
+        );
         let mut temp = Self {
             device: self.device.clone(),
             queue: self.queue.clone(),
@@ -234,6 +308,7 @@ impl MetalRtSession {
             cache: None,
             adapter: self.adapter.clone(),
         };
+        #[allow(deprecated)]
         temp.render_scene_cached(scene, cam, set, grade, denoise)
     }
 
@@ -241,6 +316,9 @@ impl MetalRtSession {
     /// `scene` according to [`SceneDepsGraph`] dirty flags, then traces `cam` on Apple Silicon RT
     /// cores and finishes with the CPU reference [`develop`] post pipeline (plus optional
     /// guiding-pass denoising via [`crate::denoise`]).
+    #[deprecated(
+        note = "use try_render_scene_cached to fail explicitly on unsupported MaterialGraph scenes"
+    )]
     pub fn render_scene_cached(
         &mut self,
         scene: &Scene,
@@ -249,6 +327,10 @@ impl MetalRtSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
+        assert!(
+            !scene.has_unsupported_gpu_materials(),
+            "metal-rt backend does not support this custom MaterialGraph topology; call try_render_scene_cached or use --backend cpu"
+        );
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
         let spp = set.spp.max(1);
@@ -372,6 +454,10 @@ impl MetalRtSession {
             enc.set_buffer(8, Some(&cache.accum_buf), 0);
             enc.set_buffer(9, Some(&cache.guide_a_buf), 0);
             enc.set_buffer(10, Some(&cache.guide_n_buf), 0);
+            enc.set_buffer(11, Some(&cache.uv_buf), 0);
+            enc.set_buffer(12, Some(&cache.tan_buf), 0);
+            enc.set_buffer(13, Some(&cache.tex_atlas_buf), 0);
+            enc.set_buffer(14, Some(&cache.tex_table_buf), 0);
             for blas in &cache.blases {
                 enc.use_resource(blas.as_ref(), MTLResourceUsage::Read);
             }
@@ -528,6 +614,8 @@ impl MetalRtSession {
     fn build_full_cache(&self, scene: &Scene, n_pixels: usize, out_bytes: u64) -> MetalRtCache {
         let mut all_pos: Vec<[f32; 4]> = Vec::new();
         let mut all_nrm: Vec<[f32; 4]> = Vec::new();
+        let mut all_uv: Vec<[f32; 2]> = Vec::new();
+        let mut all_tan: Vec<[f32; 4]> = Vec::new();
         let mut all_idx: Vec<u32> = Vec::new();
         let mut all_tri_mat: Vec<u32> = Vec::new();
         let mut mesh_meta: Vec<(u32, u32, u32, usize)> = Vec::with_capacity(scene.meshes.len());
@@ -536,9 +624,17 @@ impl MetalRtSession {
             let vtx_off = all_pos.len() as u32;
             let idx_off = all_idx.len() as u32;
             let tm_off = all_tri_mat.len() as u32;
-            for (&p, &n) in mesh.data.pos.iter().zip(&mesh.data.nrm) {
+            let has_uv = mesh.data.uv.len() == mesh.data.pos.len();
+            let has_tan = mesh.data.tangent.len() == mesh.data.pos.len();
+            for (vi, (&p, &n)) in mesh.data.pos.iter().zip(&mesh.data.nrm).enumerate() {
                 all_pos.push([p.x, p.y, p.z, 1.0]);
                 all_nrm.push([n.x, n.y, n.z, 0.0]);
+                all_uv.push(if has_uv { mesh.data.uv[vi] } else { [0.0, 0.0] });
+                all_tan.push(if has_tan {
+                    mesh.data.tangent[vi]
+                } else {
+                    [1.0, 0.0, 0.0, 1.0]
+                });
             }
             for &(tri, slot) in &mesh.data.tris {
                 all_idx.push(tri[0]);
@@ -551,8 +647,13 @@ impl MetalRtSession {
 
         let pos_buf = buffer_from_slice(&self.device, &all_pos);
         let nrm_buf = buffer_from_slice(&self.device, &all_nrm);
+        let uv_buf = buffer_from_slice(&self.device, &all_uv);
+        let tan_buf = buffer_from_slice(&self.device, &all_tan);
         let idx_buf = buffer_from_slice(&self.device, &all_idx);
         let tri_mat_buf = buffer_from_slice(&self.device, &all_tri_mat);
+        let (tex_atlas, tex_table) = crate::gpu::bvh::pack_texture_atlas(scene);
+        let tex_atlas_buf = buffer_from_slice(&self.device, &tex_atlas);
+        let tex_table_buf = buffer_from_slice(&self.device, &tex_table);
 
         let mut blases: Vec<AccelerationStructure> = Vec::with_capacity(scene.meshes.len());
         let mut blas_descs: Vec<PrimitiveAccelerationStructureDescriptor> =
@@ -649,6 +750,8 @@ impl MetalRtSession {
         MetalRtCache {
             pos_buf,
             nrm_buf,
+            uv_buf,
+            tan_buf,
             idx_buf,
             tri_mat_buf,
             mesh_meta,
@@ -656,6 +759,8 @@ impl MetalRtSession {
             inst_desc_buf,
             rt_inst_buf,
             rt_mat_buf,
+            tex_atlas_buf,
+            tex_table_buf,
             tlas,
             tlas_size,
             scratch,

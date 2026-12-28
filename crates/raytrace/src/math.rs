@@ -152,11 +152,23 @@ impl Affine {
     pub fn point(&self, p: V3) -> V3 {
         self.vector(p) + self.t
     }
+    /// Determinant of the linear 3×3 part (negative for mirrored/reflected transforms).
+    pub fn determinant(&self) -> f32 {
+        self.c0.dot(self.c1.cross(self.c2))
+    }
     pub fn inverse(&self) -> Affine {
         let r0 = self.c1.cross(self.c2);
         let r1 = self.c2.cross(self.c0);
         let r2 = self.c0.cross(self.c1);
         let det = self.c0.dot(r0);
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return Affine {
+                c0: v3(1.0, 0.0, 0.0),
+                c1: v3(0.0, 1.0, 0.0),
+                c2: v3(0.0, 0.0, 1.0),
+                t: -self.t,
+            };
+        }
         let inv = 1.0 / det;
         let inverse = Affine {
             c0: v3(r0.x, r1.x, r2.x) * inv,
