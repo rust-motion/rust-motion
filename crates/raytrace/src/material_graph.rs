@@ -298,12 +298,43 @@ impl MaterialGraph {
         self.output = Some(node);
     }
 
-    /// Validates that the output exists, references resolve, there are no cycles, and texture
-    /// slots are present in `texture_count`.
+    /// Validates that the output exists, references resolve, there are no cycles, texture
+    /// slots are present in `texture_count`, and static socket types match.
     pub fn validate(&self, texture_count: usize) -> Result<(), MaterialError> {
         let out = self.output.ok_or(MaterialError::MissingOutput)?;
         let mut state = vec![0u8; self.nodes.len()]; // 0=unvisited, 1=visiting, 2=done
-        self.visit_check(out.0, texture_count, &mut state)
+        let mut types = vec![None; self.nodes.len()];
+        let out_ty = self.visit_check(out.0, texture_count, &mut state, &mut types)?;
+        if out_ty != SocketType::Bsdf {
+            return Err(MaterialError::TypeMismatch {
+                node: out.0,
+                expected: SocketType::Bsdf,
+                actual: out_ty,
+            });
+        }
+        Ok(())
+    }
+
+    fn expect_color_like(node: usize, actual: SocketType) -> Result<(), MaterialError> {
+        match actual {
+            SocketType::Color | SocketType::Vec3 | SocketType::Float => Ok(()),
+            _ => Err(MaterialError::TypeMismatch {
+                node,
+                expected: SocketType::Color,
+                actual,
+            }),
+        }
+    }
+
+    fn expect_float_like(node: usize, actual: SocketType) -> Result<(), MaterialError> {
+        match actual {
+            SocketType::Float | SocketType::Color => Ok(()),
+            _ => Err(MaterialError::TypeMismatch {
+                node,
+                expected: SocketType::Float,
+                actual,
+            }),
+        }
     }
 
     fn visit_check(
@@ -311,37 +342,70 @@ impl MaterialGraph {
         id: usize,
         texture_count: usize,
         state: &mut [u8],
-    ) -> Result<(), MaterialError> {
+        types: &mut [Option<SocketType>],
+    ) -> Result<SocketType, MaterialError> {
         let node = self.nodes.get(id).ok_or(MaterialError::UnknownNode(id))?;
         match state[id] {
             1 => return Err(MaterialError::CycleDetected(id)),
-            2 => return Ok(()),
+            2 => {
+                if let Some(ty) = types[id] {
+                    return Ok(ty);
+                }
+            }
             _ => {}
         }
         state[id] = 1;
-        let check_ref = |r: NodeRef, state: &mut [u8]| self.visit_check(r.0, texture_count, state);
-        match node {
-            MaterialNode::ConstantFloat(_)
-            | MaterialNode::ConstantColor(_)
-            | MaterialNode::TexCoord
-            | MaterialNode::Fresnel { .. } => {}
-            MaterialNode::ImageTexture { texture, uv }
-            | MaterialNode::NormalMap { texture, uv, .. } => {
+        let ty = match node {
+            MaterialNode::ConstantFloat(_) | MaterialNode::Fresnel { .. } => SocketType::Float,
+            MaterialNode::ConstantColor(_) => SocketType::Color,
+            MaterialNode::TexCoord => SocketType::Vec2,
+            MaterialNode::ImageTexture { texture, uv } => {
                 if *texture >= texture_count {
                     return Err(MaterialError::MissingTexture(*texture));
                 }
                 if let Some(u) = uv {
-                    check_ref(*u, state)?;
+                    let u_ty = self.visit_check(u.0, texture_count, state, types)?;
+                    if u_ty != SocketType::Vec2 {
+                        return Err(MaterialError::TypeMismatch {
+                            node: u.0,
+                            expected: SocketType::Vec2,
+                            actual: u_ty,
+                        });
+                    }
                 }
+                SocketType::Color
+            }
+            MaterialNode::NormalMap { texture, uv, .. } => {
+                if *texture >= texture_count {
+                    return Err(MaterialError::MissingTexture(*texture));
+                }
+                if let Some(u) = uv {
+                    let u_ty = self.visit_check(u.0, texture_count, state, types)?;
+                    if u_ty != SocketType::Vec2 {
+                        return Err(MaterialError::TypeMismatch {
+                            node: u.0,
+                            expected: SocketType::Vec2,
+                            actual: u_ty,
+                        });
+                    }
+                }
+                SocketType::Vec3
             }
             MaterialNode::MixColor { a, b, factor } => {
-                check_ref(*a, state)?;
-                check_ref(*b, state)?;
-                check_ref(*factor, state)?;
+                let ta = self.visit_check(a.0, texture_count, state, types)?;
+                Self::expect_color_like(a.0, ta)?;
+                let tb = self.visit_check(b.0, texture_count, state, types)?;
+                Self::expect_color_like(b.0, tb)?;
+                let tf = self.visit_check(factor.0, texture_count, state, types)?;
+                Self::expect_float_like(factor.0, tf)?;
+                SocketType::Color
             }
             MaterialNode::MultiplyColor { a, b } => {
-                check_ref(*a, state)?;
-                check_ref(*b, state)?;
+                let ta = self.visit_check(a.0, texture_count, state, types)?;
+                Self::expect_color_like(a.0, ta)?;
+                let tb = self.visit_check(b.0, texture_count, state, types)?;
+                Self::expect_color_like(b.0, tb)?;
+                SocketType::Color
             }
             MaterialNode::PrincipledBsdf {
                 base_color,
@@ -351,21 +415,55 @@ impl MaterialGraph {
                 normal,
                 ..
             } => {
-                check_ref(*base_color, state)?;
-                check_ref(*roughness, state)?;
+                let tb = self.visit_check(base_color.0, texture_count, state, types)?;
+                Self::expect_color_like(base_color.0, tb)?;
+                let tr = self.visit_check(roughness.0, texture_count, state, types)?;
+                Self::expect_float_like(roughness.0, tr)?;
                 if let Some(m) = metallic {
-                    check_ref(*m, state)?;
+                    let tm = self.visit_check(m.0, texture_count, state, types)?;
+                    Self::expect_float_like(m.0, tm)?;
                 }
                 if let Some(e) = emission {
-                    check_ref(*e, state)?;
+                    let te = self.visit_check(e.0, texture_count, state, types)?;
+                    Self::expect_color_like(e.0, te)?;
                 }
                 if let Some(n) = normal {
-                    check_ref(*n, state)?;
+                    let tn = self.visit_check(n.0, texture_count, state, types)?;
+                    if tn != SocketType::Vec3 {
+                        return Err(MaterialError::TypeMismatch {
+                            node: n.0,
+                            expected: SocketType::Vec3,
+                            actual: tn,
+                        });
+                    }
                 }
+                SocketType::Bsdf
             }
-        }
+        };
         state[id] = 2;
-        Ok(())
+        types[id] = Some(ty);
+        Ok(ty)
+    }
+
+    /// Evaluates an already-validated graph without repeating DAG checks (hot path for ray hits).
+    pub fn evaluate_surface_unchecked(
+        &self,
+        uv: [f32; 2],
+        normal: V3,
+        tangent: [f32; 4],
+        ndv: f32,
+        textures: &[TextureImage],
+    ) -> Result<SurfaceSample, MaterialError> {
+        let out = self.output.ok_or(MaterialError::MissingOutput)?;
+        let val = self.eval_node(out.0, uv, normal, tangent, ndv, textures)?;
+        match val {
+            SocketValue::Bsdf(s) => Ok(s),
+            other => Err(MaterialError::TypeMismatch {
+                node: out.0,
+                expected: SocketType::Bsdf,
+                actual: other.ty(),
+            }),
+        }
     }
 
     /// Evaluates the graph at a shading point `(uv, normal, tangent, ndv)`.
@@ -378,16 +476,7 @@ impl MaterialGraph {
         textures: &[TextureImage],
     ) -> Result<SurfaceSample, MaterialError> {
         self.validate(textures.len())?;
-        let out = self.output.ok_or(MaterialError::MissingOutput)?;
-        let val = self.eval_node(out.0, uv, normal, tangent, ndv, textures)?;
-        match val {
-            SocketValue::Bsdf(s) => Ok(s),
-            other => Err(MaterialError::TypeMismatch {
-                node: out.0,
-                expected: SocketType::Bsdf,
-                actual: other.ty(),
-            }),
-        }
+        self.evaluate_surface_unchecked(uv, normal, tangent, ndv, textures)
     }
 
     /// Compiles the graph's representative flat [`Material`] at UV `(0.5, 0.5)` for fallback

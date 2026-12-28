@@ -350,6 +350,9 @@ fn trace(
             v.z = 1e-4;
             v = v.norm();
         }
+        if hit.emission.max_comp() > 0.0 {
+            out += through * hit.emission;
+        }
         if m.glow > 0.0 {
             // Brightens the grazing rim with the object's own colour.
             let rim = 1.0 - v.z;

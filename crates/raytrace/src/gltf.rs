@@ -1,25 +1,25 @@
 //! Universal pure-Rust glTF 2.0 (`.gltf` JSON + binary `.glb`) scene and animation importer.
 //!
-//! Targets `rust-motion-raytrace`'s native [`MeshData`], [`MaterialGraph`], [`Skeleton`],
-//! [`MorphTarget`], [`AnimationClip`] and [`Scene`] types without coupling to the rasterizer.
-//! All parsing enforces explicit size/count limits and returns typed [`GltfError`] values rather
-//! than panicking on malformed input.
+//! Targets `rust-motion-raytrace`'s native [`MeshData`], [`MaterialGraph`], [`TextureImage`],
+//! [`Skeleton`], [`MorphTarget`], [`AnimationClip`] and [`Scene`] types without coupling to the
+//! rasterizer. All parsing enforces explicit per-item and cumulative resource limits, validates
+//! hierarchy acyclicity, and returns typed [`GltfError`] values rather than panicking.
 
 use crate::anim_clip::{
-    AnimationClip, ClipSample, Interpolation, KeyframeCurve, MorphWeightCurve, Quat,
-    TransformTrack, TrsPose,
+    validate_keyframe_times, AnimationClip, ClipSample, Interpolation, KeyframeCurve,
+    MorphWeightCurve, Quat, QuatCurve, TargetId, TransformTrack, TrsPose,
 };
-use crate::material_graph::{MaterialGraph, MaterialNode};
+use crate::material_graph::{MaterialGraph, MaterialNode, TextureImage, WrapMode};
 use crate::math::{v3, Affine, V3};
 use crate::render::Camera;
 use crate::rig::{
-    apply_morph_targets, apply_skinning, mat4_identity, mat4_mul, mat4_transform_point,
-    mat4_transform_vector, Joint, MorphTarget, Skeleton, SkinVertex,
+    apply_morph_targets, apply_skinning, mat4_identity, mat4_mul, mat4_transform_point, Joint,
+    MorphTarget, Skeleton, SkinVertex,
 };
 use crate::scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
 use base64::Engine as _;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
@@ -28,10 +28,14 @@ const GLB_CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const GLB_CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
 
 const MAX_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TOTAL_DECODED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ACCESSOR_COUNT: usize = 2_000_000;
+const MAX_TOTAL_VERTICES: usize = 2_000_000;
+const MAX_TOTAL_INDICES: usize = 12_000_000;
 const MAX_NODES: usize = 16_384;
 const MAX_PRIMITIVES: usize = 4_096;
 const MAX_TRIANGLES: usize = 4_000_000;
+const MAX_TEXTURE_DIM: u32 = 4096;
 
 const MODE_TRIANGLES: u32 = 4;
 
@@ -42,6 +46,10 @@ const COMP_U16: u32 = 5123;
 const COMP_U32: u32 = 5125;
 const COMP_F32: u32 = 5126;
 
+const WRAP_CLAMP_TO_EDGE: u32 = 33071;
+const WRAP_MIRRORED_REPEAT: u32 = 33648;
+const WRAP_REPEAT: u32 = 10497;
+
 /// Typed errors returned when loading or evaluating a glTF 2.0 / GLB asset.
 #[derive(Debug, Error)]
 pub enum GltfError {
@@ -49,6 +57,12 @@ pub enum GltfError {
     InvalidGlbHeader(&'static str),
     #[error("unsupported GLB version {0} (expected 2)")]
     UnsupportedGlbVersion(u32),
+    #[error("unsupported glTF asset version {0:?} (expected 2.0)")]
+    UnsupportedAssetVersion(String),
+    #[error("required glTF extension is not supported: {0}")]
+    UnsupportedExtension(String),
+    #[error("unsupported primitive mode {0} (only TRIANGLES=4 is supported)")]
+    UnsupportedPrimitiveMode(u32),
     #[error("invalid glTF JSON: {0}")]
     InvalidJson(#[from] serde_json::Error),
     #[error("invalid glTF UTF-8 JSON chunk: {0}")]
@@ -63,10 +77,16 @@ pub enum GltfError {
     InvalidBufferView(usize),
     #[error("accessor {index} is invalid: {reason}")]
     InvalidAccessor { index: usize, reason: String },
+    #[error("invalid animation curve in animation {index}: {reason}")]
+    InvalidAnimation { index: usize, reason: String },
+    #[error("invalid texture image {index}: {reason}")]
+    InvalidImage { index: usize, reason: String },
     #[error("resource limit exceeded: {0}")]
     LimitExceeded(&'static str),
     #[error("scene has an invalid reference: {0}")]
     InvalidReference(String),
+    #[error("scene node hierarchy contains a cycle")]
+    CycleDetected,
 }
 
 /// One imported PBR material with both a typed [`MaterialGraph`] and a flat [`Material`].
@@ -77,6 +97,10 @@ pub struct GltfMaterial {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: V3,
+    pub base_color_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub emissive_texture: Option<usize>,
     pub flat: Material,
     pub graph: MaterialGraph,
 }
@@ -113,10 +137,17 @@ pub struct GltfNode {
 #[derive(Debug, Clone)]
 pub struct GltfAsset {
     pub nodes: Vec<GltfNode>,
+    /// Validated topological order over `0..nodes.len()` (parents strictly before children).
+    pub topo_order: Vec<usize>,
     pub roots: Vec<usize>,
     pub meshes: Vec<GltfMesh>,
     pub materials: Vec<GltfMaterial>,
+    pub textures: Vec<TextureImage>,
     pub skins: Vec<Skeleton>,
+    /// Original glTF node index for every joint in each skin (preserves intermediate ancestors).
+    pub skin_joint_nodes: Vec<Vec<usize>>,
+    /// Inverse bind matrices matching `skin_joint_nodes`.
+    pub skin_inverse_binds: Vec<Vec<[f32; 16]>>,
     pub animations: Vec<AnimationClip>,
 }
 
@@ -124,6 +155,10 @@ pub struct GltfAsset {
 
 #[derive(Deserialize, Default)]
 struct RawGltf {
+    #[serde(default)]
+    asset: Option<RawAsset>,
+    #[serde(default, rename = "extensionsRequired")]
+    extensions_required: Vec<String>,
     #[serde(default)]
     scene: Option<usize>,
     #[serde(default)]
@@ -135,6 +170,12 @@ struct RawGltf {
     #[serde(default)]
     materials: Vec<RawMaterial>,
     #[serde(default)]
+    textures: Vec<RawTexture>,
+    #[serde(default)]
+    images: Vec<RawImage>,
+    #[serde(default)]
+    samplers: Vec<RawSampler>,
+    #[serde(default)]
     skins: Vec<RawSkin>,
     #[serde(default)]
     animations: Vec<RawAnimation>,
@@ -144,6 +185,12 @@ struct RawGltf {
     buffer_views: Vec<RawBufferView>,
     #[serde(default)]
     buffers: Vec<RawBuffer>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawAsset {
+    #[serde(default)]
+    version: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -197,11 +244,31 @@ struct RawPrimitive {
 }
 
 #[derive(Deserialize, Default)]
+struct RawTextureInfo {
+    index: usize,
+}
+
+#[derive(Deserialize, Default)]
+struct RawNormalTextureInfo {
+    index: usize,
+    #[serde(default = "default_one")]
+    scale: f32,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Deserialize, Default)]
 struct RawMaterial {
     #[serde(default)]
     name: Option<String>,
     #[serde(default, rename = "pbrMetallicRoughness")]
     pbr: Option<RawPbr>,
+    #[serde(default, rename = "normalTexture")]
+    normal_texture: Option<RawNormalTextureInfo>,
+    #[serde(default, rename = "emissiveTexture")]
+    emissive_texture: Option<RawTextureInfo>,
     #[serde(default, rename = "emissiveFactor")]
     emissive_factor: Option<[f32; 3]>,
 }
@@ -210,10 +277,36 @@ struct RawMaterial {
 struct RawPbr {
     #[serde(default, rename = "baseColorFactor")]
     base_color_factor: Option<[f32; 4]>,
+    #[serde(default, rename = "baseColorTexture")]
+    base_color_texture: Option<RawTextureInfo>,
     #[serde(default, rename = "metallicFactor")]
     metallic_factor: Option<f32>,
     #[serde(default, rename = "roughnessFactor")]
     roughness_factor: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTexture {
+    #[serde(default)]
+    source: Option<usize>,
+    #[serde(default)]
+    sampler: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawImage {
+    #[serde(default)]
+    uri: Option<String>,
+    #[serde(default, rename = "bufferView")]
+    buffer_view: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawSampler {
+    #[serde(default, rename = "wrapS")]
+    wrap_s: Option<u32>,
+    #[serde(default, rename = "wrapT")]
+    wrap_t: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -292,6 +385,7 @@ struct RawBuffer {
 pub fn load_gltf_json(json: &str) -> Result<GltfAsset, GltfError> {
     let raw: RawGltf = serde_json::from_str(json)?;
     let mut buffers = Vec::with_capacity(raw.buffers.len());
+    let mut total_bytes = 0usize;
     for (idx, buf) in raw.buffers.iter().enumerate() {
         let Some(uri) = buf.uri.as_deref() else {
             return Err(GltfError::MissingBuffer(idx));
@@ -300,12 +394,20 @@ pub fn load_gltf_json(json: &str) -> Result<GltfAsset, GltfError> {
         if bytes.len() > MAX_BUFFER_BYTES {
             return Err(GltfError::LimitExceeded("buffer exceeds 128 MiB cap"));
         }
+        total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .ok_or(GltfError::LimitExceeded("cumulative buffer size overflow"))?;
+        if total_bytes > MAX_TOTAL_DECODED_BYTES {
+            return Err(GltfError::LimitExceeded(
+                "cumulative decoded buffers exceed 256 MiB cap",
+            ));
+        }
         if bytes.len() < buf.byte_length {
             return Err(GltfError::MissingBuffer(idx));
         }
         buffers.push(bytes);
     }
-    parse_raw_gltf(&raw, &buffers)
+    parse_raw_gltf(&raw, &buffers, total_bytes)
 }
 
 /// Loads a binary glTF 2.0 (`.glb`) container.
@@ -360,27 +462,33 @@ pub fn load_glb(bytes: &[u8]) -> Result<GltfAsset, GltfError> {
     let raw: RawGltf = serde_json::from_str(json_str)?;
 
     let mut buffers = Vec::with_capacity(raw.buffers.len());
+    let mut total_bytes = 0usize;
     for (idx, buf) in raw.buffers.iter().enumerate() {
-        if idx == 0 && buf.uri.is_none() {
-            let chunk = bin_chunk.take().ok_or(GltfError::MissingBuffer(0))?;
-            if chunk.len() < buf.byte_length {
-                return Err(GltfError::MissingBuffer(0));
-            }
-            buffers.push(chunk);
+        let data = if idx == 0 && buf.uri.is_none() {
+            bin_chunk.take().ok_or(GltfError::MissingBuffer(0))?
         } else if let Some(uri) = buf.uri.as_deref() {
             let decoded = decode_data_uri(idx, uri)?;
             if decoded.len() > MAX_BUFFER_BYTES {
                 return Err(GltfError::LimitExceeded("buffer exceeds 128 MiB cap"));
             }
-            if decoded.len() < buf.byte_length {
-                return Err(GltfError::MissingBuffer(idx));
-            }
-            buffers.push(decoded);
+            decoded
         } else {
             return Err(GltfError::MissingBuffer(idx));
+        };
+        total_bytes = total_bytes
+            .checked_add(data.len())
+            .ok_or(GltfError::LimitExceeded("cumulative buffer size overflow"))?;
+        if total_bytes > MAX_TOTAL_DECODED_BYTES {
+            return Err(GltfError::LimitExceeded(
+                "cumulative decoded buffers exceed 256 MiB cap",
+            ));
         }
+        if data.len() < buf.byte_length {
+            return Err(GltfError::MissingBuffer(idx));
+        }
+        buffers.push(data);
     }
-    parse_raw_gltf(&raw, &buffers)
+    parse_raw_gltf(&raw, &buffers, total_bytes)
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, GltfError> {
@@ -417,12 +525,127 @@ fn decode_data_uri(index: usize, uri: &str) -> Result<Vec<u8>, GltfError> {
         })
 }
 
-fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfError> {
+fn map_wrap_mode(wrap: Option<u32>) -> WrapMode {
+    match wrap.unwrap_or(WRAP_REPEAT) {
+        WRAP_CLAMP_TO_EDGE => WrapMode::ClampToEdge,
+        WRAP_MIRRORED_REPEAT => WrapMode::MirroredRepeat,
+        _ => WrapMode::Repeat,
+    }
+}
+
+fn decode_image_bytes(
+    idx: usize,
+    raw_bytes: &[u8],
+    is_srgb: bool,
+    wrap_u: WrapMode,
+    wrap_v: WrapMode,
+    total_decoded_bytes: &mut usize,
+) -> Result<TextureImage, GltfError> {
+    let img = image::load_from_memory(raw_bytes).map_err(|e| GltfError::InvalidImage {
+        index: idx,
+        reason: e.to_string(),
+    })?;
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 || w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
+        return Err(GltfError::LimitExceeded(
+            "decoded texture exceeds 4096px dimension cap",
+        ));
+    }
+    let rgba_bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(std::mem::size_of::<[f32; 4]>()))
+        .ok_or(GltfError::LimitExceeded("texture allocation overflow"))?;
+    *total_decoded_bytes = total_decoded_bytes
+        .checked_add(rgba_bytes)
+        .ok_or(GltfError::LimitExceeded("cumulative asset memory overflow"))?;
+    if *total_decoded_bytes > MAX_TOTAL_DECODED_BYTES {
+        return Err(GltfError::LimitExceeded(
+            "cumulative asset memory exceeds 256 MiB cap",
+        ));
+    }
+    let rgba = img.to_rgba8();
+    let mut tex = if is_srgb {
+        TextureImage::from_srgb_rgba8(w as usize, h as usize, rgba.as_raw())
+    } else {
+        TextureImage::from_linear_rgba8(w as usize, h as usize, rgba.as_raw())
+    }
+    .ok_or_else(|| GltfError::InvalidImage {
+        index: idx,
+        reason: "failed to construct TextureImage".to_string(),
+    })?;
+    tex.wrap_u = wrap_u;
+    tex.wrap_v = wrap_v;
+    Ok(tex)
+}
+
+fn validate_and_toposort_nodes(nodes: &mut [GltfNode]) -> Result<Vec<usize>, GltfError> {
+    let n = nodes.len();
+    for parent_idx in 0..n {
+        let children = nodes[parent_idx].children.clone();
+        for child_idx in children {
+            if child_idx >= n {
+                return Err(GltfError::InvalidReference(format!(
+                    "node {parent_idx} references missing child {child_idx}"
+                )));
+            }
+            if child_idx == parent_idx {
+                return Err(GltfError::CycleDetected);
+            }
+            if let Some(existing) = nodes[child_idx].parent {
+                return Err(GltfError::InvalidReference(format!(
+                    "node {child_idx} has multiple parents ({existing} and {parent_idx})"
+                )));
+            }
+            nodes[child_idx].parent = Some(parent_idx);
+        }
+    }
+
+    let mut indegree = vec![0usize; n];
+    for node in nodes.iter() {
+        for &c in &node.children {
+            indegree[c] += 1;
+        }
+    }
+    let mut queue: VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| if d == 0 { Some(i) } else { None })
+        .collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        for &c in &nodes[u].children {
+            indegree[c] -= 1;
+            if indegree[c] == 0 {
+                queue.push_back(c);
+            }
+        }
+    }
+    if order.len() != n {
+        return Err(GltfError::CycleDetected);
+    }
+    Ok(order)
+}
+
+fn parse_raw_gltf(
+    raw: &RawGltf,
+    buffers: &[Vec<u8>],
+    mut total_decoded_bytes: usize,
+) -> Result<GltfAsset, GltfError> {
+    if let Some(asset) = &raw.asset {
+        if !asset.version.is_empty() && asset.version != "2.0" {
+            return Err(GltfError::UnsupportedAssetVersion(asset.version.clone()));
+        }
+    }
+    if let Some(ext) = raw.extensions_required.first() {
+        return Err(GltfError::UnsupportedExtension(ext.clone()));
+    }
     if raw.nodes.len() > MAX_NODES {
         return Err(GltfError::LimitExceeded("node count exceeds limit"));
     }
 
-    // 1. Nodes and parent links.
+    // 1. Nodes, parent validation, and topological order (rejects cycles/multi-parent).
     let mut nodes = Vec::with_capacity(raw.nodes.len());
     for (idx, rn) in raw.nodes.iter().enumerate() {
         let local_rest = if let Some(m) = rn.matrix {
@@ -445,19 +668,7 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
             skin: rn.skin,
         });
     }
-    for parent_idx in 0..nodes.len() {
-        let children = nodes[parent_idx].children.clone();
-        for child_idx in children {
-            if child_idx >= nodes.len() {
-                return Err(GltfError::InvalidReference(format!(
-                    "node {parent_idx} references missing child {child_idx}"
-                )));
-            }
-            if nodes[child_idx].parent.is_none() {
-                nodes[child_idx].parent = Some(parent_idx);
-            }
-        }
-    }
+    let topo_order = validate_and_toposort_nodes(&mut nodes)?;
 
     let roots = if let Some(scene_idx) = raw.scene {
         raw.scenes
@@ -472,16 +683,86 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
             .filter(|&i| nodes[i].parent.is_none())
             .collect()
     };
+    for &r in &roots {
+        if r >= nodes.len() {
+            return Err(GltfError::InvalidReference(format!(
+                "scene root node {r} missing"
+            )));
+        }
+    }
 
-    // 2. Materials (both flat Material and typed MaterialGraph).
+    // 2. Determine texture color spaces (sRGB for baseColor/emissive, linear for normal maps).
+    let mut is_srgb_tex = vec![true; raw.textures.len()];
+    for rm in &raw.materials {
+        if let Some(nt) = &rm.normal_texture {
+            if let Some(slot) = is_srgb_tex.get_mut(nt.index) {
+                *slot = false;
+            }
+        }
+    }
+    let mut textures = Vec::with_capacity(raw.textures.len());
+    for (ti, rt) in raw.textures.iter().enumerate() {
+        let Some(img_idx) = rt.source else {
+            return Err(GltfError::InvalidImage {
+                index: ti,
+                reason: "texture has no source image".to_string(),
+            });
+        };
+        let raw_img = raw
+            .images
+            .get(img_idx)
+            .ok_or_else(|| GltfError::InvalidImage {
+                index: ti,
+                reason: format!("missing image {img_idx}"),
+            })?;
+        let sampler = rt.sampler.and_then(|si| raw.samplers.get(si));
+        let wrap_u = map_wrap_mode(sampler.and_then(|s| s.wrap_s));
+        let wrap_v = map_wrap_mode(sampler.and_then(|s| s.wrap_t));
+
+        let owned_uri_bytes;
+        let img_bytes: &[u8] = if let Some(uri) = raw_img.uri.as_deref() {
+            owned_uri_bytes = decode_data_uri(img_idx, uri)?;
+            &owned_uri_bytes
+        } else if let Some(bv_idx) = raw_img.buffer_view {
+            let bv = raw
+                .buffer_views
+                .get(bv_idx)
+                .ok_or(GltfError::InvalidBufferView(bv_idx))?;
+            let buf = buffers
+                .get(bv.buffer)
+                .ok_or(GltfError::MissingBuffer(bv.buffer))?;
+            let end = bv
+                .byte_offset
+                .checked_add(bv.byte_length)
+                .ok_or(GltfError::InvalidBufferView(bv_idx))?;
+            buf.get(bv.byte_offset..end)
+                .ok_or(GltfError::InvalidBufferView(bv_idx))?
+        } else {
+            return Err(GltfError::InvalidImage {
+                index: img_idx,
+                reason: "image has neither uri nor bufferView".to_string(),
+            });
+        };
+        let decoded = decode_image_bytes(
+            img_idx,
+            img_bytes,
+            is_srgb_tex[ti],
+            wrap_u,
+            wrap_v,
+            &mut total_decoded_bytes,
+        )?;
+        textures.push(decoded);
+    }
+
+    // 3. Materials (both flat Material and typed MaterialGraph connected to textures).
     let materials = raw
         .materials
         .iter()
         .enumerate()
-        .map(|(idx, rm)| build_material(idx, rm))
-        .collect::<Vec<_>>();
+        .map(|(idx, rm)| build_material(idx, rm, textures.len()))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    // 3. Meshes & primitives.
+    // 4. Meshes & primitives with cumulative vertex/index/triangle budgets.
     let reader = AccessorReader {
         accessors: &raw.accessors,
         buffer_views: &raw.buffer_views,
@@ -489,6 +770,8 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
     };
     let mut prim_count = 0usize;
     let mut tri_count = 0usize;
+    let mut total_verts = 0usize;
+    let mut total_indices = 0usize;
     let mut meshes = Vec::with_capacity(raw.meshes.len());
     for (m_idx, rm) in raw.meshes.iter().enumerate() {
         let mut prims = Vec::with_capacity(rm.primitives.len());
@@ -497,13 +780,22 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
             if prim_count > MAX_PRIMITIVES {
                 return Err(GltfError::LimitExceeded("primitive count exceeds limit"));
             }
-            if rp.mode.unwrap_or(MODE_TRIANGLES) != MODE_TRIANGLES {
-                continue;
+            let mode = rp.mode.unwrap_or(MODE_TRIANGLES);
+            if mode != MODE_TRIANGLES {
+                return Err(GltfError::UnsupportedPrimitiveMode(mode));
             }
             let Some(&pos_acc) = rp.attributes.get("POSITION") else {
                 continue;
             };
             let pos = reader.read_vec3(pos_acc)?;
+            total_verts = total_verts
+                .checked_add(pos.len())
+                .ok_or(GltfError::LimitExceeded("vertex count overflow"))?;
+            if total_verts > MAX_TOTAL_VERTICES {
+                return Err(GltfError::LimitExceeded(
+                    "cumulative vertex count exceeds limit",
+                ));
+            }
             let nrm = match rp.attributes.get("NORMAL") {
                 Some(&acc) => reader.read_vec3(acc)?,
                 None => Vec::new(),
@@ -520,6 +812,14 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
                 Some(acc) => reader.read_indices(acc)?,
                 None => (0..pos.len() as u32).collect(),
             };
+            total_indices = total_indices
+                .checked_add(indices.len())
+                .ok_or(GltfError::LimitExceeded("index count overflow"))?;
+            if total_indices > MAX_TOTAL_INDICES {
+                return Err(GltfError::LimitExceeded(
+                    "cumulative index count exceeds limit",
+                ));
+            }
 
             let vertex_count = pos.len();
             let mut mesh_data = MeshData {
@@ -591,6 +891,14 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
                     Some(&acc) => reader.read_vec3(acc)?,
                     None => Vec::new(),
                 };
+                total_decoded_bytes = total_decoded_bytes
+                    .checked_add((pos_deltas.len() + nrm_deltas.len()) * std::mem::size_of::<V3>())
+                    .ok_or(GltfError::LimitExceeded("morph target memory overflow"))?;
+                if total_decoded_bytes > MAX_TOTAL_DECODED_BYTES {
+                    return Err(GltfError::LimitExceeded(
+                        "cumulative asset memory exceeds 256 MiB cap",
+                    ));
+                }
                 morph_targets.push(MorphTarget {
                     name: format!("target_{t_idx}"),
                     pos_deltas,
@@ -612,8 +920,10 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
         });
     }
 
-    // 4. Skins -> Skeletons.
+    // 5. Skins -> Skeletons + original node index mapping (preserves non-joint ancestors).
     let mut skins = Vec::with_capacity(raw.skins.len());
+    let mut skin_joint_nodes = Vec::with_capacity(raw.skins.len());
+    let mut skin_inverse_binds = Vec::with_capacity(raw.skins.len());
     for rs in &raw.skins {
         let inv_binds = match rs.inverse_bind_matrices {
             Some(acc) => reader.read_mat4(acc)?,
@@ -643,23 +953,28 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
                 }
             })
             .collect();
+        let ib_padded = (0..rs.joints.len())
+            .map(|ji| inv_binds.get(ji).copied().unwrap_or_else(mat4_identity))
+            .collect();
         skins.push(Skeleton { joints });
+        skin_joint_nodes.push(rs.joints.clone());
+        skin_inverse_binds.push(ib_padded);
     }
 
-    // 5. Animations -> AnimationClips.
+    // 6. Animations -> AnimationClips keyed by stable TargetId::Node(node_idx).
     let mut animations = Vec::with_capacity(raw.animations.len());
     for (a_idx, ra) in raw.animations.iter().enumerate() {
-        let mut tracks_map: BTreeMap<String, TransformTrack> = BTreeMap::new();
+        let mut tracks_map: BTreeMap<usize, TransformTrack> = BTreeMap::new();
         let mut duration = 0.0_f32;
         for ch in &ra.channels {
             let Some(node_idx) = ch.target.node else {
                 continue;
             };
-            let node = nodes.get(node_idx).ok_or_else(|| {
-                GltfError::InvalidReference(format!(
+            if node_idx >= nodes.len() {
+                return Err(GltfError::InvalidReference(format!(
                     "animation {a_idx} references missing node {node_idx}"
-                ))
-            })?;
+                )));
+            }
             let sampler = ra.samplers.get(ch.sampler).ok_or_else(|| {
                 GltfError::InvalidReference(format!(
                     "animation {a_idx} references missing sampler {}",
@@ -667,25 +982,38 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
                 ))
             })?;
             let times = reader.read_scalars(sampler.input)?;
+            validate_keyframe_times(&times).map_err(|reason| GltfError::InvalidAnimation {
+                index: a_idx,
+                reason: reason.to_string(),
+            })?;
             if let Some(&last_t) = times.last() {
-                if last_t.is_finite() {
-                    duration = duration.max(last_t);
-                }
+                duration = duration.max(last_t);
             }
             let interpolation = match sampler.interpolation.as_deref() {
                 Some("STEP") => Interpolation::Step,
                 Some("CUBICSPLINE") => Interpolation::CubicSpline,
                 _ => Interpolation::Linear,
             };
+            let expected_keys = if interpolation == Interpolation::CubicSpline {
+                times.len().checked_mul(3).unwrap_or(0)
+            } else {
+                times.len()
+            };
             let entry = tracks_map
-                .entry(node.name.clone())
-                .or_insert_with(|| TransformTrack {
-                    target: node.name.clone(),
-                    ..Default::default()
-                });
+                .entry(node_idx)
+                .or_insert_with(|| TransformTrack::new(TargetId::Node(node_idx)));
             match ch.target.path.as_str() {
                 "translation" => {
                     let values = reader.read_vec3(sampler.output)?;
+                    if values.len() != expected_keys {
+                        return Err(GltfError::InvalidAnimation {
+                            index: a_idx,
+                            reason: format!(
+                                "translation count {} != expected {expected_keys}",
+                                values.len()
+                            ),
+                        });
+                    }
                     entry.translation = Some(KeyframeCurve {
                         times,
                         values,
@@ -693,12 +1021,18 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
                     });
                 }
                 "rotation" => {
-                    let raw_q = reader.read_vec4(sampler.output)?;
-                    let values = raw_q
-                        .into_iter()
-                        .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]))
-                        .collect();
-                    entry.rotation = Some(KeyframeCurve {
+                    // Keep raw unnormalized `[x, y, z, w]` so CUBICSPLINE tangents are intact.
+                    let values = reader.read_vec4(sampler.output)?;
+                    if values.len() != expected_keys {
+                        return Err(GltfError::InvalidAnimation {
+                            index: a_idx,
+                            reason: format!(
+                                "rotation count {} != expected {expected_keys}",
+                                values.len()
+                            ),
+                        });
+                    }
+                    entry.rotation = Some(QuatCurve {
                         times,
                         values,
                         interpolation,
@@ -706,6 +1040,15 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
                 }
                 "scale" => {
                     let values = reader.read_vec3(sampler.output)?;
+                    if values.len() != expected_keys {
+                        return Err(GltfError::InvalidAnimation {
+                            index: a_idx,
+                            reason: format!(
+                                "scale count {} != expected {expected_keys}",
+                                values.len()
+                            ),
+                        });
+                    }
                     entry.scale = Some(KeyframeCurve {
                         times,
                         values,
@@ -714,12 +1057,14 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
                 }
                 "weights" => {
                     let values = reader.read_scalars(sampler.output)?;
-                    let per_key = if interpolation == Interpolation::CubicSpline {
-                        times.len().saturating_mul(3)
-                    } else {
-                        times.len()
-                    };
-                    let target_count = values.len().checked_div(per_key).unwrap_or(0);
+                    if expected_keys == 0 || values.len() % expected_keys != 0 {
+                        return Err(GltfError::InvalidAnimation {
+                            index: a_idx,
+                            reason: "weights output length is not a multiple of key count"
+                                .to_string(),
+                        });
+                    }
+                    let target_count = values.len().checked_div(expected_keys).unwrap_or(0);
                     entry.weights = Some(MorphWeightCurve {
                         times,
                         target_count,
@@ -739,15 +1084,23 @@ fn parse_raw_gltf(raw: &RawGltf, buffers: &[Vec<u8>]) -> Result<GltfAsset, GltfE
 
     Ok(GltfAsset {
         nodes,
+        topo_order,
         roots,
         meshes,
         materials,
+        textures,
         skins,
+        skin_joint_nodes,
+        skin_inverse_binds,
         animations,
     })
 }
 
-fn build_material(idx: usize, rm: &RawMaterial) -> GltfMaterial {
+fn build_material(
+    idx: usize,
+    rm: &RawMaterial,
+    texture_count: usize,
+) -> Result<GltfMaterial, GltfError> {
     let pbr = rm.pbr.as_ref();
     let bc = pbr
         .and_then(|p| p.base_color_factor)
@@ -765,17 +1118,72 @@ fn build_material(idx: usize, rm: &RawMaterial) -> GltfMaterial {
     let emissive = v3(ef[0], ef[1], ef[2]);
     let name = rm.name.clone().unwrap_or_else(|| format!("material_{idx}"));
 
+    let bc_tex = pbr
+        .and_then(|p| p.base_color_texture.as_ref())
+        .map(|t| t.index);
+    let nrm_tex = rm.normal_texture.as_ref().map(|t| t.index);
+    let nrm_scale = rm.normal_texture.as_ref().map_or(1.0, |t| t.scale);
+    let em_tex = rm.emissive_texture.as_ref().map(|t| t.index);
+
+    for (label, opt) in [
+        ("baseColorTexture", bc_tex),
+        ("normalTexture", nrm_tex),
+        ("emissiveTexture", em_tex),
+    ] {
+        if let Some(ti) = opt {
+            if ti >= texture_count {
+                return Err(GltfError::InvalidReference(format!(
+                    "material {idx} {label} references missing texture {ti}"
+                )));
+            }
+        }
+    }
+
     let mut graph = MaterialGraph::new(name.clone());
-    let n_bc = graph.push(MaterialNode::ConstantColor(base_color));
+    let uv = graph.push(MaterialNode::TexCoord);
+    let factor_c = graph.push(MaterialNode::ConstantColor(base_color));
+    let n_bc = match bc_tex {
+        Some(ti) => {
+            let tex = graph.push(MaterialNode::ImageTexture {
+                texture: ti,
+                uv: Some(uv),
+            });
+            graph.push(MaterialNode::MultiplyColor {
+                a: tex,
+                b: factor_c,
+            })
+        }
+        None => factor_c,
+    };
     let n_r = graph.push(MaterialNode::ConstantFloat(roughness));
     let n_m = graph.push(MaterialNode::ConstantFloat(metallic));
-    let n_e = graph.push(MaterialNode::ConstantColor(emissive));
+    let em_factor = graph.push(MaterialNode::ConstantColor(emissive));
+    let n_e = match em_tex {
+        Some(ti) => {
+            let tex = graph.push(MaterialNode::ImageTexture {
+                texture: ti,
+                uv: Some(uv),
+            });
+            graph.push(MaterialNode::MultiplyColor {
+                a: tex,
+                b: em_factor,
+            })
+        }
+        None => em_factor,
+    };
+    let n_normal = nrm_tex.map(|ti| {
+        graph.push(MaterialNode::NormalMap {
+            texture: ti,
+            strength: nrm_scale,
+            uv: Some(uv),
+        })
+    });
     let out = graph.push(MaterialNode::PrincipledBsdf {
         base_color: n_bc,
         roughness: n_r,
         metallic: Some(n_m),
         emission: Some(n_e),
-        normal: None,
+        normal: n_normal,
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
@@ -789,29 +1197,42 @@ fn build_material(idx: usize, rm: &RawMaterial) -> GltfMaterial {
         base: base_color,
         roughness,
         f0,
-        glow: emissive.lum().clamp(0.0, 4.0),
+        glow: 0.0,
         grain: 0.0,
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
     };
 
-    GltfMaterial {
+    Ok(GltfMaterial {
         name,
         base_color,
         metallic,
         roughness,
         emissive,
+        base_color_texture: bc_tex,
+        normal_texture: nrm_tex,
+        normal_scale: nrm_scale,
+        emissive_texture: em_tex,
         flat,
         graph,
-    }
+    })
 }
 
+/// Decomposes a column-major 4×4 matrix into TRS while preserving signed (mirrored) scale.
 fn decompose_mat4(m: &[f32; 16]) -> TrsPose {
     let translation = v3(m[12], m[13], m[14]);
-    let sx = v3(m[0], m[1], m[2]).len().max(1e-6);
-    let sy = v3(m[4], m[5], m[6]).len().max(1e-6);
-    let sz = v3(m[8], m[9], m[10]).len().max(1e-6);
+    let c0 = v3(m[0], m[1], m[2]);
+    let c1 = v3(m[4], m[5], m[6]);
+    let c2 = v3(m[8], m[9], m[10]);
+    let mut sx = c0.len().max(1e-6);
+    let sy = c1.len().max(1e-6);
+    let sz = c2.len().max(1e-6);
+    // Preserve handedness: negative determinant mirrors one scale axis so R remains proper SO(3).
+    let det = c0.dot(c1.cross(c2));
+    if det < 0.0 {
+        sx = -sx;
+    }
     let (r00, r01, r02) = (m[0] / sx, m[4] / sy, m[8] / sz);
     let (r10, r11, r12) = (m[1] / sx, m[5] / sy, m[9] / sz);
     let (r20, r21, r22) = (m[2] / sx, m[6] / sy, m[10] / sz);
@@ -864,6 +1285,46 @@ fn y_up_to_z_up(v: V3) -> V3 {
     v3(v.x, -v.z, v.y)
 }
 
+/// Converts a column-major glTF `+Y`-up 4×4 matrix into a raytracer `+Z`-up [`Affine`]:
+/// `B * M`, where `B(x, y, z) = (x, -z, y)`.
+#[inline]
+fn mat4_to_z_up_affine(m: &[f32; 16]) -> Affine {
+    Affine {
+        c0: y_up_to_z_up(v3(m[0], m[1], m[2])),
+        c1: y_up_to_z_up(v3(m[4], m[5], m[6])),
+        c2: y_up_to_z_up(v3(m[8], m[9], m[10])),
+        t: y_up_to_z_up(v3(m[12], m[13], m[14])),
+    }
+}
+
+/// Transforms a normal vector using the inverse-transpose of a column-major 4×4 matrix's upper
+/// 3×3 block (correct under non-uniform and mirrored scales).
+#[inline]
+fn mat4_inverse_transpose_vector(m: &[f32; 16], n: V3) -> V3 {
+    let c0 = v3(m[0], m[1], m[2]);
+    let c1 = v3(m[4], m[5], m[6]);
+    let c2 = v3(m[8], m[9], m[10]);
+    let cof0 = c1.cross(c2);
+    let cof1 = c2.cross(c0);
+    let cof2 = c0.cross(c1);
+    let det = c0.dot(cof0);
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return n.norm();
+    }
+    let sign = if det < 0.0 { -1.0 } else { 1.0 };
+    (cof0 * n.x + cof1 * n.y + cof2 * n.z).norm().mul_sign(sign)
+}
+
+trait MulSign {
+    fn mul_sign(self, sign: f32) -> Self;
+}
+
+impl MulSign for V3 {
+    fn mul_sign(self, sign: f32) -> Self {
+        self * sign
+    }
+}
+
 fn default_material() -> Material {
     Material {
         base: v3(0.78, 0.78, 0.80),
@@ -878,47 +1339,49 @@ fn default_material() -> Material {
 }
 
 impl GltfAsset {
-    /// Evaluates world matrices (in glTF `+Y`-up space) for every node at `sample`.
+    /// Returns all node indices reachable from `self.roots` (the active scene).
+    pub fn reachable_nodes(&self) -> Vec<usize> {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = self.roots.clone();
+        let mut out = Vec::new();
+        while let Some(ni) = stack.pop() {
+            if ni >= self.nodes.len() || seen[ni] {
+                continue;
+            }
+            seen[ni] = true;
+            out.push(ni);
+            for &c in &self.nodes[ni].children {
+                if !seen[c] {
+                    stack.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// Evaluates world matrices (in glTF `+Y`-up space) iteratively in topological order.
+    /// Applies sparse animation channels onto each node's `local_rest` so rotation-only
+    /// animations preserve rest translation and scale.
     pub fn evaluate_world_matrices(&self, sample: Option<&ClipSample>) -> Vec<[f32; 16]> {
         let n = self.nodes.len();
-        let mut locals = Vec::with_capacity(n);
-        for node in &self.nodes {
-            let pose = sample
-                .and_then(|s| s.poses.get(&node.name))
-                .copied()
-                .unwrap_or(node.local_rest);
-            locals.push(pose);
-        }
         let mut globals = vec![mat4_identity(); n];
-        let mut done = vec![false; n];
-        for i in 0..n {
-            self.eval_node_global(i, &locals, &mut globals, &mut done);
+        for &idx in &self.topo_order {
+            let node = &self.nodes[idx];
+            let pose = match sample.and_then(|s| s.poses.get(&TargetId::Node(idx))) {
+                Some(sparse) => sparse.apply_onto(node.local_rest),
+                None => node.local_rest,
+            };
+            let lm = pose.to_mat4();
+            globals[idx] = match node.parent {
+                Some(p) if p < n && p != idx => mat4_mul(&globals[p], &lm),
+                _ => lm,
+            };
         }
         globals
     }
 
-    fn eval_node_global(
-        &self,
-        idx: usize,
-        locals: &[TrsPose],
-        globals: &mut [[f32; 16]],
-        done: &mut [bool],
-    ) {
-        if done[idx] {
-            return;
-        }
-        let lm = locals[idx].to_mat4();
-        globals[idx] = match self.nodes[idx].parent {
-            Some(p) if p < self.nodes.len() && p != idx => {
-                self.eval_node_global(p, locals, globals, done);
-                mat4_mul(&globals[p], &lm)
-            }
-            _ => lm,
-        };
-        done[idx] = true;
-    }
-
-    /// Computes world-space `(min, max)` bounds in the raytracer's `+Z`-up coordinate frame.
+    /// Computes world-space `(min, max)` bounds in `+Z`-up space for nodes reachable from the
+    /// active scene.
     pub fn world_bounds_z_up(&self, clip: Option<usize>, time_s: f32) -> (V3, V3) {
         let sample = clip
             .and_then(|i| self.animations.get(i))
@@ -926,7 +1389,8 @@ impl GltfAsset {
         let globals = self.evaluate_world_matrices(sample.as_ref());
         let mut lo = v3(f32::MAX, f32::MAX, f32::MAX);
         let mut hi = v3(f32::MIN, f32::MIN, f32::MIN);
-        for (ni, node) in self.nodes.iter().enumerate() {
+        for ni in self.reachable_nodes() {
+            let node = &self.nodes[ni];
             let Some(mi) = node.mesh else { continue };
             let Some(mesh) = self.meshes.get(mi) else {
                 continue;
@@ -963,8 +1427,13 @@ impl GltfAsset {
         }
     }
 
-    /// Builds a renderable ray-traced [`Scene`] in `+Z`-up space, optionally evaluating animation
-    /// `clip` at `time_s` (morph targets + skeletal linear-blend skinning + node transforms).
+    /// Builds a renderable ray-traced [`Scene`] in `+Z`-up space from the active scene roots:
+    /// - Only nodes reachable from `self.roots` are instantiated.
+    /// - Rigid primitives share mesh handles (`BTreeMap<(mesh_idx, prim_idx), mesh_id>`).
+    /// - Skinned primitives use full scene-graph `globals[joint_node_idx] * inverse_bind[ji]`,
+    ///   preserving intermediate non-joint ancestor transforms.
+    /// - Decoded [`TextureImage`]s and validated [`MaterialGraph`]s are attached directly to
+    ///   `Scene` so the CPU path tracer evaluates UVs, textures, normal maps and emission.
     pub fn build_scene(&self, clip: Option<usize>, time_s: f32) -> Result<Scene, GltfError> {
         let sample = clip
             .and_then(|i| self.animations.get(i))
@@ -972,94 +1441,136 @@ impl GltfAsset {
         let globals = self.evaluate_world_matrices(sample.as_ref());
 
         let mut builder = SceneBuilder::new();
+        for tex in &self.textures {
+            builder.add_texture(tex.clone());
+        }
+        let mut graph_ids: Vec<Option<usize>> = Vec::with_capacity(self.materials.len());
+        for mat in &self.materials {
+            if mat.graph.validate(self.textures.len()).is_ok() {
+                graph_ids.push(Some(builder.add_material_graph(mat.graph.clone())));
+            } else {
+                graph_ids.push(None);
+            }
+        }
+
+        let mut shared_meshes: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         let mut min_z = f32::MAX;
 
-        for (ni, node) in self.nodes.iter().enumerate() {
+        for ni in self.reachable_nodes() {
+            let node = &self.nodes[ni];
             let Some(mi) = node.mesh else { continue };
             let mesh = self.meshes.get(mi).ok_or_else(|| {
                 GltfError::InvalidReference(format!("node {ni} references missing mesh {mi}"))
             })?;
             let world = globals[ni];
-            let local_poses: Option<Vec<TrsPose>> = node.skin.and_then(|si| {
-                self.skins.get(si).map(|skel| {
-                    skel.joints
+
+            // Full scene-graph skinning matrices (preserves non-joint intermediate ancestors).
+            let skin_mats: Option<Vec<[f32; 16]>> = node.skin.and_then(|si| {
+                let jnodes = self.skin_joint_nodes.get(si)?;
+                let ibs = self.skin_inverse_binds.get(si)?;
+                Some(
+                    jnodes
                         .iter()
-                        .map(|j| {
-                            sample
-                                .as_ref()
-                                .and_then(|s| s.poses.get(&j.name))
-                                .copied()
-                                .unwrap_or(j.local_rest)
-                        })
-                        .collect()
-                })
+                        .zip(ibs)
+                        .map(|(&jni, ib)| mat4_mul(&globals[jni], ib))
+                        .collect(),
+                )
             });
 
             for (pi, prim) in mesh.primitives.iter().enumerate() {
-                let mut pos = prim.mesh.pos.clone();
-                let mut nrm = prim.mesh.nrm.clone();
-
-                // 1. Apply morph targets before skinning.
-                if !prim.morph_targets.is_empty() {
-                    let weights = sample
-                        .as_ref()
-                        .and_then(|s| s.morph_weights.get(&node.name))
-                        .map(Vec::as_slice)
-                        .unwrap_or(&prim.default_morph_weights);
-                    if !weights.is_empty() {
-                        (pos, nrm) = apply_morph_targets(&pos, &nrm, &prim.morph_targets, weights);
-                    }
-                }
-
-                // 2. Apply skeletal skinning (or rigid/affine node transform).
+                let morph_weights = sample
+                    .as_ref()
+                    .and_then(|s| s.morph_weights.get(&TargetId::Node(ni)))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&prim.default_morph_weights);
+                let has_morph = !prim.morph_targets.is_empty() && !morph_weights.is_empty();
                 let is_skinned =
-                    node.skin.is_some() && !prim.skin_vertices.is_empty() && local_poses.is_some();
-                if is_skinned {
-                    let si = node.skin.unwrap_or(0);
-                    let skel = &self.skins[si];
-                    let skin_mats = skel.skinning_matrices(local_poses.as_deref().unwrap_or(&[]));
-                    (pos, nrm) = apply_skinning(&pos, &nrm, &prim.skin_vertices, &skin_mats);
-                } else {
-                    for p in &mut pos {
-                        *p = mat4_transform_point(&world, *p);
-                    }
-                    for n in &mut nrm {
-                        *n = mat4_transform_vector(&world, *n).norm();
-                    }
-                }
+                    node.skin.is_some() && !prim.skin_vertices.is_empty() && skin_mats.is_some();
 
-                // 3. Convert glTF +Y up to raytracer +Z up.
-                for p in &mut pos {
-                    *p = y_up_to_z_up(*p);
-                    if p.z < min_z {
-                        min_z = p.z;
-                    }
-                }
-                for n in &mut nrm {
-                    *n = y_up_to_z_up(*n).norm();
-                }
-
-                let mut data = MeshData {
-                    pos,
-                    nrm,
-                    uv: prim.mesh.uv.clone(),
-                    tangent: Vec::new(),
-                    tris: prim.mesh.tris.clone(),
-                };
-                if !data.uv.is_empty() {
-                    data.compute_tangents();
-                }
                 let mat = prim
                     .material_index
                     .and_then(|idx| self.materials.get(idx))
                     .map_or_else(default_material, |m| m.flat);
-                let mesh_id = builder.mesh(data);
-                builder.instance_named(
-                    format!("{}_prim_{pi}", node.name),
-                    mesh_id,
-                    Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO),
-                    vec![mat],
-                );
+                let g_opt = prim
+                    .material_index
+                    .and_then(|idx| graph_ids.get(idx).copied())
+                    .flatten();
+                let mat_graphs = if g_opt.is_some() {
+                    vec![g_opt]
+                } else {
+                    Vec::new()
+                };
+
+                if !has_morph && !is_skinned {
+                    // Shared mesh instancing for rigid primitives.
+                    let mesh_id = *shared_meshes.entry((mi, pi)).or_insert_with(|| {
+                        let mut data = prim.mesh.clone();
+                        if !data.uv.is_empty() && data.tangent.is_empty() {
+                            data.compute_tangents();
+                        }
+                        builder.mesh(data)
+                    });
+                    let to_world = mat4_to_z_up_affine(&world);
+                    for &p in &prim.mesh.pos {
+                        let wz = to_world.point(p).z;
+                        if wz < min_z {
+                            min_z = wz;
+                        }
+                    }
+                    builder.instance_with_graphs(
+                        format!("{}_prim_{pi}", node.name),
+                        mesh_id,
+                        to_world,
+                        vec![mat],
+                        mat_graphs,
+                    );
+                } else {
+                    // Deformed primitive (morph + skinning).
+                    let mut pos = prim.mesh.pos.clone();
+                    let mut nrm = prim.mesh.nrm.clone();
+                    if has_morph {
+                        (pos, nrm) =
+                            apply_morph_targets(&pos, &nrm, &prim.morph_targets, morph_weights);
+                    }
+                    if is_skinned {
+                        let mats = skin_mats.as_deref().unwrap_or(&[]);
+                        (pos, nrm) = apply_skinning(&pos, &nrm, &prim.skin_vertices, mats);
+                    } else {
+                        for p in &mut pos {
+                            *p = mat4_transform_point(&world, *p);
+                        }
+                        for n in &mut nrm {
+                            *n = mat4_inverse_transpose_vector(&world, *n);
+                        }
+                    }
+                    for p in &mut pos {
+                        *p = y_up_to_z_up(*p);
+                        if p.z < min_z {
+                            min_z = p.z;
+                        }
+                    }
+                    for n in &mut nrm {
+                        *n = y_up_to_z_up(*n).norm();
+                    }
+                    let mut data = MeshData {
+                        pos,
+                        nrm,
+                        uv: prim.mesh.uv.clone(),
+                        tangent: Vec::new(),
+                        tris: prim.mesh.tris.clone(),
+                    };
+                    if !data.uv.is_empty() {
+                        data.compute_tangents();
+                    }
+                    let mesh_id = builder.mesh(data);
+                    builder.instance_with_graphs(
+                        format!("{}_prim_{pi}", node.name),
+                        mesh_id,
+                        Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO),
+                        vec![mat],
+                        mat_graphs,
+                    );
+                }
             }
         }
 

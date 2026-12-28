@@ -1,6 +1,7 @@
 //! Instanced triangle meshes over a ground plane, lit by softboxes and a gradient sky.
 
 use crate::bvh::{Aabb, Bvh};
+use crate::material_graph::{MaterialGraph, TextureImage};
 use crate::math::{v3, Affine, V3};
 use crate::rng::hash2;
 
@@ -269,6 +270,9 @@ pub(crate) struct Instance {
     pub to_world: Affine,
     pub to_object: Affine,
     pub materials: Vec<Material>,
+    /// Optional per-material-slot index into [`Scene::material_graphs`]. Empty for legacy
+    /// procedural scenes so M1 golden digests and overhead stay unchanged.
+    pub material_graphs: Vec<Option<usize>>,
 }
 
 /// A rectangular softbox infinitely far away, with a soft edge.
@@ -428,6 +432,11 @@ pub struct Hit {
     /// Geometric and shading normals, both facing the ray.
     pub ng: V3,
     pub ns: V3,
+    pub uv: [f32; 2],
+    pub tangent: [f32; 4],
+    pub material_slot: u16,
+    /// Direct surface emission from a [`MaterialGraph`] (zero for legacy flat materials).
+    pub emission: V3,
     pub material: Material,
 }
 
@@ -435,6 +444,8 @@ pub struct Scene {
     pub(crate) meshes: Vec<Mesh>,
     pub(crate) instances: Vec<Instance>,
     pub(crate) tlas: Bvh,
+    pub(crate) material_graphs: Vec<MaterialGraph>,
+    pub(crate) textures: Vec<TextureImage>,
     pub ground: Ground,
     pub env: Environment,
 }
@@ -442,6 +453,8 @@ pub struct Scene {
 pub struct SceneBuilder {
     pub meshes: Vec<Mesh>,
     instances: Vec<Instance>,
+    material_graphs: Vec<MaterialGraph>,
+    textures: Vec<TextureImage>,
 }
 
 impl Default for SceneBuilder {
@@ -455,11 +468,23 @@ impl SceneBuilder {
         SceneBuilder {
             meshes: Vec::new(),
             instances: Vec::new(),
+            material_graphs: Vec::new(),
+            textures: Vec::new(),
         }
     }
     pub fn mesh(&mut self, data: MeshData) -> usize {
         self.meshes.push(Mesh::new(data));
         self.meshes.len() - 1
+    }
+    /// Registers a texture shared by [`MaterialGraph`]s in this scene.
+    pub fn add_texture(&mut self, texture: TextureImage) -> usize {
+        self.textures.push(texture);
+        self.textures.len() - 1
+    }
+    /// Registers a [`MaterialGraph`] evaluated at ray intersection time on the CPU path tracer.
+    pub fn add_material_graph(&mut self, graph: MaterialGraph) -> usize {
+        self.material_graphs.push(graph);
+        self.material_graphs.len() - 1
     }
     pub fn instance(&mut self, mesh: usize, to_world: Affine, materials: Vec<Material>) {
         let name = format!("instance_{}", self.instances.len());
@@ -472,12 +497,24 @@ impl SceneBuilder {
         to_world: Affine,
         materials: Vec<Material>,
     ) {
+        self.instance_with_graphs(name, mesh, to_world, materials, Vec::new());
+    }
+    /// Adds a named instance with optional per-slot [`MaterialGraph`] indices.
+    pub fn instance_with_graphs(
+        &mut self,
+        name: impl Into<String>,
+        mesh: usize,
+        to_world: Affine,
+        materials: Vec<Material>,
+        material_graphs: Vec<Option<usize>>,
+    ) {
         self.instances.push(Instance {
             mesh,
             name: name.into(),
             to_world,
             to_object: to_world.inverse(),
             materials,
+            material_graphs,
         });
     }
     pub fn finish(self, ground: Ground, env: Environment) -> Scene {
@@ -501,6 +538,8 @@ impl SceneBuilder {
             tlas: Bvh::build(&boxes, 2),
             meshes: self.meshes,
             instances: self.instances,
+            material_graphs: self.material_graphs,
+            textures: self.textures,
             ground,
             env,
         }
@@ -595,9 +634,9 @@ impl Scene {
             let mesh = &self.meshes[inst.mesh];
             let tri = &mesh.tris[tri];
             let (idx, slot) = mesh.data.tris[tri.source as usize];
-            let n = mesh.data.nrm[idx[0] as usize] * (1.0 - u - v)
-                + mesh.data.nrm[idx[1] as usize] * u
-                + mesh.data.nrm[idx[2] as usize] * v;
+            let w0 = 1.0 - u - v;
+            let (i0, i1, i2) = (idx[0] as usize, idx[1] as usize, idx[2] as usize);
+            let n = mesh.data.nrm[i0] * w0 + mesh.data.nrm[i1] * u + mesh.data.nrm[i2] * v;
             let mut ng = inst.to_object.transpose_vector(tri.e1.cross(tri.e2)).norm();
             let mut ns = inst.to_object.transpose_vector(n).norm();
             if ng.dot(d) > 0.0 {
@@ -606,12 +645,69 @@ impl Scene {
             if ns.dot(ng) < 0.0 {
                 ns = -ns;
             }
+            let uv = if mesh.data.uv.len() == mesh.data.pos.len() {
+                [
+                    mesh.data.uv[i0][0] * w0 + mesh.data.uv[i1][0] * u + mesh.data.uv[i2][0] * v,
+                    mesh.data.uv[i0][1] * w0 + mesh.data.uv[i1][1] * u + mesh.data.uv[i2][1] * v,
+                ]
+            } else {
+                [0.0, 0.0]
+            };
+            let tangent = if mesh.data.tangent.len() == mesh.data.pos.len() {
+                let t0 = mesh.data.tangent[i0];
+                let t1 = mesh.data.tangent[i1];
+                let t2 = mesh.data.tangent[i2];
+                let tv = v3(
+                    t0[0] * w0 + t1[0] * u + t2[0] * v,
+                    t0[1] * w0 + t1[1] * u + t2[1] * v,
+                    t0[2] * w0 + t1[2] * u + t2[2] * v,
+                );
+                let tw = inst.to_world.vector(tv).norm();
+                let sign = if inst.to_world.determinant() < 0.0 {
+                    -t0[3]
+                } else {
+                    t0[3]
+                };
+                [tw.x, tw.y, tw.z, sign]
+            } else {
+                let (b0, _) = crate::math::basis(ns);
+                [b0.x, b0.y, b0.z, 1.0]
+            };
+            let hit_p = o + d * t;
+            let mut material = grained(inst.materials[slot as usize], hit_p);
+            let mut emission = V3::ZERO;
+            if let Some(Some(gid)) = inst.material_graphs.get(slot as usize) {
+                if let Some(graph) = self.material_graphs.get(*gid) {
+                    let ndv = ns.dot(-d).clamp(0.0, 1.0);
+                    if let Ok(sample) =
+                        graph.evaluate_surface_unchecked(uv, ns, tangent, ndv, &self.textures)
+                    {
+                        material.base = sample.base_color;
+                        material.roughness = sample.roughness;
+                        material.f0 = sample.f0;
+                        material.glow = 0.0;
+                        material.sheen = sample.sheen;
+                        material.sss = sample.sss;
+                        material.sss_radius = sample.sss_radius;
+                        emission = sample.emission;
+                        let mut perturbed = sample.normal.norm();
+                        if perturbed.dot(ng) < 0.0 {
+                            perturbed = -perturbed;
+                        }
+                        ns = perturbed;
+                    }
+                }
+            }
             return Some(Hit {
                 t,
-                p: o + d * t,
+                p: hit_p,
                 ng,
                 ns,
-                material: grained(inst.materials[slot as usize], o + d * t),
+                uv,
+                tangent,
+                material_slot: slot,
+                emission,
+                material,
             });
         }
         if t_ground < f32::MAX {
@@ -627,6 +723,10 @@ impl Scene {
                 p,
                 ng: n,
                 ns: n,
+                uv: [p.x, p.y],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                material_slot: 0,
+                emission: V3::ZERO,
                 material: grained(material, p),
             });
         }

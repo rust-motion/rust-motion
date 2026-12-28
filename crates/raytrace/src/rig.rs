@@ -5,7 +5,19 @@
 
 use crate::anim_clip::{Quat, TrsPose};
 use crate::math::{v3, V3};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use thiserror::Error;
+
+/// Structural validation errors for a [`Skeleton`] hierarchy.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SkeletonError {
+    #[error("joint {0} references itself as parent")]
+    SelfParent(usize),
+    #[error("joint {joint} references missing parent {parent}")]
+    ParentOutOfRange { joint: usize, parent: usize },
+    #[error("skeleton hierarchy contains a cycle")]
+    CycleDetected,
+}
 
 /// Multiplies two column-major 4×4 matrices (`a * b`).
 pub fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
@@ -58,39 +70,95 @@ pub struct Skeleton {
 }
 
 impl Skeleton {
-    /// Evaluates global joint transforms (Forward Kinematics) from optional per-joint local poses.
-    /// Any joint omitted from `local_poses` uses its `local_rest` pose.
-    pub fn evaluate_fk(&self, local_poses: &[TrsPose]) -> Vec<[f32; 16]> {
+    /// Validates parent links and returns a topological evaluation order (parents before children).
+    /// Rejects self-parenting, out-of-range parents, and cycles.
+    pub fn validate(&self) -> Result<Vec<usize>, SkeletonError> {
         let n = self.joints.len();
-        let mut globals = vec![mat4_identity(); n];
-        let mut done = vec![false; n];
-        for i in 0..n {
-            self.eval_joint(i, local_poses, &mut globals, &mut done);
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indegree = vec![0usize; n];
+        for (idx, j) in self.joints.iter().enumerate() {
+            if let Some(p) = j.parent {
+                if p == idx {
+                    return Err(SkeletonError::SelfParent(idx));
+                }
+                if p >= n {
+                    return Err(SkeletonError::ParentOutOfRange {
+                        joint: idx,
+                        parent: p,
+                    });
+                }
+                children[p].push(idx);
+                indegree[idx] += 1;
+            }
         }
-        globals
+        let mut queue: VecDeque<usize> = indegree
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| if d == 0 { Some(i) } else { None })
+            .collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some(u) = queue.pop_front() {
+            order.push(u);
+            for &v in &children[u] {
+                indegree[v] -= 1;
+                if indegree[v] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+        if order.len() != n {
+            return Err(SkeletonError::CycleDetected);
+        }
+        Ok(order)
     }
 
-    fn eval_joint(
+    /// Evaluates global joint transforms iteratively in validated topological order.
+    pub fn evaluate_fk_checked(
         &self,
-        idx: usize,
         local_poses: &[TrsPose],
-        globals: &mut [[f32; 16]],
-        done: &mut [bool],
-    ) {
-        if done[idx] {
-            return;
+    ) -> Result<Vec<[f32; 16]>, SkeletonError> {
+        let order = self.validate()?;
+        Ok(self.evaluate_fk_ordered(&order, local_poses))
+    }
+
+    /// Evaluates global joint transforms (Forward Kinematics) from optional per-joint local poses.
+    /// Iterative Kahn topological order guarantees no stack overflow even if a caller constructs a
+    /// cyclic skeleton directly.
+    pub fn evaluate_fk(&self, local_poses: &[TrsPose]) -> Vec<[f32; 16]> {
+        let order = self.validate().unwrap_or_else(|_| {
+            // Safe fallback order for malformed cyclic skeletons: evaluate each joint locally.
+            Vec::new()
+        });
+        if order.is_empty() && !self.joints.is_empty() {
+            return self
+                .joints
+                .iter()
+                .enumerate()
+                .map(|(i, j)| {
+                    local_poses
+                        .get(i)
+                        .copied()
+                        .unwrap_or(j.local_rest)
+                        .to_mat4()
+                })
+                .collect();
         }
-        let j = &self.joints[idx];
-        let local = local_poses.get(idx).copied().unwrap_or(j.local_rest);
-        let local_m = local.to_mat4();
-        globals[idx] = match j.parent {
-            Some(p) if p < self.joints.len() && p != idx => {
-                self.eval_joint(p, local_poses, globals, done);
-                mat4_mul(&globals[p], &local_m)
-            }
-            _ => local_m,
-        };
-        done[idx] = true;
+        self.evaluate_fk_ordered(&order, local_poses)
+    }
+
+    fn evaluate_fk_ordered(&self, order: &[usize], local_poses: &[TrsPose]) -> Vec<[f32; 16]> {
+        let n = self.joints.len();
+        let mut globals = vec![mat4_identity(); n];
+        for &idx in order {
+            let j = &self.joints[idx];
+            let local = local_poses.get(idx).copied().unwrap_or(j.local_rest);
+            let local_m = local.to_mat4();
+            globals[idx] = match j.parent {
+                Some(p) if p < n && p != idx => mat4_mul(&globals[p], &local_m),
+                _ => local_m,
+            };
+        }
+        globals
     }
 
     /// Computes `global[i] * inverse_bind[i]` matrices used by linear-blend skinning.

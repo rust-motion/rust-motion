@@ -42,8 +42,9 @@ pub mod inspect;
 mod rng;
 
 pub use anim_clip::{
-    AnimationClip, AnimationLayer, AnimationMixer, BlendMode, ClipSample, Interpolation,
-    KeyframeCurve, MorphWeightCurve, Quat, TransformTrack, TrsPose,
+    validate_keyframe_times, AnimationClip, AnimationLayer, AnimationMixer, BlendMode, ClipSample,
+    Interpolation, KeyframeCurve, MorphWeightCurve, Quat, QuatCurve, SparseTrsPose, TargetId,
+    TransformTrack, TrsPose,
 };
 pub use art::Artwork;
 pub use depsgraph::{DepsGraphStats, DirtyFlags, SceneDepsGraph, SceneSignature};
@@ -70,7 +71,7 @@ pub use render::{render, Camera, Settings, Tier};
 pub use rig::{
     apply_morph_targets, apply_skinning, mat4_identity, mat4_mul, mat4_transform_point,
     mat4_transform_vector, retarget_pose, solve_fabrik_ik, BoneMap, IkSolution, Joint, MorphTarget,
-    Skeleton, SkinVertex,
+    Skeleton, SkeletonError, SkinVertex,
 };
 pub use scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
 pub use timeline::{Action, ActionVerb, CameraMotion, CameraMove, FrameState, Shot, Timeline};

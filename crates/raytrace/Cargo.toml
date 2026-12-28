@@ -10,6 +10,7 @@ readme.workspace   = true
 
 [dependencies]
 base64     = { workspace = true }
+image      = { workspace = true }
 libm       = { workspace = true }
 rayon      = { workspace = true }
 serde      = { workspace = true }
