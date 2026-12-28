@@ -151,13 +151,13 @@ rust_motion.render_script("hello.rhai", "output.mp4",
 ## 面向智能体
 
 ```bash
-rust-motion skill install                 # 教编程智能体掌握工作流程
+rust-motion skill install                 # (预览) 教编程智能体掌握工作流程
 rust-motion validate --script video.rhai  # 在渲染前发现错误
 rust-motion --json doctor                 # 输出机器可读结果
 ```
 
-- **通过 MCP 实时编辑。** `rust-motion mcp --project video.rust_motion.json` 让智能体编辑项目,你在浏览器中观看,也可以同时自己编辑。在 Claude Code 中:`claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`。参见 [MCP 指南](docs/user-guide/cli.md#313-mcp)。
-- **Studio。** `rust-motion studio --project video.rust_motion.json` 在没有智能体时通过 HTTP 和 WebSocket 提供同一个编辑器。
+- **通过 MCP 实时编辑 (预览)。** `rust-motion mcp --project video.rust_motion.json` 让智能体编辑项目,你在浏览器中观看,也可以同时自己编辑。在 Claude Code 中:`claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`。参见 [MCP 指南](docs/user-guide/cli.md#313-mcp)。
+- **Studio (预览)。** `rust-motion studio --project video.rust_motion.json` 在没有智能体时通过 HTTP 和 WebSocket 提供同一个编辑器。
 - **行为可预期。** [稳定的退出码](docs/user-guide/cli.md#1-exit-code-contract)、带警告信息的 JSON 结果,以及限制脚本可读文件的沙箱 (`--sandbox-root`)。
 
 ---
@@ -230,9 +230,9 @@ Rust Motion 遵循 [SemVer 2.x](docs/specifications/stability.md)。
 
 | 级别 | 涵盖内容 |
 |---|---|
-| **生产(稳定)** | `Scene` 类型、`SceneEmitter` 与时间容器、项目格式、渲染器 API、`render`、`render-project`、`validate`、`inspect`、`doctor`、`probe`、`serve` 命令、CPU 渲染器、`wgpu` GPU 后端、Python 绑定 |
-| **预览** | 3D:`rust-motion scene3d`、两种场景文档格式、路径追踪器、3D Studio 视图 |
-| **实验性** | 浏览器 worker 后端、Remotion 桥接与 `migrate`、原生 `metal` 后端、VEX 矢量 IR |
+| **生产(稳定)** | `Scene` 类型、`SceneEmitter` 与时间容器、项目格式、渲染器 API、`render`、`render-project`、`validate`、`validate-project`、`inspect`、`doctor`、`probe`、`serve`、`list-compositions` 命令、CPU 渲染器、`wgpu` GPU 后端、Python 绑定 |
+| **预览** | 3D:`rust-motion scene3d`、两种场景文档格式、路径追踪器;使用 `rust-motion studio` 和 `rust-motion mcp` 的实时编辑;`rust-motion font` 和 `rust-motion skill` |
+| **实验性** | 浏览器 worker 后端、Remotion 桥接与 `migrate`、`webcodecs-drift`、原生 `metal` 后端、VEX 矢量 IR、`rust-motion-mcp` 服务器的编辑工具 |
 
 ---
 
