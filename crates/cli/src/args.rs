@@ -570,7 +570,7 @@ pub enum Commands {
     /// Verify the local environment, optional Node.js runtime, and hardware encoding capabilities.
     Doctor,
 
-    /// Launch the web studio: edit a project live, or preview a 3D scene document.
+    /// (Preview) Launch the web studio: edit a project live, or preview a 3D scene document.
     Studio {
         /// TCP port to bind on.
         #[arg(long, default_value_t = 1420)]
@@ -587,7 +587,7 @@ pub enum Commands {
         project: Option<PathBuf>,
     },
 
-    /// Let an agent edit a project over MCP (stdin and stdout) while a browser shows it live.
+    /// (Preview) Let an agent edit a project over MCP (stdin and stdout) while a browser shows it live.
     Mcp {
         /// Project file (.rust_motion.json) to edit. It must exist.
         #[arg(long, short)]

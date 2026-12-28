@@ -286,6 +286,8 @@ rust-motion skill show                           # print it
 ---
 
 ### 3.12 `studio`
+**Preview** ([stability policy](../specifications/stability.md#22-preview-capabilities)).
+
 A local web server with a browser page, on `127.0.0.1`, in one of two modes. What `--project` holds when the studio starts settles which:
 
 | `--project` | Mode |
@@ -423,6 +425,8 @@ The studio reads the file five times a second or so, and draws it again when it,
 ---
 
 ### 3.13 `mcp`
+**Preview** ([stability policy](../specifications/stability.md#22-preview-capabilities)).
+
 Lets an agent edit a project file over the [Model Context Protocol](https://modelcontextprotocol.io) while you watch the result in the browser.
 
 ```bash

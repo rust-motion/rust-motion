@@ -156,8 +156,8 @@ rust-motion validate --script video.rhai  # 렌더링 전에 오류를 찾습니
 rust-motion --json doctor                 # 기계가 읽는 출력
 ```
 
-- **MCP 실시간 편집.** `rust-motion mcp --project video.rust_motion.json`을 쓰면 에이전트가 프로젝트를 편집하는 모습을 브라우저에서 지켜보면서, 동시에 직접 편집할 수도 있습니다. Claude Code에서는 `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`. [MCP 안내](docs/user-guide/cli.md#313-mcp)를 보세요.
-- **스튜디오.** `rust-motion studio --project video.rust_motion.json`은 에이전트 없이 같은 편집기를 HTTP와 WebSocket으로 제공합니다.
+- **MCP 실시간 편집(프리뷰).** `rust-motion mcp --project video.rust_motion.json`을 쓰면 에이전트가 프로젝트를 편집하는 모습을 브라우저에서 지켜보면서, 동시에 직접 편집할 수도 있습니다. Claude Code에서는 `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`. [MCP 안내](docs/user-guide/cli.md#313-mcp)를 보세요.
+- **스튜디오(프리뷰).** `rust-motion studio --project video.rust_motion.json`은 에이전트 없이 같은 편집기를 HTTP와 WebSocket으로 제공합니다.
 - **예측 가능합니다.** [안정적인 종료 코드](docs/user-guide/cli.md#1-exit-code-contract), 경고를 담은 JSON 결과, 스크립트가 읽을 수 있는 파일을 제한하는 샌드박스(`--sandbox-root`).
 
 ---
@@ -231,8 +231,8 @@ Rust Motion은 [SemVer 2.x](docs/specifications/stability.md)를 따릅니다.
 | 단계 | 대상 |
 |---|---|
 | **프로덕션** | `Scene` 타입, `SceneEmitter`와 시간 컨테이너, 프로젝트 형식, 렌더러 API, `render`·`render-project`·`validate`·`inspect`·`doctor`·`probe`·`serve` 명령, CPU 렌더러, `wgpu` GPU 백엔드, Python 바인딩 |
-| **프리뷰** | 3D: `rust-motion scene3d`, 두 장면 문서 형식, 패스 트레이서, 3D 스튜디오 화면 |
-| **실험적** | 브라우저 워커 백엔드, Remotion 브리지와 `migrate`, 네이티브 `metal` 백엔드, VEX 벡터 IR |
+| **프리뷰** | 3D: `rust-motion scene3d`, 두 장면 문서 형식, 패스 트레이서. `rust-motion studio`와 `rust-motion mcp`를 이용한 실시간 편집 |
+| **실험적** | 브라우저 워커 백엔드, Remotion 브리지와 `migrate`, 네이티브 `metal` 백엔드, VEX 벡터 IR, `rust-motion-mcp` 서버의 편집 도구 |
 
 ---
 

@@ -156,8 +156,8 @@ rust-motion validate --script video.rhai  # finds errors before a render
 rust-motion --json doctor                 # machine-readable output
 ```
 
-- **Live editing over MCP.** `rust-motion mcp --project video.rust_motion.json` lets an agent edit a project while you watch it in the browser, and edit it yourself at the same time. With Claude Code: `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`. See [the MCP guide](docs/user-guide/cli.md#313-mcp).
-- **Studio.** `rust-motion studio --project video.rust_motion.json` serves the same editor over HTTP and WebSocket, without an agent.
+- **Live editing over MCP (preview).** `rust-motion mcp --project video.rust_motion.json` lets an agent edit a project while you watch it in the browser, and edit it yourself at the same time. With Claude Code: `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`. See [the MCP guide](docs/user-guide/cli.md#313-mcp).
+- **Studio (preview).** `rust-motion studio --project video.rust_motion.json` serves the same editor over HTTP and WebSocket, without an agent.
 - **Predictable.** [Stable exit codes](docs/user-guide/cli.md#1-exit-code-contract), JSON results with warnings, and a sandbox for the files a script may read (`--sandbox-root`).
 
 ---
@@ -231,8 +231,8 @@ Rust Motion follows [SemVer 2.x](docs/specifications/stability.md).
 | Level | What it covers |
 |---|---|
 | **Production** | `Scene` types, `SceneEmitter` and the temporal containers, the project format, the renderer API, the commands `render`, `render-project`, `validate`, `inspect`, `doctor`, `probe` and `serve`, the CPU renderer, the `wgpu` GPU backend and the Python bindings |
-| **Preview** | 3D: `rust-motion scene3d`, both scene document formats, the path tracer and the 3D studio view |
-| **Experimental** | The browser worker backend, the Remotion bridge and `migrate`, the native `metal` backend, the VEX vector IR |
+| **Preview** | 3D: `rust-motion scene3d`, both scene document formats and the path tracer; live editing with `rust-motion studio` and `rust-motion mcp` |
+| **Experimental** | The browser worker backend, the Remotion bridge and `migrate`, the native `metal` backend, the VEX vector IR, the editing tools of the `rust-motion-mcp` server |
 
 ---
 

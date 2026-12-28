@@ -10,7 +10,7 @@ Throughout the `2.x` release series, Rust Motion guarantees semantic versioning 
 
 ## 2. API Surface Classification
 
-Rust Motion has three maturity levels, **Stable** (also called production), **Preview** and **Experimental**, next to **Internal Implementation Details** ([ADR 0015](../adr/0015-maturity-levels-and-3d-preview.md)).
+Rust Motion has three maturity levels, **Stable** (also called production), **Preview** and **Experimental**, next to **Internal Implementation Details** ([ADR 0015](../adr/0015-maturity-levels-and-3d-preview.md), [ADR 0016](../adr/0016-studio-and-mcp-maturity.md)).
 
 ### 2.1 Stable (production) Surfaces (Guaranteed throughout 2.x)
 
@@ -34,11 +34,16 @@ formats and APIs may change in any minor release, and every such change is liste
 [changelog](../../CHANGELOG.md).
 
 - **3D scene documents**: version 1 (`rust_motion_rasterizer::scene3d::document`) and version 2.
-- **`rust-motion scene3d`** (`check`, `explain`, `inspect`, `render`) and the studio scene mode.
+- **`rust-motion scene3d`** (`check`, `explain`, `inspect`, `render`).
+- **`rust-motion studio`**, in project mode and scene mode: the command, its HTTP and WebSocket API,
+  the edit operations, the built-in page and the Rust exports in `rust_motion_cli::studio`.
+- **`rust-motion mcp`** and its tools (`project_get`, `project_edit`, `project_undo`,
+  `project_redo`, `project_save`, `preview_frame`).
 - **The path tracer crate `rust-motion-raytrace`**, including its GPU and MetalRT backends.
-- **The `scene3d_*` tools of the MCP server.**
+- **The `scene3d_*` tools of the `rust-motion-mcp` server.**
 
-`SceneNode::Scene3D` is part of the stable `Scene` types and is not a preview.
+`SceneNode::Scene3D` is part of the stable `Scene` types and is not a preview. The project file that
+`studio` and `mcp` edit is the stable project schema.
 
 ### 2.3 Experimental Capabilities
 
@@ -51,6 +56,10 @@ Features marked experimental may evolve across minor releases based on community
 - **MCP server library (`rust-motion-mcp`)**: the whole Rust API of the crate, including `McpServer`,
   `ToolProvider`, `ToolDef` and the session types. It is published so that the CLI can depend on it
   and may change in minor releases.
+- **Editing tools of the `rust-motion-mcp` server** (`project_create`, `timeline_add_track`,
+  `asset_import`, `clip_insert`, `clip_trim`, `clip_split`, `color_grade_apply`,
+  `subtitles_generate`, `preview_frame`, `render_composition`). `render_composition` is not
+  implemented. The server is a separate program from `rust-motion mcp`.
 - **Experimental CLI flags**: Any argument prefixed or documented with `[EXPERIMENTAL]`.
 - **VEX vector IR (`rust-motion-vex`, `rust-motion vector ...`)**: Typed vector graphics and motion
   HIR, DSL/JSON front ends, compiler, frame evaluator and VEX v1 binary container. P0 exposes

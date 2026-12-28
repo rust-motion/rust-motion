@@ -156,8 +156,8 @@ rust-motion validate --script video.rhai  # レンダリング前にエラーを
 rust-motion --json doctor                 # 機械可読な出力
 ```
 
-- **MCP によるライブ編集。** `rust-motion mcp --project video.rust_motion.json` を使うと、エージェントがプロジェクトを編集する様子をブラウザで見ながら、同時に自分でも編集できます。Claude Code では `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`。[MCP ガイド](docs/user-guide/cli.md#313-mcp)を参照してください。
-- **スタジオ。** `rust-motion studio --project video.rust_motion.json` は、エージェントなしで同じエディタを HTTP と WebSocket で提供します。
+- **MCP によるライブ編集 (プレビュー)。** `rust-motion mcp --project video.rust_motion.json` を使うと、エージェントがプロジェクトを編集する様子をブラウザで見ながら、同時に自分でも編集できます。Claude Code では `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`。[MCP ガイド](docs/user-guide/cli.md#313-mcp)を参照してください。
+- **スタジオ (プレビュー)。** `rust-motion studio --project video.rust_motion.json` は、エージェントなしで同じエディタを HTTP と WebSocket で提供します。
 - **予測しやすい。** [安定した終了コード](docs/user-guide/cli.md#1-exit-code-contract)、警告を含む JSON の結果、スクリプトが読めるファイルを制限するサンドボックス (`--sandbox-root`)。
 
 ---
@@ -231,8 +231,8 @@ Rust Motion は [SemVer 2.x](docs/specifications/stability.md) に従います�
 | 段階 | 対象 |
 |---|---|
 | **本番 (安定)** | `Scene` の型、`SceneEmitter` と時間コンテナ、プロジェクト形式、レンダラー API、`render`・`render-project`・`validate`・`inspect`・`doctor`・`probe`・`serve` コマンド、CPU レンダラー、`wgpu` GPU バックエンド、Python バインディング |
-| **プレビュー** | 3D: `rust-motion scene3d`、2 つのシーンドキュメント形式、パストレーサー、3D スタジオ表示 |
-| **実験的** | ブラウザワーカーのバックエンド、Remotion ブリッジと `migrate`、ネイティブ `metal` バックエンド、VEX ベクター IR |
+| **プレビュー** | 3D: `rust-motion scene3d`、2 つのシーンドキュメント形式、パストレーサー。`rust-motion studio` と `rust-motion mcp` によるライブ編集 |
+| **実験的** | ブラウザワーカーのバックエンド、Remotion ブリッジと `migrate`、ネイティブ `metal` バックエンド、VEX ベクター IR、`rust-motion-mcp` サーバーの編集ツール |
 
 ---
 
