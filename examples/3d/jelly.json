@@ -1,0 +1,44 @@
+{
+  "version": 2,
+  "viewport": { "width": 1080, "height": 1350 },
+  "seed": 7,
+  "look": "jelly_neon",
+  "backdrop": { "type": "dark", "colors": ["#06040a"] },
+  "camera": { "view": "orbit", "lens": "normal", "tilt": "slight", "aperture": "medium" },
+  "nodes": [
+    {
+      "id": "jelly",
+      "shape": {
+        "type": "jelly_dome",
+        "flutes": 14,
+        "twist": "swirl",
+        "height": 1.50,
+        "cherry": true,
+        "pearls": 9,
+        "pearl_size": 1.0,
+        "rim": true
+      },
+      "material": {
+        "preset": "iridescent",
+        "ior": 1.36
+      },
+      "arrange": { "type": "center" }
+    }
+  ],
+  "timeline": {
+    "duration": 2.0,
+    "fps": 24,
+    "loop": true,
+    "shots": [
+      {
+        "from": 0.0,
+        "to": 2.0,
+        "camera": { "move": "sway", "amount": 12.0 },
+        "actions": [
+          { "target": "jelly", "verb": "wobble", "amount": 0.45, "cycles": 2 },
+          { "target": "jelly", "verb": "spin", "amount": 360.0, "cycles": 1 }
+        ]
+      }
+    ]
+  }
+}

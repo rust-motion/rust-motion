@@ -1,0 +1,796 @@
+//! Instanced triangle meshes over a ground plane, lit by softboxes and a gradient sky.
+
+use crate::bvh::{Aabb, Bvh};
+#[cfg(feature = "gpu")]
+use crate::material_graph::LoweredMaterial;
+use crate::material_graph::{MaterialGraph, TextureImage};
+use crate::math::{v3, Affine, V3};
+use crate::rng::hash2;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Material {
+    pub base: V3,
+    pub roughness: f32,
+    pub f0: f32,
+    /// Light that leaks through thin, curved parts: a cheap stand-in for subsurface scattering.
+    pub glow: f32,
+    /// Paper-fibre albedo variation.
+    pub grain: f32,
+    /// Retroreflective microfiber cloth/velvet sheen weight in `[0, 1]` (inspired by Cycles'
+    /// `closure/bsdf_sheen.h`).
+    pub sheen: f32,
+    /// Random-walk subsurface scattering blend weight in `[0, 1]` (skin, wax, jelly).
+    pub sss: f32,
+    /// Mean free path / scattering radius for random-walk subsurface scattering (world units).
+    pub sss_radius: f32,
+}
+
+/// Trilinear value noise in [0, 1].
+fn noise(p: V3) -> f32 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor());
+    let (tx, ty, tz) = (p.x - fx, p.y - fy, p.z - fz);
+    let at = |i: i32, j: i32, k: i32| {
+        // Grazing floor hits can land at huge world coordinates; wrapping addition is the
+        // same in release and debug builds and never panics.
+        let x = (fx as i32).wrapping_add(i) as u32;
+        let y = (fy as i32).wrapping_add(j) as u32;
+        let z = (fz as i32).wrapping_add(k) as u32;
+        let h = hash2(x, hash2(y, z));
+        (h >> 8) as f32 / 16_777_216.0
+    };
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let x = |j, k| mix(at(0, j, k), at(1, j, k), tx);
+    mix(mix(x(0, 0), x(1, 0), ty), mix(x(0, 1), x(1, 1), ty), tz)
+}
+
+fn grained(mut m: Material, p: V3) -> Material {
+    if m.grain > 0.0 {
+        let n = noise(p * 95.0) * 0.6 + noise(p * 260.0) * 0.4;
+        if n.is_finite() {
+            m.base *= 1.0 + m.grain * (n - 0.5);
+        }
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::v3;
+
+    #[test]
+    fn grained_noise_handles_extreme_world_coordinates() {
+        let m = Material {
+            base: v3(0.5, 0.5, 0.5),
+            roughness: 0.5,
+            f0: 0.04,
+            glow: 0.0,
+            grain: 0.3,
+            sheen: 0.0,
+            sss: 0.0,
+            sss_radius: 0.0,
+        };
+        for p in [
+            v3(0.0, 0.0, 0.0),
+            v3(1.0e20, -1.0e20, 0.0),
+            v3(f32::MAX, f32::MIN, 0.0),
+        ] {
+            let out = grained(m, p);
+            assert!(
+                out.base.x.is_finite() && out.base.y.is_finite() && out.base.z.is_finite(),
+                "{p:?} -> {:?}",
+                out.base
+            );
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MeshData {
+    pub pos: Vec<V3>,
+    pub nrm: Vec<V3>,
+    /// Optional per-vertex UV coordinates (`TEXCOORD_0`). Empty for legacy procedural meshes.
+    pub uv: Vec<[f32; 2]>,
+    /// Optional secondary UV coordinates (`TEXCOORD_1`). Empty for legacy procedural meshes.
+    pub uv1: Vec<[f32; 2]>,
+    /// Optional per-vertex tangent vector `(tx, ty, tz, handedness)`.
+    pub tangent: Vec<[f32; 4]>,
+    /// Vertex indices and a material slot per triangle.
+    pub tris: Vec<([u32; 3], u16)>,
+}
+
+impl MeshData {
+    pub fn push(&mut self, p: V3, n: V3) -> u32 {
+        self.pos.push(p);
+        self.nrm.push(n);
+        self.pos.len() as u32 - 1
+    }
+    pub fn push_uv(&mut self, p: V3, n: V3, uv: [f32; 2]) -> u32 {
+        let id = self.push(p, n);
+        if self.uv.len() < id as usize {
+            self.uv.resize(id as usize, [0.0, 0.0]);
+        }
+        self.uv.push(uv);
+        id
+    }
+    pub fn tri(&mut self, a: u32, b: u32, c: u32, mat: u16) {
+        self.tris.push(([a, b, c], mat));
+    }
+    /// Computes deterministic per-vertex orthogonalized tangents from positions, normals and UVs.
+    /// Does nothing when UV coordinates are absent.
+    pub fn compute_tangents(&mut self) {
+        let n = self.pos.len();
+        if n == 0 || self.uv.len() != n || self.nrm.len() != n {
+            return;
+        }
+        let mut tan1 = vec![V3::ZERO; n];
+        let mut tan2 = vec![V3::ZERO; n];
+        for &(tri, _) in &self.tris {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            let e1 = self.pos[i1] - self.pos[i0];
+            let e2 = self.pos[i2] - self.pos[i0];
+            let du1 = self.uv[i1][0] - self.uv[i0][0];
+            let dv1 = self.uv[i1][1] - self.uv[i0][1];
+            let du2 = self.uv[i2][0] - self.uv[i0][0];
+            let dv2 = self.uv[i2][1] - self.uv[i0][1];
+            let det = du1 * dv2 - du2 * dv1;
+            if det.abs() < 1e-8 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let sdir = (e1 * dv2 - e2 * dv1) * inv;
+            let tdir = (e2 * du1 - e1 * du2) * inv;
+            tan1[i0] += sdir;
+            tan1[i1] += sdir;
+            tan1[i2] += sdir;
+            tan2[i0] += tdir;
+            tan2[i1] += tdir;
+            tan2[i2] += tdir;
+        }
+        self.tangent.clear();
+        self.tangent.reserve(n);
+        for i in 0..n {
+            let nrm = self.nrm[i].norm();
+            let t = tan1[i];
+            let ortho = t - nrm * nrm.dot(t);
+            if ortho.len() > 1e-6 {
+                let u = ortho.norm();
+                let w = if nrm.cross(t).dot(tan2[i]) < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                self.tangent.push([u.x, u.y, u.z, w]);
+            } else {
+                let (b0, _) = crate::math::basis(nrm);
+                self.tangent.push([b0.x, b0.y, b0.z, 1.0]);
+            }
+        }
+    }
+}
+
+pub(crate) struct Tri {
+    pub v0: V3,
+    pub e1: V3,
+    pub e2: V3,
+    pub source: u32,
+}
+
+pub struct Mesh {
+    pub(crate) data: MeshData,
+    pub(crate) tris: Vec<Tri>,
+    pub(crate) bvh: Bvh,
+    bounds: Aabb,
+}
+
+impl Mesh {
+    pub fn new(data: MeshData) -> Mesh {
+        let boxes: Vec<Aabb> = data
+            .tris
+            .iter()
+            .map(|(t, _)| {
+                let mut b = Aabb::EMPTY;
+                for &i in t {
+                    b.grow(data.pos[i as usize]);
+                }
+                b
+            })
+            .collect();
+        let bvh = Bvh::build(&boxes, 4);
+        let mut bounds = Aabb::EMPTY;
+        for b in &boxes {
+            bounds.merge(b);
+        }
+        let tris = bvh
+            .order
+            .iter()
+            .map(|&s| {
+                let t = data.tris[s as usize].0;
+                let v0 = data.pos[t[0] as usize];
+                Tri {
+                    v0,
+                    e1: data.pos[t[1] as usize] - v0,
+                    e2: data.pos[t[2] as usize] - v0,
+                    source: s,
+                }
+            })
+            .collect();
+        Mesh {
+            data,
+            tris,
+            bvh,
+            bounds,
+        }
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.tris.len()
+    }
+
+    /// Returns (t, triangle, u, v) of the nearest hit, or the first one when `any` is set.
+    fn hit(&self, o: V3, d: V3, t_max: f32, any: bool) -> Option<(f32, usize, f32, f32)> {
+        let mut best = None;
+        self.bvh.walk(o, d, t_max, |first, count, mut t_max| {
+            for (i, tri) in (first..).zip(&self.tris[first..first + count]) {
+                // Ray-triangle test of Möller and Trumbore ("Fast, Minimum Storage Ray-Triangle
+                // Intersection", 1997), with a small tolerance on the edges.
+                let p = d.cross(tri.e2);
+                let det = tri.e1.dot(p);
+                if det == 0.0 {
+                    continue;
+                }
+                let inv = 1.0 / det;
+                let s = o - tri.v0;
+                let u = s.dot(p) * inv;
+                if !(-1e-6..=1.000_001).contains(&u) {
+                    continue;
+                }
+                let q = s.cross(tri.e1);
+                let v = d.dot(q) * inv;
+                if v < -1e-6 || u + v > 1.000_001 {
+                    continue;
+                }
+                let t = tri.e2.dot(q) * inv;
+                if t > 0.0 && t < t_max {
+                    t_max = t;
+                    best = Some((t, i, u, v));
+                    if any {
+                        return -1.0;
+                    }
+                }
+            }
+            t_max
+        });
+        best
+    }
+}
+
+pub(crate) struct Instance {
+    pub mesh: usize,
+    pub name: String,
+    pub to_world: Affine,
+    pub to_object: Affine,
+    pub materials: Vec<Material>,
+    /// Optional per-material-slot index into [`Scene::material_graphs`]. Empty for legacy
+    /// procedural scenes so M1 golden digests and overhead stay unchanged.
+    pub material_graphs: Vec<Option<usize>>,
+}
+
+/// A rectangular softbox infinitely far away, with a soft edge.
+pub struct Softbox {
+    pub dir: V3,
+    pub u: V3,
+    pub v: V3,
+    /// Half extents on the tangent plane at distance one.
+    pub hu: f32,
+    pub hv: f32,
+    pub radiance: V3,
+    /// Shows up in reflections but lights no diffuse surface (a studio "highlight card").
+    pub reflect_only: bool,
+}
+
+impl Softbox {
+    pub fn new(dir: V3, hu: f32, hv: f32, roll: f32, radiance: V3) -> Softbox {
+        let dir = dir.norm();
+        let up = if dir.z.abs() < 0.99 {
+            v3(0.0, 0.0, 1.0)
+        } else {
+            v3(0.0, 1.0, 0.0)
+        };
+        let u = up.cross(dir).norm();
+        let v = dir.cross(u);
+        let (s, c) = (libm::sinf(roll), libm::cosf(roll));
+        Softbox {
+            dir,
+            u: u * c + v * s,
+            v: v * c - u * s,
+            hu,
+            hv,
+            radiance,
+            reflect_only: false,
+        }
+    }
+
+    pub fn reflection_only(self) -> Softbox {
+        Softbox {
+            reflect_only: true,
+            ..self
+        }
+    }
+
+    fn radiance_at(&self, w: V3) -> V3 {
+        let c = w.dot(self.dir);
+        if c <= 0.0 {
+            return V3::ZERO;
+        }
+        let a = w.dot(self.u) / (c * self.hu);
+        let b = w.dot(self.v) / (c * self.hv);
+        if a.abs() >= 1.0 || b.abs() >= 1.0 {
+            return V3::ZERO;
+        }
+        // Superellipse with a soft rim: rounded catch-lights instead of hard rectangles.
+        let (a2, b2) = (a * a, b * b);
+        let t = ((1.0 - a2 * a2 - b2 * b2) * 1.8).clamp(0.0, 1.0);
+        self.radiance * (t * t * (3.0 - 2.0 * t))
+    }
+
+    fn pdf(&self, w: V3) -> f32 {
+        let c = w.dot(self.dir);
+        if c <= 0.0 {
+            return 0.0;
+        }
+        let a = w.dot(self.u) / (c * self.hu);
+        let b = w.dot(self.v) / (c * self.hv);
+        if a.abs() >= 1.0 || b.abs() >= 1.0 {
+            return 0.0;
+        }
+        1.0 / (4.0 * self.hu * self.hv * c * c * c)
+    }
+
+    fn sample(&self, x: f32, y: f32) -> V3 {
+        (self.dir + self.u * ((x * 2.0 - 1.0) * self.hu) + self.v * ((y * 2.0 - 1.0) * self.hv))
+            .norm()
+    }
+}
+
+pub struct Environment {
+    /// Sky colour toward +Z and toward the horizon.
+    pub zenith: V3,
+    pub horizon: V3,
+    pub boxes: Vec<Softbox>,
+    pub(crate) weights: Vec<f32>,
+}
+
+impl Environment {
+    pub fn new(zenith: V3, horizon: V3, boxes: Vec<Softbox>) -> Environment {
+        let power: Vec<f32> = boxes
+            .iter()
+            .map(|b| b.radiance.lum() * b.hu * b.hv / (1.0 + b.hu * b.hv))
+            .collect();
+        let total: f32 = power.iter().sum();
+        Environment {
+            zenith,
+            horizon,
+            weights: power.iter().map(|p| p / total).collect(),
+            boxes,
+        }
+    }
+
+    fn sky(&self, w: V3) -> V3 {
+        let t = w.z.clamp(0.0, 1.0);
+        self.horizon.lerp(self.zenith, t)
+    }
+
+    /// The sky alone, which is found by BSDF sampling only.
+    pub fn sky_radiance(&self, w: V3) -> V3 {
+        self.sky(w)
+    }
+
+    /// The softboxes, which are also sampled directly, split into (lighting, reflection only).
+    pub fn box_radiance(&self, w: V3) -> (V3, V3) {
+        let (mut all, mut reflect) = (V3::ZERO, V3::ZERO);
+        for b in &self.boxes {
+            if b.reflect_only {
+                reflect += b.radiance_at(w);
+            } else {
+                all += b.radiance_at(w);
+            }
+        }
+        (all, reflect)
+    }
+
+    pub fn pdf(&self, w: V3) -> f32 {
+        self.boxes
+            .iter()
+            .zip(&self.weights)
+            .map(|(b, p)| p * b.pdf(w))
+            .sum()
+    }
+
+    pub fn sample(&self, pick: f32, x: f32, y: f32) -> V3 {
+        let mut acc = 0.0;
+        for (b, p) in self.boxes.iter().zip(&self.weights) {
+            acc += p;
+            if pick < acc {
+                return b.sample(x, y);
+            }
+        }
+        self.boxes[self.boxes.len() - 1].sample(x, y)
+    }
+}
+
+pub struct Ground {
+    pub z: f32,
+    pub material: Material,
+    /// Optional second colour blended across the plane along `gradient`.
+    pub other: V3,
+    pub gradient: V3,
+}
+
+pub struct Hit {
+    pub t: f32,
+    pub p: V3,
+    /// Geometric and shading normals, both facing the ray.
+    pub ng: V3,
+    pub ns: V3,
+    pub uv: [f32; 2],
+    pub tangent: [f32; 4],
+    pub material_slot: u16,
+    /// Direct surface emission from a [`MaterialGraph`] (zero for legacy flat materials).
+    pub emission: V3,
+    pub material: Material,
+}
+
+pub struct Scene {
+    pub(crate) meshes: Vec<Mesh>,
+    pub(crate) instances: Vec<Instance>,
+    pub(crate) tlas: Bvh,
+    pub(crate) material_graphs: Vec<MaterialGraph>,
+    pub(crate) textures: Vec<Arc<TextureImage>>,
+    pub ground: Ground,
+    pub env: Environment,
+}
+
+pub struct SceneBuilder {
+    pub meshes: Vec<Mesh>,
+    instances: Vec<Instance>,
+    material_graphs: Vec<MaterialGraph>,
+    textures: Vec<Arc<TextureImage>>,
+}
+
+impl Default for SceneBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneBuilder {
+    pub fn new() -> SceneBuilder {
+        SceneBuilder {
+            meshes: Vec::new(),
+            instances: Vec::new(),
+            material_graphs: Vec::new(),
+            textures: Vec::new(),
+        }
+    }
+    pub fn mesh(&mut self, data: MeshData) -> usize {
+        self.meshes.push(Mesh::new(data));
+        self.meshes.len() - 1
+    }
+    /// Registers a texture shared by [`MaterialGraph`]s in this scene.
+    pub fn add_texture(&mut self, texture: TextureImage) -> usize {
+        self.add_shared_texture(Arc::new(texture))
+    }
+    /// Registers an [`Arc`]-shared texture without copying texel buffers.
+    pub fn add_shared_texture(&mut self, texture: Arc<TextureImage>) -> usize {
+        self.textures.push(texture);
+        self.textures.len() - 1
+    }
+    /// Registers a [`MaterialGraph`] evaluated at ray intersection time on the CPU path tracer.
+    pub fn add_material_graph(&mut self, graph: MaterialGraph) -> usize {
+        self.material_graphs.push(graph);
+        self.material_graphs.len() - 1
+    }
+    pub fn instance(&mut self, mesh: usize, to_world: Affine, materials: Vec<Material>) {
+        let name = format!("instance_{}", self.instances.len());
+        self.instance_named(name, mesh, to_world, materials);
+    }
+    pub fn instance_named(
+        &mut self,
+        name: impl Into<String>,
+        mesh: usize,
+        to_world: Affine,
+        materials: Vec<Material>,
+    ) {
+        self.instance_with_graphs(name, mesh, to_world, materials, Vec::new());
+    }
+    /// Adds a named instance with optional per-slot [`MaterialGraph`] indices.
+    pub fn instance_with_graphs(
+        &mut self,
+        name: impl Into<String>,
+        mesh: usize,
+        to_world: Affine,
+        materials: Vec<Material>,
+        material_graphs: Vec<Option<usize>>,
+    ) {
+        self.instances.push(Instance {
+            mesh,
+            name: name.into(),
+            to_world,
+            to_object: to_world.inverse(),
+            materials,
+            material_graphs,
+        });
+    }
+    pub fn finish(self, ground: Ground, env: Environment) -> Scene {
+        let boxes: Vec<Aabb> = self
+            .instances
+            .iter()
+            .map(|i| {
+                let b = self.meshes[i.mesh].bounds;
+                let mut w = Aabb::EMPTY;
+                for k in 0..8 {
+                    w.grow(i.to_world.point(v3(
+                        if k & 1 == 0 { b.min.x } else { b.max.x },
+                        if k & 2 == 0 { b.min.y } else { b.max.y },
+                        if k & 4 == 0 { b.min.z } else { b.max.z },
+                    )));
+                }
+                w
+            })
+            .collect();
+        Scene {
+            tlas: Bvh::build(&boxes, 2),
+            meshes: self.meshes,
+            instances: self.instances,
+            material_graphs: self.material_graphs,
+            textures: self.textures,
+            ground,
+            env,
+        }
+    }
+}
+
+impl Scene {
+    pub fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    pub fn unique_triangles(&self) -> usize {
+        self.meshes.iter().map(Mesh::triangle_count).sum()
+    }
+
+    /// Returns `true` if any instance slot in this scene evaluates a [`MaterialGraph`].
+    pub fn has_material_graphs(&self) -> bool {
+        self.instances
+            .iter()
+            .any(|inst| inst.material_graphs.iter().any(Option::is_some))
+    }
+
+    /// Returns `true` if any active [`MaterialGraph`] in this scene cannot be lowered to a GPU
+    /// [`LoweredMaterial`] descriptor for WGSL/MSL (`gpu-bvh` / `metal-rt`).
+    pub fn has_unsupported_gpu_materials(&self) -> bool {
+        for inst in &self.instances {
+            for gid in inst.material_graphs.iter().flatten() {
+                let Some(graph) = self.material_graphs.get(*gid) else {
+                    return true;
+                };
+                if graph.lower_principled().is_none() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn lowered_material_for(
+        &self,
+        inst: &Instance,
+        slot: usize,
+    ) -> Option<LoweredMaterial> {
+        let gid = inst.material_graphs.get(slot).copied().flatten()?;
+        self.material_graphs.get(gid)?.lower_principled()
+    }
+
+    /// Returns the stable name of each instance in order.
+    pub fn instance_names(&self) -> Vec<&str> {
+        self.instances.iter().map(|i| i.name.as_str()).collect()
+    }
+
+    /// Returns the current world transform of instance `index`.
+    pub fn instance_transform(&self, index: usize) -> Option<Affine> {
+        self.instances.get(index).map(|i| i.to_world)
+    }
+
+    /// Updates an instance's world transform and rebuilds the lightweight TLAS (BLAS untouched).
+    pub fn set_instance_transform(&mut self, index: usize, to_world: Affine) {
+        if let Some(inst) = self.instances.get_mut(index) {
+            inst.to_world = to_world;
+            inst.to_object = to_world.inverse();
+            self.rebuild_tlas();
+        }
+    }
+
+    /// Updates all instance transforms from a slice of `(index, Affine)` pairs and rebuilds the
+    /// TLAS once.
+    pub fn set_instance_transforms(&mut self, updates: &[(usize, Affine)]) {
+        let mut changed = false;
+        for &(index, to_world) in updates {
+            if let Some(inst) = self.instances.get_mut(index) {
+                inst.to_world = to_world;
+                inst.to_object = to_world.inverse();
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_tlas();
+        }
+    }
+
+    /// Rebuilds the top-level BVH from current instance transforms (leaves mesh BLAS intact).
+    pub fn rebuild_tlas(&mut self) {
+        let boxes: Vec<Aabb> = self
+            .instances
+            .iter()
+            .map(|i| {
+                let b = self.meshes[i.mesh].bounds;
+                let mut w = Aabb::EMPTY;
+                for k in 0..8 {
+                    w.grow(i.to_world.point(v3(
+                        if k & 1 == 0 { b.min.x } else { b.max.x },
+                        if k & 2 == 0 { b.min.y } else { b.max.y },
+                        if k & 4 == 0 { b.min.z } else { b.max.z },
+                    )));
+                }
+                w
+            })
+            .collect();
+        self.tlas = Bvh::build(&boxes, 2);
+    }
+
+    pub fn intersect(&self, o: V3, d: V3) -> Option<Hit> {
+        let mut t_ground = f32::MAX;
+        if d.z < 0.0 && o.z > self.ground.z {
+            t_ground = (self.ground.z - o.z) / d.z;
+        }
+        let mut best: Option<(f32, usize, usize, f32, f32)> = None;
+        self.tlas.walk(o, d, t_ground, |first, count, mut t_max| {
+            for i in first..first + count {
+                let id = self.tlas.order[i] as usize;
+                let inst = &self.instances[id];
+                let (lo, ld) = (inst.to_object.point(o), inst.to_object.vector(d));
+                if let Some((t, tri, u, v)) = self.meshes[inst.mesh].hit(lo, ld, t_max, false) {
+                    t_max = t;
+                    best = Some((t, id, tri, u, v));
+                }
+            }
+            t_max
+        });
+        if let Some((t, id, tri, u, v)) = best {
+            let inst = &self.instances[id];
+            let mesh = &self.meshes[inst.mesh];
+            let tri = &mesh.tris[tri];
+            let (idx, slot) = mesh.data.tris[tri.source as usize];
+            let w0 = 1.0 - u - v;
+            let (i0, i1, i2) = (idx[0] as usize, idx[1] as usize, idx[2] as usize);
+            let n = mesh.data.nrm[i0] * w0 + mesh.data.nrm[i1] * u + mesh.data.nrm[i2] * v;
+            let mut ng = inst.to_object.transpose_vector(tri.e1.cross(tri.e2)).norm();
+            let mut ns = inst.to_object.transpose_vector(n).norm();
+            if ng.dot(d) > 0.0 {
+                ng = -ng;
+            }
+            if ns.dot(ng) < 0.0 {
+                ns = -ns;
+            }
+            let uv = if mesh.data.uv.len() == mesh.data.pos.len() {
+                [
+                    mesh.data.uv[i0][0] * w0 + mesh.data.uv[i1][0] * u + mesh.data.uv[i2][0] * v,
+                    mesh.data.uv[i0][1] * w0 + mesh.data.uv[i1][1] * u + mesh.data.uv[i2][1] * v,
+                ]
+            } else {
+                [0.0, 0.0]
+            };
+            let tangent = if mesh.data.tangent.len() == mesh.data.pos.len() {
+                let t0 = mesh.data.tangent[i0];
+                let t1 = mesh.data.tangent[i1];
+                let t2 = mesh.data.tangent[i2];
+                let tv = v3(
+                    t0[0] * w0 + t1[0] * u + t2[0] * v,
+                    t0[1] * w0 + t1[1] * u + t2[1] * v,
+                    t0[2] * w0 + t1[2] * u + t2[2] * v,
+                );
+                let tw = inst.to_world.vector(tv).norm();
+                let sign = if inst.to_world.determinant() < 0.0 {
+                    -t0[3]
+                } else {
+                    t0[3]
+                };
+                [tw.x, tw.y, tw.z, sign]
+            } else {
+                let (b0, _) = crate::math::basis(ns);
+                [b0.x, b0.y, b0.z, 1.0]
+            };
+            let hit_p = o + d * t;
+            let mut material = grained(inst.materials[slot as usize], hit_p);
+            let mut emission = V3::ZERO;
+            if let Some(Some(gid)) = inst.material_graphs.get(slot as usize) {
+                if let Some(graph) = self.material_graphs.get(*gid) {
+                    let ndv = ns.dot(-d).clamp(0.0, 1.0);
+                    if let Ok(sample) =
+                        graph.evaluate_surface_shared(uv, ns, tangent, ndv, &self.textures)
+                    {
+                        material.base = sample.base_color;
+                        material.roughness = sample.roughness;
+                        material.f0 = sample.f0;
+                        material.glow = 0.0;
+                        material.sheen = sample.sheen;
+                        material.sss = sample.sss;
+                        material.sss_radius = sample.sss_radius;
+                        emission = sample.emission;
+                        let mut perturbed = sample.normal.norm();
+                        if perturbed.dot(ng) < 0.0 {
+                            perturbed = -perturbed;
+                        }
+                        ns = perturbed;
+                    }
+                }
+            }
+            return Some(Hit {
+                t,
+                p: hit_p,
+                ng,
+                ns,
+                uv,
+                tangent,
+                material_slot: slot,
+                emission,
+                material,
+            });
+        }
+        if t_ground < f32::MAX {
+            let p = o + d * t_ground;
+            let n = v3(0.0, 0.0, 1.0);
+            let mut material = self.ground.material;
+            let k = (p.dot(self.ground.gradient) + 0.5).clamp(0.0, 1.0);
+            material.base = material
+                .base
+                .lerp(self.ground.other, k * k * (3.0 - 2.0 * k));
+            return Some(Hit {
+                t: t_ground,
+                p,
+                ng: n,
+                ns: n,
+                uv: [p.x, p.y],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                material_slot: 0,
+                emission: V3::ZERO,
+                material: grained(material, p),
+            });
+        }
+        None
+    }
+
+    pub fn occluded(&self, o: V3, d: V3) -> bool {
+        if d.z < 0.0 && o.z > self.ground.z {
+            return true;
+        }
+        let mut blocked = false;
+        self.tlas.walk(o, d, f32::MAX, |first, count, t_max| {
+            for i in first..first + count {
+                let inst = &self.instances[self.tlas.order[i] as usize];
+                let (lo, ld) = (inst.to_object.point(o), inst.to_object.vector(d));
+                if self.meshes[inst.mesh].hit(lo, ld, t_max, true).is_some() {
+                    blocked = true;
+                    return -1.0;
+                }
+            }
+            t_max
+        });
+        blocked
+    }
+}

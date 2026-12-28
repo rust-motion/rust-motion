@@ -2,7 +2,7 @@
 //! open pages.
 
 use super::MAX_REQUEST_BYTES;
-use crate::scene3d::{draw_scene, model_file, scene_folder};
+use crate::scene_document::{draw_scene, model_file, scene_folder};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{header, StatusCode};

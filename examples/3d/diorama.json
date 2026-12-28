@@ -1,0 +1,39 @@
+{
+  "version": 2,
+  "viewport": { "width": 960, "height": 1200 },
+  "seed": 11,
+  "look": "diorama_night",
+  "camera": { "view": "orbit", "lens": "long", "around": 14.0, "above": 34.0, "distance": 1.0 },
+  "nodes": [
+    {
+      "id": "diorama",
+      "shape": {
+        "type": "megacity",
+        "density": "dense",
+        "height": "towering",
+        "skybridges": true,
+        "waterfall": true,
+        "mist": 1.25,
+        "greenery": 0.35,
+        "traffic": "busy",
+        "signage": ["CYBER", "NEON", "미래도시", "2099"]
+      },
+      "material": {
+        "accent": "#34d8ff",
+        "fog": "#1f2734"
+      }
+    }
+  ],
+  "timeline": {
+    "duration": 2.0,
+    "fps": 24,
+    "loop": true,
+    "shots": [
+      {
+        "from": 0.0,
+        "to": 2.0,
+        "camera": { "move": "sway", "amount": 8.0 }
+      }
+    ]
+  }
+}

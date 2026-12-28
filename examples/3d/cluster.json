@@ -1,0 +1,65 @@
+{
+  "version": 2,
+  "viewport": { "width": 1080, "height": 1350 },
+  "seed": 3,
+  "look": "toy_studio",
+  "backdrop": { "type": "sweep", "colors": ["#fbe9e4", "#f8e4ec"] },
+  "camera": { "view": "orbit", "lens": "long", "above": 7.0, "aperture": "medium" },
+  "nodes": [
+    {
+      "id": "flowers",
+      "shape": { "type": "toy", "kind": "flower", "petals": 5, "size": 0.92, "smile": true },
+      "material": { "preset": "gloss", "colors": { "palette": "candy" } },
+      "arrange": { "type": "bouquet", "count": 5, "spread": "normal", "loose": 4 }
+    },
+    {
+      "id": "rosettes",
+      "shape": { "type": "toy", "kind": "rosette", "size": 0.85 },
+      "material": { "preset": "gloss", "colors": { "palette": "candy" } },
+      "arrange": { "type": "bouquet", "count": 3, "spread": "normal" }
+    },
+    {
+      "id": "blocks",
+      "shape": { "type": "toy", "kind": "block", "size": 0.56 },
+      "material": {
+        "preset": "gloss",
+        "colors": { "palette": "candy" },
+        "pattern": { "type": "dots", "color": "#fff0da", "scale": 2.4 }
+      },
+      "arrange": { "type": "bouquet", "count": 4, "spread": "normal" }
+    },
+    {
+      "id": "swirls",
+      "shape": { "type": "toy", "kind": "swirl", "size": 0.54 },
+      "material": { "preset": "gloss", "color": "#ff3d8f", "color2": "#fff0da" },
+      "arrange": { "type": "bouquet", "count": 2, "spread": "normal" }
+    },
+    {
+      "id": "charms",
+      "shape": { "type": "toy", "kind": "heart", "size": 0.50 },
+      "material": { "preset": "pearl", "colors": { "palette": "pastel" } },
+      "arrange": { "type": "bouquet", "count": 4, "spread": "wide" }
+    },
+    {
+      "id": "jellies",
+      "shape": { "type": "toy", "kind": "jelly_drop", "size": 0.42 },
+      "material": { "preset": "jelly", "colors": { "palette": "candy" } },
+      "arrange": { "type": "bouquet", "count": 3, "spread": "normal" }
+    }
+  ],
+  "timeline": {
+    "duration": 2.0,
+    "fps": 24,
+    "loop": true,
+    "shots": [
+      {
+        "from": 0.0,
+        "to": 2.0,
+        "camera": { "move": "sway", "amount": 14.0 },
+        "actions": [
+          { "target": "all", "verb": "float", "amount": 0.16, "cycles": 1 }
+        ]
+      }
+    ]
+  }
+}

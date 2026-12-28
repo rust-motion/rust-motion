@@ -258,3 +258,60 @@ fn a_file_that_cannot_be_read_or_written_exits_1() {
         stderr(&missing)
     );
 }
+
+const BALL: &str = r#"{"viewport": {"width": 64, "height": 36},
+    "nodes": [{"id": "a", "shape": {"type": "sphere", "radius": 1.0}}]}"#;
+
+#[test]
+fn a_version_1_scene_refuses_path_tracer_options_and_other_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("scene.json"), BALL).unwrap();
+    for (extra, out) in [
+        (&["--spp", "4"][..], "out.png"),
+        (&["--tier", "sketch"], "out.png"),
+        (&["--backend", "gpu-bvh"], "out.png"),
+        (&[], "out.mp4"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rust-motion"))
+            .args(["scene3d", "render", "scene.json", "-o", out])
+            .args(extra)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert_eq!(
+            output.status.code(),
+            Some(4),
+            "{extra:?} {out}: {}",
+            stderr(&output)
+        );
+        assert!(!dir.path().join(out).exists(), "{extra:?} {out}");
+    }
+}
+
+#[test]
+fn a_version_1_scene_without_an_output_goes_to_the_out_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("scene.json"), BALL).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-motion"))
+        .args(["scene3d", "render", "scene.json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let picture = image::open(dir.path().join("out/scene.png")).unwrap();
+    assert_eq!((picture.width(), picture.height()), (64, 36));
+}
+
+#[test]
+fn a_version_2_document_without_its_version_is_told_so() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let output = render(dir.path(), r#"{"look": "candy_pop", "nodes": []}"#);
+
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert!(stderr(&output).contains("version"), "{}", stderr(&output));
+    assert!(!dir.path().join("out.png").exists());
+}

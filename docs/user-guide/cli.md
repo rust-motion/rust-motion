@@ -497,10 +497,17 @@ A failed call has `isError` set and a text that starts with `Error: [code]`, wit
 ---
 
 ### 3.14 `scene3d`
-Draws a [3D scene document](scene3d-documents.md) to a PNG with the CPU renderer.
+`scene3d` serves two document formats, told apart by the document's `version`:
+
+| Document | `scene3d render` | Guide |
+|---|---|---|
+| version 1 (also without a `version`) | one PNG, drawn by the CPU rasterizer | [Scene documents](scene3d-documents.md) |
+| version 2, or `--preset` | path-traced PNG, frame sequence or MP4 | [Path-traced rendering](scene3d-render.md) |
+
+`check`, `explain` and `inspect` read version 2 documents only.
 
 ```bash
 rust-motion scene3d render scene.json -o scene.png
 ```
 
-A document that does not resolve, or a model file that may not be read, exits with 4; a file that cannot be read or written, with 1. The output file is written only after the scene is drawn. With `--json`, the result has `ok`, `output`, `width` and `height`, or `ok` and `error`.
+For a version 1 document, `--out` (`-o`, or `--output`) is the only option; it must end in `.png` and defaults to `out/<name>.png`. A document that does not resolve, or a model file that may not be read, exits with 4; a file that cannot be read or written, with 1. The output file is written only after the scene is drawn. With `--json`, the result has `ok`, `output`, `width` and `height`, or `ok` and `error`.
