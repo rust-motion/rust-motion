@@ -21,6 +21,7 @@ pub mod render;
 #[cfg(feature = "rhai")]
 pub mod rhai_runtime;
 pub mod scene3d;
+mod scene_document;
 pub mod serve;
 pub mod skill;
 pub mod studio;

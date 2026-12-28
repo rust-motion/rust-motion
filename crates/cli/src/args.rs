@@ -388,7 +388,7 @@ pub enum Commands {
         command: VectorCommands,
     },
 
-    /// Check, explain and path-trace agent-first 3D scene documents.
+    /// Work with 3D scene documents: check, explain, inspect and render them.
     Scene3d {
         #[command(subcommand)]
         command: Box<Scene3dCommands>,
@@ -570,7 +570,7 @@ pub enum Commands {
     /// Verify the local environment, optional Node.js runtime, and hardware encoding capabilities.
     Doctor,
 
-    /// Launch the lightweight web studio in your default browser.
+    /// Launch the web studio: edit a project live, or preview a 3D scene document.
     Studio {
         /// TCP port to bind on.
         #[arg(long, default_value_t = 1420)]
@@ -580,8 +580,9 @@ pub enum Commands {
         #[arg(long, default_value_t = true)]
         open: bool,
 
-        /// Project file (.rust_motion.json) to edit. It must exist; without it the studio
-        /// starts with a default project that cannot be saved.
+        /// Project file (.rust_motion.json) to edit, or 3D scene document (JSON) to preview,
+        /// told apart by what the file holds. It must exist; without it the studio starts with a
+        /// default project that cannot be saved.
         #[arg(long, short)]
         project: Option<PathBuf>,
     },
@@ -748,7 +749,10 @@ pub enum Scene3dCommands {
         document: PathBuf,
     },
 
-    /// Path-trace a scene document or built-in preset to a PNG image, frame sequence or MP4 video.
+    /// Render a scene document or built-in preset.
+    ///
+    /// A `version: 2` document or a preset is path-traced to a PNG, frame sequence or MP4. A
+    /// version 1 scene document is drawn to one PNG by the CPU rasterizer and takes only `--out`.
     Render(Box<Scene3dRenderArgs>),
 
     /// Fast sketch render + quantitative visual critique (exposure, sharpness, focus, occlusion).
@@ -796,7 +800,7 @@ pub enum Scene3dBackend {
 /// Arguments for `rust-motion scene3d render`.
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct Scene3dRenderArgs {
-    /// Path to a version 2 scene document JSON. Omit when using --preset.
+    /// Path to a scene document JSON (version 1 or 2). Omit when using --preset.
     #[arg(required_unless_present = "preset", conflicts_with = "preset")]
     pub document: Option<PathBuf>,
 
@@ -897,8 +901,42 @@ pub struct Scene3dRenderArgs {
     pub backend: Scene3dBackend,
 
     /// Output path: `.png` for a still, `.mp4`/`.m4v`/`.mov` for video, or a directory/`frame_%04d.png` for a frame sequence.
-    #[arg(long, short)]
+    #[arg(long, short, alias = "output")]
     pub out: Option<PathBuf>,
+}
+
+impl Scene3dRenderArgs {
+    /// The arguments of `scene3d render <document> [--out <path>]` with no other option.
+    pub(crate) fn plain(document: Option<PathBuf>, out: Option<PathBuf>) -> Self {
+        Self {
+            document,
+            preset: None,
+            tier: Scene3dTier::Final,
+            spp: None,
+            noise: None,
+            depth: None,
+            seed: None,
+            scale: None,
+            width: None,
+            height: None,
+            exposure: 1.0,
+            aperture: 1.0,
+            denoise: false,
+            tonemap: Scene3dToneMap::Neutral,
+            multi_ggx: false,
+            shadow_terminator: 0.0,
+            duration: None,
+            fps: None,
+            loop_seamless: false,
+            camera_move: None,
+            frames_dir: None,
+            keep_frames: false,
+            resume: false,
+            crf: 18,
+            backend: Scene3dBackend::Cpu,
+            out,
+        }
+    }
 }
 
 /// Subcommands of `rust-motion remotion`.
@@ -1184,6 +1222,30 @@ mod tests {
             sandbox_roots: vec![],
             permissive: false,
         }
+    }
+
+    #[test]
+    fn plain_scene3d_arguments_are_what_clap_gives_without_options() {
+        let cli = Cli::try_parse_from([
+            "rust-motion",
+            "scene3d",
+            "render",
+            "scene.json",
+            "-o",
+            "out.png",
+        ])
+        .unwrap();
+        let Commands::Scene3d { command } = cli.command else {
+            panic!("not scene3d");
+        };
+        let Scene3dCommands::Render(args) = *command else {
+            panic!("not render");
+        };
+
+        assert_eq!(
+            *args,
+            Scene3dRenderArgs::plain(Some("scene.json".into()), Some("out.png".into()))
+        );
     }
 
     #[test]

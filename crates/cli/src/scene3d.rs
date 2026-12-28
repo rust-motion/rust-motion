@@ -11,6 +11,7 @@ use crate::args::{
     Scene3dBackend, Scene3dCameraMove, Scene3dCommands, Scene3dPreset, Scene3dRenderArgs,
     Scene3dTier, Scene3dToneMap, EXIT_GENERAL_ERROR, EXIT_VALIDATION_ERROR,
 };
+use crate::scene_document;
 use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::FrameState;
@@ -1244,6 +1245,11 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
     let path = args.document.as_ref().ok_or_else(|| {
         Scene3dFailure::validation("provide a document or --preset", "invalid_value")
     })?;
+    let text = fs::read_to_string(path)
+        .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
+    if !scene_document::is_path_tracer_document(&text) {
+        return run_still_render(args, path, &text, json_mode);
+    }
     let (raw_text, parsed) = read_document(path)?;
     let name = path
         .file_stem()
@@ -1301,6 +1307,71 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
             run_gpu_doc_render(args, *ext, name, &raw_text, timeline, json_mode)
         }
     }
+}
+
+/// Draws a version 1 scene document to one PNG with the CPU rasterizer.
+fn run_still_render(
+    args: &Scene3dRenderArgs,
+    path: &Path,
+    text: &str,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    // Every other option belongs to the path tracer, so none may differ from its default.
+    if *args != Scene3dRenderArgs::plain(args.document.clone(), args.out.clone()) {
+        return Err(Scene3dFailure::validation(
+            "a version 1 scene document takes only --out; the other render options are for \
+             version 2 documents and presets",
+            "invalid_value",
+        ));
+    }
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| Path::new("out").join(format!("{name}.png")));
+    let is_png = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_png {
+        return Err(Scene3dFailure::validation(
+            format!(
+                "a version 1 scene document renders one PNG, but {} does not end in .png",
+                out.display()
+            ),
+            "invalid_value",
+        ));
+    }
+    let picture = scene_document::draw(text, scene_document::scene_folder(path), None).map_err(
+        |failure| Scene3dFailure {
+            exit_code: EXIT_VALIDATION_ERROR,
+            message: failure.message,
+            code: failure.code,
+        },
+    )?;
+    // Drawn before anything is written, so a refused scene leaves an existing file as it was.
+    ensure_parent_dir(&out)?;
+    fs::write(&out, &picture.png)
+        .map_err(|e| Scene3dFailure::io(format!("cannot write {}: {e}", out.display())))?;
+    if json_mode {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "output": out,
+                "width": picture.width,
+                "height": picture.height,
+            })
+        );
+    } else {
+        println!(
+            "Wrote {} ({}x{})",
+            out.display(),
+            picture.width,
+            picture.height
+        );
+    }
+    Ok(())
 }
 
 fn backend_label(backend: Scene3dBackend) -> &'static str {
