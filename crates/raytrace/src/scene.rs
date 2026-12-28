@@ -4,6 +4,7 @@ use crate::bvh::{Aabb, Bvh};
 use crate::material_graph::{MaterialGraph, TextureImage};
 use crate::math::{v3, Affine, V3};
 use crate::rng::hash2;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Material {
@@ -445,7 +446,7 @@ pub struct Scene {
     pub(crate) instances: Vec<Instance>,
     pub(crate) tlas: Bvh,
     pub(crate) material_graphs: Vec<MaterialGraph>,
-    pub(crate) textures: Vec<TextureImage>,
+    pub(crate) textures: Vec<Arc<TextureImage>>,
     pub ground: Ground,
     pub env: Environment,
 }
@@ -454,7 +455,7 @@ pub struct SceneBuilder {
     pub meshes: Vec<Mesh>,
     instances: Vec<Instance>,
     material_graphs: Vec<MaterialGraph>,
-    textures: Vec<TextureImage>,
+    textures: Vec<Arc<TextureImage>>,
 }
 
 impl Default for SceneBuilder {
@@ -478,6 +479,10 @@ impl SceneBuilder {
     }
     /// Registers a texture shared by [`MaterialGraph`]s in this scene.
     pub fn add_texture(&mut self, texture: TextureImage) -> usize {
+        self.add_shared_texture(Arc::new(texture))
+    }
+    /// Registers an [`Arc`]-shared texture without copying texel buffers.
+    pub fn add_shared_texture(&mut self, texture: Arc<TextureImage>) -> usize {
         self.textures.push(texture);
         self.textures.len() - 1
     }
@@ -553,6 +558,15 @@ impl Scene {
 
     pub fn unique_triangles(&self) -> usize {
         self.meshes.iter().map(Mesh::triangle_count).sum()
+    }
+
+    /// Returns `true` if any instance slot in this scene evaluates a [`MaterialGraph`].
+    /// GPU backends that do not yet lower `MaterialGraph` shaders use this to fail explicitly
+    /// instead of silently downgrading to flat materials (ADR 0014).
+    pub fn has_material_graphs(&self) -> bool {
+        self.instances
+            .iter()
+            .any(|inst| inst.material_graphs.iter().any(Option::is_some))
     }
 
     /// Returns the stable name of each instance in order.
@@ -680,7 +694,7 @@ impl Scene {
                 if let Some(graph) = self.material_graphs.get(*gid) {
                     let ndv = ns.dot(-d).clamp(0.0, 1.0);
                     if let Ok(sample) =
-                        graph.evaluate_surface_unchecked(uv, ns, tangent, ndv, &self.textures)
+                        graph.evaluate_surface_shared(uv, ns, tangent, ndv, &self.textures)
                     {
                         material.base = sample.base_color;
                         material.roughness = sample.roughness;

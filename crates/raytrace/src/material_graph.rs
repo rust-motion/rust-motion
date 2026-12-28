@@ -8,6 +8,7 @@
 
 use crate::math::{v3, V3};
 use crate::scene::Material;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// UV coordinate wrapping mode for texture sampling.
@@ -271,6 +272,24 @@ pub enum MaterialError {
     },
 }
 
+/// Internal zero-cost abstraction allowing [`MaterialGraph`] to sample either owned
+/// `TextureImage` slices or `Arc<TextureImage>` slices without duplicating evaluator code.
+trait AsTexture {
+    fn as_texture(&self) -> &TextureImage;
+}
+
+impl AsTexture for TextureImage {
+    fn as_texture(&self) -> &TextureImage {
+        self
+    }
+}
+
+impl AsTexture for Arc<TextureImage> {
+    fn as_texture(&self) -> &TextureImage {
+        self
+    }
+}
+
 /// Typed DAG material graph inspired by Cycles' `ShaderGraph`.
 #[derive(Debug, Clone, Default)]
 pub struct MaterialGraph {
@@ -445,6 +464,27 @@ impl MaterialGraph {
         Ok(ty)
     }
 
+    /// Evaluates an already-validated graph using [`Arc`]-shared textures (zero-copy hot path).
+    pub fn evaluate_surface_shared(
+        &self,
+        uv: [f32; 2],
+        normal: V3,
+        tangent: [f32; 4],
+        ndv: f32,
+        textures: &[Arc<TextureImage>],
+    ) -> Result<SurfaceSample, MaterialError> {
+        let out = self.output.ok_or(MaterialError::MissingOutput)?;
+        let val = self.eval_node(out.0, uv, normal, tangent, ndv, textures)?;
+        match val {
+            SocketValue::Bsdf(s) => Ok(s),
+            other => Err(MaterialError::TypeMismatch {
+                node: out.0,
+                expected: SocketType::Bsdf,
+                actual: other.ty(),
+            }),
+        }
+    }
+
     /// Evaluates an already-validated graph without repeating DAG checks (hot path for ray hits).
     pub fn evaluate_surface_unchecked(
         &self,
@@ -504,14 +544,14 @@ impl MaterialGraph {
         })
     }
 
-    fn eval_color(
+    fn eval_color<T: AsTexture>(
         &self,
         node: NodeRef,
         uv: [f32; 2],
         normal: V3,
         tangent: [f32; 4],
         ndv: f32,
-        textures: &[TextureImage],
+        textures: &[T],
     ) -> Result<V3, MaterialError> {
         match self.eval_node(node.0, uv, normal, tangent, ndv, textures)? {
             SocketValue::Color(c) | SocketValue::Vec3(c) => Ok(c),
@@ -524,14 +564,14 @@ impl MaterialGraph {
         }
     }
 
-    fn eval_float(
+    fn eval_float<T: AsTexture>(
         &self,
         node: NodeRef,
         uv: [f32; 2],
         normal: V3,
         tangent: [f32; 4],
         ndv: f32,
-        textures: &[TextureImage],
+        textures: &[T],
     ) -> Result<f32, MaterialError> {
         match self.eval_node(node.0, uv, normal, tangent, ndv, textures)? {
             SocketValue::Float(f) => Ok(f),
@@ -544,14 +584,14 @@ impl MaterialGraph {
         }
     }
 
-    fn eval_node(
+    fn eval_node<T: AsTexture>(
         &self,
         id: usize,
         uv: [f32; 2],
         normal: V3,
         tangent: [f32; 4],
         ndv: f32,
-        textures: &[TextureImage],
+        textures: &[T],
     ) -> Result<SocketValue, MaterialError> {
         let node = self.nodes.get(id).ok_or(MaterialError::UnknownNode(id))?;
         match node {
@@ -574,6 +614,7 @@ impl MaterialGraph {
                 };
                 let tex = textures
                     .get(*texture)
+                    .map(AsTexture::as_texture)
                     .ok_or(MaterialError::MissingTexture(*texture))?;
                 let s = tex.sample(coords[0], coords[1]);
                 Ok(SocketValue::Color(v3(s[0], s[1], s[2])))
@@ -598,6 +639,7 @@ impl MaterialGraph {
                 };
                 let tex = textures
                     .get(*texture)
+                    .map(AsTexture::as_texture)
                     .ok_or(MaterialError::MissingTexture(*texture))?;
                 Ok(SocketValue::Vec3(tex.sample_normal(
                     coords[0], coords[1], *strength, normal, tangent,

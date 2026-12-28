@@ -13,13 +13,15 @@ use crate::material_graph::{MaterialGraph, MaterialNode, TextureImage, WrapMode}
 use crate::math::{v3, Affine, V3};
 use crate::render::Camera;
 use crate::rig::{
-    apply_morph_targets, apply_skinning, mat4_identity, mat4_mul, mat4_transform_point, Joint,
-    MorphTarget, Skeleton, SkinVertex,
+    apply_morph_targets, apply_skinning, mat4_identity, mat4_inverse_transpose_vector, mat4_mul,
+    mat4_transform_point, Joint, MorphTarget, Skeleton, SkinVertex,
 };
 use crate::scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
 use base64::Engine as _;
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Cursor;
+use std::sync::Arc;
 use thiserror::Error;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
@@ -32,6 +34,9 @@ const MAX_TOTAL_DECODED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ACCESSOR_COUNT: usize = 2_000_000;
 const MAX_TOTAL_VERTICES: usize = 2_000_000;
 const MAX_TOTAL_INDICES: usize = 12_000_000;
+const MAX_EVALUATED_VERTICES: usize = 4_000_000;
+const MAX_EVALUATED_TRIANGLES: usize = 8_000_000;
+const MAX_EVALUATED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_NODES: usize = 16_384;
 const MAX_PRIMITIVES: usize = 4_096;
 const MAX_TRIANGLES: usize = 4_000_000;
@@ -142,7 +147,8 @@ pub struct GltfAsset {
     pub roots: Vec<usize>,
     pub meshes: Vec<GltfMesh>,
     pub materials: Vec<GltfMaterial>,
-    pub textures: Vec<TextureImage>,
+    /// Decoded textures shared via [`Arc`] so [`Self::build_scene`] never clones texel buffers.
+    pub textures: Vec<Arc<TextureImage>>,
     pub skins: Vec<Skeleton>,
     /// Original glTF node index for every joint in each skin (preserves intermediate ancestors).
     pub skin_joint_nodes: Vec<Vec<usize>>,
@@ -540,30 +546,69 @@ fn decode_image_bytes(
     wrap_u: WrapMode,
     wrap_v: WrapMode,
     total_decoded_bytes: &mut usize,
-) -> Result<TextureImage, GltfError> {
-    let img = image::load_from_memory(raw_bytes).map_err(|e| GltfError::InvalidImage {
-        index: idx,
-        reason: e.to_string(),
-    })?;
-    let w = img.width();
-    let h = img.height();
+) -> Result<Arc<TextureImage>, GltfError> {
+    let remaining_budget = MAX_TOTAL_DECODED_BYTES.saturating_sub(*total_decoded_bytes);
+    if remaining_budget == 0 {
+        return Err(GltfError::LimitExceeded(
+            "cumulative asset memory exceeds 256 MiB cap",
+        ));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_TEXTURE_DIM);
+    limits.max_image_height = Some(MAX_TEXTURE_DIM);
+    limits.max_alloc = Some(remaining_budget as u64);
+
+    // Inspect dimensions and apply decoder limits BEFORE decoding full pixel buffers.
+    let mut reader = image::ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| GltfError::InvalidImage {
+            index: idx,
+            reason: e.to_string(),
+        })?;
+    reader.limits(limits);
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| GltfError::InvalidImage {
+            index: idx,
+            reason: e.to_string(),
+        })?;
     if w == 0 || h == 0 || w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
         return Err(GltfError::LimitExceeded(
             "decoded texture exceeds 4096px dimension cap",
         ));
     }
-    let rgba_bytes = (w as usize)
+    let float_rgba_bytes = (w as usize)
         .checked_mul(h as usize)
         .and_then(|px| px.checked_mul(std::mem::size_of::<[f32; 4]>()))
         .ok_or(GltfError::LimitExceeded("texture allocation overflow"))?;
-    *total_decoded_bytes = total_decoded_bytes
-        .checked_add(rgba_bytes)
+    let next_total = total_decoded_bytes
+        .checked_add(float_rgba_bytes)
         .ok_or(GltfError::LimitExceeded("cumulative asset memory overflow"))?;
-    if *total_decoded_bytes > MAX_TOTAL_DECODED_BYTES {
+    if next_total > MAX_TOTAL_DECODED_BYTES {
         return Err(GltfError::LimitExceeded(
             "cumulative asset memory exceeds 256 MiB cap",
         ));
     }
+
+    let mut decode_limits = image::Limits::default();
+    decode_limits.max_image_width = Some(MAX_TEXTURE_DIM);
+    decode_limits.max_image_height = Some(MAX_TEXTURE_DIM);
+    decode_limits.max_alloc = Some(remaining_budget as u64);
+    let mut decoder_reader = image::ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| GltfError::InvalidImage {
+            index: idx,
+            reason: e.to_string(),
+        })?;
+    decoder_reader.limits(decode_limits);
+    let img = decoder_reader
+        .decode()
+        .map_err(|e| GltfError::InvalidImage {
+            index: idx,
+            reason: e.to_string(),
+        })?;
+    *total_decoded_bytes = next_total;
+
     let rgba = img.to_rgba8();
     let mut tex = if is_srgb {
         TextureImage::from_srgb_rgba8(w as usize, h as usize, rgba.as_raw())
@@ -576,7 +621,7 @@ fn decode_image_bytes(
     })?;
     tex.wrap_u = wrap_u;
     tex.wrap_v = wrap_v;
-    Ok(tex)
+    Ok(Arc::new(tex))
 }
 
 fn validate_and_toposort_nodes(nodes: &mut [GltfNode]) -> Result<Vec<usize>, GltfError> {
@@ -961,6 +1006,33 @@ fn parse_raw_gltf(
         skin_inverse_binds.push(ib_padded);
     }
 
+    // Validate that every active vertex JOINTS_0 reference points to a valid joint in the
+    // bound skin instead of silently clamping out-of-range indices during skinning.
+    for (ni, node) in nodes.iter().enumerate() {
+        let (Some(mi), Some(si)) = (node.mesh, node.skin) else {
+            continue;
+        };
+        let skin = skins.get(si).ok_or_else(|| {
+            GltfError::InvalidReference(format!("node {ni} references missing skin {si}"))
+        })?;
+        let joint_count = skin.joints.len();
+        let mesh = meshes.get(mi).ok_or_else(|| {
+            GltfError::InvalidReference(format!("node {ni} references missing mesh {mi}"))
+        })?;
+        for (pi, prim) in mesh.primitives.iter().enumerate() {
+            for (vi, sv) in prim.skin_vertices.iter().enumerate() {
+                for k in 0..4 {
+                    if sv.weights[k] > 0.0 && (sv.joints[k] as usize) >= joint_count {
+                        return Err(GltfError::InvalidReference(format!(
+                            "node {ni} mesh {mi} prim {pi} vertex {vi} joint index {} out of range (skin {si} has {joint_count} joints)",
+                            sv.joints[k]
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     // 6. Animations -> AnimationClips keyed by stable TargetId::Node(node_idx).
     let mut animations = Vec::with_capacity(raw.animations.len());
     for (a_idx, ra) in raw.animations.iter().enumerate() {
@@ -1297,34 +1369,6 @@ fn mat4_to_z_up_affine(m: &[f32; 16]) -> Affine {
     }
 }
 
-/// Transforms a normal vector using the inverse-transpose of a column-major 4×4 matrix's upper
-/// 3×3 block (correct under non-uniform and mirrored scales).
-#[inline]
-fn mat4_inverse_transpose_vector(m: &[f32; 16], n: V3) -> V3 {
-    let c0 = v3(m[0], m[1], m[2]);
-    let c1 = v3(m[4], m[5], m[6]);
-    let c2 = v3(m[8], m[9], m[10]);
-    let cof0 = c1.cross(c2);
-    let cof1 = c2.cross(c0);
-    let cof2 = c0.cross(c1);
-    let det = c0.dot(cof0);
-    if !det.is_finite() || det.abs() < 1e-12 {
-        return n.norm();
-    }
-    let sign = if det < 0.0 { -1.0 } else { 1.0 };
-    (cof0 * n.x + cof1 * n.y + cof2 * n.z).norm().mul_sign(sign)
-}
-
-trait MulSign {
-    fn mul_sign(self, sign: f32) -> Self;
-}
-
-impl MulSign for V3 {
-    fn mul_sign(self, sign: f32) -> Self {
-        self * sign
-    }
-}
-
 fn default_material() -> Material {
     Material {
         base: v3(0.78, 0.78, 0.80),
@@ -1442,7 +1486,7 @@ impl GltfAsset {
 
         let mut builder = SceneBuilder::new();
         for tex in &self.textures {
-            builder.add_texture(tex.clone());
+            builder.add_shared_texture(Arc::clone(tex));
         }
         let mut graph_ids: Vec<Option<usize>> = Vec::with_capacity(self.materials.len());
         for mat in &self.materials {
@@ -1454,6 +1498,9 @@ impl GltfAsset {
         }
 
         let mut shared_meshes: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut eval_verts = 0usize;
+        let mut eval_tris = 0usize;
+        let mut eval_bytes = 0usize;
         let mut min_z = f32::MAX;
 
         for ni in self.reachable_nodes() {
@@ -1525,7 +1572,30 @@ impl GltfAsset {
                         mat_graphs,
                     );
                 } else {
-                    // Deformed primitive (morph + skinning).
+                    // Deformed primitive (morph + skinning): enforce cumulative evaluated budget.
+                    eval_verts = eval_verts
+                        .checked_add(prim.mesh.pos.len())
+                        .ok_or(GltfError::LimitExceeded("evaluated vertex count overflow"))?;
+                    eval_tris = eval_tris.checked_add(prim.mesh.tris.len()).ok_or(
+                        GltfError::LimitExceeded("evaluated triangle count overflow"),
+                    )?;
+                    let prim_bytes = prim
+                        .mesh
+                        .pos
+                        .len()
+                        .saturating_mul(std::mem::size_of::<V3>() * 2 + 24)
+                        .saturating_add(prim.mesh.tris.len().saturating_mul(16));
+                    eval_bytes = eval_bytes
+                        .checked_add(prim_bytes)
+                        .ok_or(GltfError::LimitExceeded("evaluated scene memory overflow"))?;
+                    if eval_verts > MAX_EVALUATED_VERTICES
+                        || eval_tris > MAX_EVALUATED_TRIANGLES
+                        || eval_bytes > MAX_EVALUATED_BYTES
+                    {
+                        return Err(GltfError::LimitExceeded(
+                            "evaluated deformed scene exceeds budget",
+                        ));
+                    }
                     let mut pos = prim.mesh.pos.clone();
                     let mut nrm = prim.mesh.nrm.clone();
                     if has_morph {

@@ -1408,14 +1408,20 @@ impl AnimBackendSession {
             } => {
                 let (settings, grade) =
                     resolved_cpu_settings_and_grade(artwork, tier, seed, overrides);
-                let out = session.render_flattened(
-                    &artwork.scene,
-                    flattened,
-                    &artwork.camera,
-                    &settings,
-                    &grade,
-                    *denoise,
-                );
+                let out = session
+                    .try_render_flattened(
+                        &artwork.scene,
+                        flattened,
+                        &artwork.camera,
+                        &settings,
+                        &grade,
+                        *denoise,
+                    )
+                    .map_err(|msg| Scene3dFailure {
+                        exit_code: EXIT_GENERAL_ERROR,
+                        message: msg.to_string(),
+                        code: Some("material_graph_unsupported"),
+                    })?;
                 Ok(rust_motion_raytrace::Rendered {
                     rgb: out.rgb,
                     width: out.width,
@@ -1429,13 +1435,19 @@ impl AnimBackendSession {
             Self::MetalRt { session, denoise } => {
                 let (settings, grade) =
                     resolved_cpu_settings_and_grade(artwork, tier, seed, overrides);
-                let out = session.render_scene_cached(
-                    &artwork.scene,
-                    &artwork.camera,
-                    &settings,
-                    &grade,
-                    *denoise,
-                );
+                let out = session
+                    .try_render_scene_cached(
+                        &artwork.scene,
+                        &artwork.camera,
+                        &settings,
+                        &grade,
+                        *denoise,
+                    )
+                    .map_err(|msg| Scene3dFailure {
+                        exit_code: EXIT_GENERAL_ERROR,
+                        message: msg.to_string(),
+                        code: Some("material_graph_unsupported"),
+                    })?;
                 Ok(rust_motion_raytrace::Rendered {
                     rgb: out.rgb,
                     width: out.width,
@@ -1534,7 +1546,13 @@ fn render_scene_gpu_bvh(
         #[cfg(all(target_os = "macos", feature = "metal"))]
         Scene3dBackend::MetalRt => {
             let session = rust_motion_raytrace::gpu::MetalRtSession::new().map_err(gpu_failure)?;
-            session.render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+            session
+                .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+                .map_err(|msg| Scene3dFailure {
+                    exit_code: EXIT_GENERAL_ERROR,
+                    message: msg.to_string(),
+                    code: Some("material_graph_unsupported"),
+                })?
         }
         #[cfg(not(all(target_os = "macos", feature = "metal")))]
         Scene3dBackend::MetalRt => {
@@ -1546,11 +1564,23 @@ fn render_scene_gpu_bvh(
         }
         Scene3dBackend::GpuBvh => {
             let session = GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?;
-            session.render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+            session
+                .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+                .map_err(|msg| Scene3dFailure {
+                    exit_code: EXIT_GENERAL_ERROR,
+                    message: msg.to_string(),
+                    code: Some("material_graph_unsupported"),
+                })?
         }
         Scene3dBackend::Optix => {
             let session = GpuBvhSession::new(AccelBackend::Optix).map_err(gpu_failure)?;
-            session.render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+            session
+                .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
+                .map_err(|msg| Scene3dFailure {
+                    exit_code: EXIT_GENERAL_ERROR,
+                    message: msg.to_string(),
+                    code: Some("material_graph_unsupported"),
+                })?
         }
         Scene3dBackend::Cpu => unreachable!(),
     };

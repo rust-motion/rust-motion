@@ -54,6 +54,24 @@ pub fn mat4_transform_vector(m: &[f32; 16], v: V3) -> V3 {
     )
 }
 
+/// Transforms a surface normal by the inverse-transpose (cofactor matrix) of `m`'s upper 3×3
+/// block, staying accurate under non-uniform and mirrored bone/node scales.
+#[inline]
+pub fn mat4_inverse_transpose_vector(m: &[f32; 16], n: V3) -> V3 {
+    let c0 = v3(m[0], m[1], m[2]);
+    let c1 = v3(m[4], m[5], m[6]);
+    let c2 = v3(m[8], m[9], m[10]);
+    let cof0 = c1.cross(c2);
+    let cof1 = c2.cross(c0);
+    let cof2 = c0.cross(c1);
+    let det = c0.dot(cof0);
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return n.norm();
+    }
+    let sign = if det < 0.0 { -1.0 } else { 1.0 };
+    (cof0 * n.x + cof1 * n.y + cof2 * n.z).norm() * sign
+}
+
 /// One joint (bone) in a [`Skeleton`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Joint {
@@ -210,17 +228,27 @@ pub fn apply_skinning(
         }
         let mut bp = V3::ZERO;
         let mut bn = V3::ZERO;
+        let mut used_weight = 0.0_f32;
         for k in 0..4 {
             let w = sv.weights[k] / wsum;
             if w <= 0.0 {
                 continue;
             }
-            let ji = (sv.joints[k] as usize).min(skin_mats.len() - 1);
-            bp += mat4_transform_point(&skin_mats[ji], p) * w;
-            bn += mat4_transform_vector(&skin_mats[ji], nm) * w;
+            let ji = sv.joints[k] as usize;
+            let Some(skin_mat) = skin_mats.get(ji) else {
+                continue;
+            };
+            bp += mat4_transform_point(skin_mat, p) * w;
+            bn += mat4_inverse_transpose_vector(skin_mat, nm) * w;
+            used_weight += w;
         }
-        out_pos.push(bp);
-        out_nrm.push(bn.norm());
+        if used_weight <= 1e-6 {
+            out_pos.push(p);
+            out_nrm.push(nm);
+        } else {
+            out_pos.push(bp / used_weight);
+            out_nrm.push(bn.norm());
+        }
     }
     (out_pos, out_nrm)
 }

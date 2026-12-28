@@ -215,6 +215,42 @@ impl MetalRtSession {
         self.depsgraph.invalidate();
     }
 
+    /// Fallible variant of [`Self::render_scene`] that rejects scenes using
+    /// [`crate::MaterialGraph`] shading not yet lowered to MSL (ADR 0014).
+    pub fn try_render_scene(
+        &self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> Result<GpuRendered, &'static str> {
+        if scene.has_material_graphs() {
+            return Err(
+                "metal-rt backend does not yet support MaterialGraph shading; use --backend cpu",
+            );
+        }
+        Ok(self.render_scene(scene, cam, set, grade, denoise))
+    }
+
+    /// Fallible variant of [`Self::render_scene_cached`] that rejects scenes using
+    /// [`crate::MaterialGraph`] shading not yet lowered to MSL (ADR 0014).
+    pub fn try_render_scene_cached(
+        &mut self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> Result<GpuRendered, &'static str> {
+        if scene.has_material_graphs() {
+            return Err(
+                "metal-rt backend does not yet support MaterialGraph shading; use --backend cpu",
+            );
+        }
+        Ok(self.render_scene_cached(scene, cam, set, grade, denoise))
+    }
+
     /// Convenience one-shot wrapper for callers that only hold `&self`.
     /// Prefer [`Self::render_scene_cached`] for multi-frame animations and interactive orbits so
     /// hardware BLAS/TLAS acceleration structures stay resident.

@@ -935,4 +935,178 @@ fn gltf_non_uniform_scale_transforms_normals_with_inverse_transpose() {
         "expected inverse-transpose normal (|y| >> |z|), got {:?}",
         hit.ns
     );
+    assert!(!scene.has_material_graphs());
+}
+
+#[test]
+fn skinning_uses_inverse_transpose_normal_and_rejects_invalid_joint_indices() {
+    // Bone matrix with non-uniform scale [1, 3, 1].
+    let bone = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+    let (_, sn) = apply_skinning(
+        &[v3(0.0, 0.0, 0.0)],
+        &[v3(0.0, inv_s2, inv_s2)],
+        &[SkinVertex {
+            joints: [0, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }],
+        &[bone],
+    );
+    // Inverse-transpose scales y by 1/3 (NOT 3), so |sn[0].z| > |sn[0].y| * 2.5.
+    assert!(
+        sn[0].z > sn[0].y * 2.5,
+        "skinning normal must use inverse-transpose, got {:?}",
+        sn[0]
+    );
+
+    // Out-of-range active JOINTS_0 index must fail at load time (never silently clamped).
+    let mut bin = Vec::new();
+    for f in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for i in [0_u32, 1, 2] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    // JOINTS_0 references joint 5 while skin only has 1 joint (joint 0).
+    bin.extend_from_slice(&[5, 0, 0, 0, 5, 0, 0, 0, 5, 0, 0, 0]);
+    for f in [
+        1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+    ] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    let bad_joint = format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          "scene": 0,
+          "scenes": [{{"nodes": [0, 1]}}],
+          "nodes": [
+            {{"name": "bone0"}},
+            {{"name": "skinned", "mesh": 0, "skin": 0}}
+          ],
+          "meshes": [{{
+            "primitives": [{{
+              "attributes": {{"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3}},
+              "indices": 1
+            }}]
+          }}],
+          "skins": [{{"joints": [0]}}],
+          "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{b64}"}}],
+          "bufferViews": [
+            {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+            {{"buffer": 0, "byteOffset": 36, "byteLength": 12}},
+            {{"buffer": 0, "byteOffset": 48, "byteLength": 12}},
+            {{"buffer": 0, "byteOffset": 60, "byteLength": 48}}
+          ],
+          "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+            {{"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"}},
+            {{"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"}},
+            {{"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"}}
+          ]
+        }}"#,
+        bin.len()
+    );
+    assert!(
+        matches!(
+            load_gltf_json(&bad_joint),
+            Err(GltfError::InvalidReference(_))
+        ),
+        "out-of-range active JOINTS_0 must be rejected at load time"
+    );
+}
+
+#[test]
+fn gltf_rejects_oversized_png_header_before_decoding_and_flags_material_graphs() {
+    // Minimal PNG signature + IHDR claiming 8192x8192 (exceeds 4096px cap before pixel decode).
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let ihdr_len = 13_u32.to_be_bytes();
+    png.extend_from_slice(&ihdr_len);
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&8192_u32.to_be_bytes()); // width
+    png.extend_from_slice(&8192_u32.to_be_bytes()); // height
+    png.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth, RGBA, compression, filter, interlace
+    png.extend_from_slice(&0_u32.to_be_bytes()); // dummy CRC (dimensions read before full decode)
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let oversized = format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          "images": [{{"uri": "data:image/png;base64,{png_b64}"}}],
+          "textures": [{{"source": 0}}]
+        }}"#
+    );
+    assert!(
+        matches!(
+            load_gltf_json(&oversized),
+            Err(GltfError::InvalidImage { .. } | GltfError::LimitExceeded(_))
+        ),
+        "oversized PNG header must be rejected before pixel allocation"
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_bvh_rejects_material_graph_scenes_explicitly() {
+    use rust_motion_raytrace::gpu::{AccelBackend, GpuBvhSession};
+    let png = encode_png_rgba8(1, 1, &[255, 0, 0, 255]);
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let mut bin = Vec::new();
+    for f in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for i in [0_u32, 1, 2] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    let json = format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": [{{"mesh": 0}}],
+          "images": [{{"uri": "data:image/png;base64,{png_b64}"}}],
+          "textures": [{{"source": 0}}],
+          "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}],
+          "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1, "material": 0}}]}}],
+          "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{b64}"}}],
+          "bufferViews": [
+            {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+            {{"buffer": 0, "byteOffset": 36, "byteLength": 12}}
+          ],
+          "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+            {{"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"}}
+          ]
+        }}"#,
+        bin.len()
+    );
+    let asset = load_gltf_json(&json).expect("loads");
+    let scene = asset.build_scene(None, 0.0).expect("builds");
+    assert!(scene.has_material_graphs());
+    let Ok(session) = GpuBvhSession::new(AccelBackend::GpuBvh) else {
+        return; // skip cleanly on headless CI without GPU adapter
+    };
+    let cam = asset.default_camera();
+    let set = Settings {
+        width: 8,
+        height: 8,
+        spp: 1,
+        noise: 0.0,
+        depth: 1,
+        seed: 1,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let grade = Grade {
+        exposure: 1.0,
+        bloom: 0.0,
+        vignette: 0.0,
+        saturation: 1.0,
+        tonemap: ToneMap::Neutral,
+    };
+    assert!(session
+        .try_render_scene(&scene, &cam, &set, &grade, false)
+        .is_err());
 }

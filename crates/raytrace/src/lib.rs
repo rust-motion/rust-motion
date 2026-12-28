@@ -69,9 +69,9 @@ pub use math::{hex, v3, Affine, V3};
 pub use post::{agx_map, develop, Grade, ToneMap};
 pub use render::{render, Camera, Settings, Tier};
 pub use rig::{
-    apply_morph_targets, apply_skinning, mat4_identity, mat4_mul, mat4_transform_point,
-    mat4_transform_vector, retarget_pose, solve_fabrik_ik, BoneMap, IkSolution, Joint, MorphTarget,
-    Skeleton, SkeletonError, SkinVertex,
+    apply_morph_targets, apply_skinning, mat4_identity, mat4_inverse_transpose_vector, mat4_mul,
+    mat4_transform_point, mat4_transform_vector, retarget_pose, solve_fabrik_ik, BoneMap,
+    IkSolution, Joint, MorphTarget, Skeleton, SkeletonError, SkinVertex,
 };
 pub use scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
 pub use timeline::{Action, ActionVerb, CameraMotion, CameraMove, FrameState, Shot, Timeline};

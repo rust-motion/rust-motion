@@ -374,6 +374,42 @@ impl GpuBvhSession {
         })
     }
 
+    /// Traces a CPU [`Scene`] on the GPU BVH path tracer, returning an explicit error when the
+    /// scene uses [`crate::MaterialGraph`] shading not yet lowered to WGSL (ADR 0014).
+    pub fn try_render_scene(
+        &self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> Result<GpuRendered, &'static str> {
+        if scene.has_material_graphs() {
+            return Err(
+                "gpu-bvh backend does not yet support MaterialGraph shading; use --backend cpu",
+            );
+        }
+        Ok(self.render_scene(scene, cam, set, grade, denoise))
+    }
+
+    /// Traces a pre-flattened scene, failing explicitly when `scene` uses [`crate::MaterialGraph`].
+    pub fn try_render_flattened(
+        &self,
+        scene: &Scene,
+        flat: &FlattenedScene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> Result<GpuRendered, &'static str> {
+        if scene.has_material_graphs() {
+            return Err(
+                "gpu-bvh backend does not yet support MaterialGraph shading; use --backend cpu",
+            );
+        }
+        Ok(self.render_flattened(scene, flat, cam, set, grade, denoise))
+    }
+
     /// Traces a CPU [`Scene`] on the GPU BVH path tracer and applies the exact same CPU
     /// [`develop`] post pipeline (plus optional guiding-pass denoising via [`crate::denoise`]).
     pub fn render_scene(
