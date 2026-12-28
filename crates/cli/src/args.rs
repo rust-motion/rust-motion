@@ -370,13 +370,13 @@ pub enum Commands {
         command: RemotionCommands,
     },
 
-    /// Make font files from the built-in typeface, or convert your own.
+    /// (Preview) Make font files from the built-in typeface, or convert your own.
     Font {
         #[command(subcommand)]
         command: FontCommands,
     },
 
-    /// Teach coding agents, such as Claude Code or Codex, to make videos with this command.
+    /// (Preview) Teach coding agents, such as Claude Code or Codex, to make videos with this command.
     Skill {
         #[command(subcommand)]
         command: SkillCommands,
@@ -397,7 +397,7 @@ pub enum Commands {
     /// List compositions available to the native registry.
     ListCompositions,
 
-    /// Render browser WebCodecs frames and write a timeline-drift report.
+    /// (Experimental) Render browser WebCodecs frames and write a timeline-drift report.
     WebcodecsDrift {
         /// Browser worker executable/script implementing the Rust Motion protocol.
         #[arg(long)]

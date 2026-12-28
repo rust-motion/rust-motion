@@ -151,7 +151,7 @@ rust_motion.render_script("hello.rhai", "output.mp4",
 ## 面向智能体
 
 ```bash
-rust-motion skill install                 # 教编程智能体掌握工作流程
+rust-motion skill install                 # (预览) 教编程智能体掌握工作流程
 rust-motion validate --script video.rhai  # 在渲染前发现错误
 rust-motion --json doctor                 # 输出机器可读结果
 ```
@@ -230,9 +230,9 @@ Rust Motion 遵循 [SemVer 2.x](docs/specifications/stability.md)。
 
 | 级别 | 涵盖内容 |
 |---|---|
-| **生产(稳定)** | `Scene` 类型、`SceneEmitter` 与时间容器、项目格式、渲染器 API、`render`、`render-project`、`validate`、`inspect`、`doctor`、`probe`、`serve` 命令、CPU 渲染器、`wgpu` GPU 后端、Python 绑定 |
-| **预览** | 3D:`rust-motion scene3d`、两种场景文档格式、路径追踪器;使用 `rust-motion studio` 和 `rust-motion mcp` 的实时编辑 |
-| **实验性** | 浏览器 worker 后端、Remotion 桥接与 `migrate`、原生 `metal` 后端、VEX 矢量 IR、`rust-motion-mcp` 服务器的编辑工具 |
+| **生产(稳定)** | `Scene` 类型、`SceneEmitter` 与时间容器、项目格式、渲染器 API、`render`、`render-project`、`validate`、`validate-project`、`inspect`、`doctor`、`probe`、`serve`、`list-compositions` 命令、CPU 渲染器、`wgpu` GPU 后端、Python 绑定 |
+| **预览** | 3D:`rust-motion scene3d`、两种场景文档格式、路径追踪器;使用 `rust-motion studio` 和 `rust-motion mcp` 的实时编辑;`rust-motion font` 和 `rust-motion skill` |
+| **实验性** | 浏览器 worker 后端、Remotion 桥接与 `migrate`、`webcodecs-drift`、原生 `metal` 后端、VEX 矢量 IR、`rust-motion-mcp` 服务器的编辑工具 |
 
 ---
 

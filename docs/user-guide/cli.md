@@ -247,6 +247,8 @@ See [VEX vector IR](vector-ir.md) and the [VEX v1 specification](../specificatio
 ---
 
 ### 3.10 `font`
+**Preview** ([stability policy](../specifications/stability.md#22-preview-capabilities)).
+
 `font build` writes the built-in typeface to a TrueType file, in any weight from 100 to 900 and any width from 60 to 140 percent. The file has Latin, Greek, Cyrillic, Hangul and common symbols and can be installed or used in other programs. Rendering does not need it; scripts choose a style with [`weight` and `typeface`](rhai.md#weight-and-width).
 
 ```bash
@@ -273,6 +275,8 @@ Make sure that the licence of the font allows converting it. A note appears if t
 ---
 
 ### 3.11 `skill`
+**Preview** ([stability policy](../specifications/stability.md#22-preview-capabilities)).
+
 Teaches coding agents to make videos with this command. The skill is a Markdown file with a workflow, a complete script, the drawing functions and common errors, and it matches the installed version.
 
 ```bash

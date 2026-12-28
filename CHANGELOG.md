@@ -28,7 +28,7 @@
 ### Changed
 
 - **Maturity levels** ([ADR 0015](docs/adr/0015-maturity-levels-and-3d-preview.md)): the `wgpu` GPU backend is production ready. 3D (`rust-motion scene3d`, the scene document formats, `rust-motion-raytrace`, the studio scene mode and the `scene3d_*` MCP tools) is a preview, which may change in any minor release; `SceneNode::Scene3D` stays stable.
-- **`rust-motion studio` and `rust-motion mcp` are a preview** ([ADR 0016](docs/adr/0016-studio-and-mcp-maturity.md)): their commands, HTTP and WebSocket API, tools and Rust exports may change in any minor release. The editing tools of the `rust-motion-mcp` server are experimental.
+- **Every command has a maturity level** ([ADR 0016](docs/adr/0016-command-maturity-levels.md)): `list-compositions` and `validate-project` are stable. `studio`, `mcp`, `font` and `skill` are a preview, so their commands, APIs, tools and Rust exports may change in any minor release. `webcodecs-drift` and the editing tools of the `rust-motion-mcp` server are experimental.
 - **README rewritten** in all four languages around installing, writing a video, agents, the GPU backend, the 3D preview and maturity levels.
 - **`RasterError` has a `Gpu` variant**, so an exhaustive `match` on it needs a new arm. A lost device is now reported with it instead of `RasterError::Init`.
 - **A `WgpuBackend` that hit a GPU error refuses later renders**: create a new one. A rejected texture could stay in its caches and be drawn as blank without any error.

@@ -151,7 +151,7 @@ rust_motion.render_script("hello.rhai", "output.mp4",
 ## 에이전트를 위한 기능
 
 ```bash
-rust-motion skill install                 # 코딩 에이전트에게 작업 흐름을 가르칩니다
+rust-motion skill install                 # (프리뷰) 코딩 에이전트에게 작업 흐름을 가르칩니다
 rust-motion validate --script video.rhai  # 렌더링 전에 오류를 찾습니다
 rust-motion --json doctor                 # 기계가 읽는 출력
 ```
@@ -230,9 +230,9 @@ Rust Motion은 [SemVer 2.x](docs/specifications/stability.md)를 따릅니다.
 
 | 단계 | 대상 |
 |---|---|
-| **프로덕션** | `Scene` 타입, `SceneEmitter`와 시간 컨테이너, 프로젝트 형식, 렌더러 API, `render`·`render-project`·`validate`·`inspect`·`doctor`·`probe`·`serve` 명령, CPU 렌더러, `wgpu` GPU 백엔드, Python 바인딩 |
-| **프리뷰** | 3D: `rust-motion scene3d`, 두 장면 문서 형식, 패스 트레이서. `rust-motion studio`와 `rust-motion mcp`를 이용한 실시간 편집 |
-| **실험적** | 브라우저 워커 백엔드, Remotion 브리지와 `migrate`, 네이티브 `metal` 백엔드, VEX 벡터 IR, `rust-motion-mcp` 서버의 편집 도구 |
+| **프로덕션** | `Scene` 타입, `SceneEmitter`와 시간 컨테이너, 프로젝트 형식, 렌더러 API, `render`·`render-project`·`validate`·`validate-project`·`inspect`·`doctor`·`probe`·`serve`·`list-compositions` 명령, CPU 렌더러, `wgpu` GPU 백엔드, Python 바인딩 |
+| **프리뷰** | 3D: `rust-motion scene3d`, 두 장면 문서 형식, 패스 트레이서. `rust-motion studio`와 `rust-motion mcp`를 이용한 실시간 편집, `rust-motion font`와 `rust-motion skill` |
+| **실험적** | 브라우저 워커 백엔드, Remotion 브리지와 `migrate`, `webcodecs-drift`, 네이티브 `metal` 백엔드, VEX 벡터 IR, `rust-motion-mcp` 서버의 편집 도구 |
 
 ---
 

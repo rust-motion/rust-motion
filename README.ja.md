@@ -151,7 +151,7 @@ rust_motion.render_script("hello.rhai", "output.mp4",
 ## エージェント向けの機能
 
 ```bash
-rust-motion skill install                 # コーディングエージェントに作業手順を教えます
+rust-motion skill install                 # (プレビュー) コーディングエージェントに作業手順を教えます
 rust-motion validate --script video.rhai  # レンダリング前にエラーを見つけます
 rust-motion --json doctor                 # 機械可読な出力
 ```
@@ -230,9 +230,9 @@ Rust Motion は [SemVer 2.x](docs/specifications/stability.md) に従います�
 
 | 段階 | 対象 |
 |---|---|
-| **本番 (安定)** | `Scene` の型、`SceneEmitter` と時間コンテナ、プロジェクト形式、レンダラー API、`render`・`render-project`・`validate`・`inspect`・`doctor`・`probe`・`serve` コマンド、CPU レンダラー、`wgpu` GPU バックエンド、Python バインディング |
-| **プレビュー** | 3D: `rust-motion scene3d`、2 つのシーンドキュメント形式、パストレーサー。`rust-motion studio` と `rust-motion mcp` によるライブ編集 |
-| **実験的** | ブラウザワーカーのバックエンド、Remotion ブリッジと `migrate`、ネイティブ `metal` バックエンド、VEX ベクター IR、`rust-motion-mcp` サーバーの編集ツール |
+| **本番 (安定)** | `Scene` の型、`SceneEmitter` と時間コンテナ、プロジェクト形式、レンダラー API、`render`・`render-project`・`validate`・`validate-project`・`inspect`・`doctor`・`probe`・`serve`・`list-compositions` コマンド、CPU レンダラー、`wgpu` GPU バックエンド、Python バインディング |
+| **プレビュー** | 3D: `rust-motion scene3d`、2 つのシーンドキュメント形式、パストレーサー。`rust-motion studio` と `rust-motion mcp` によるライブ編集、`rust-motion font` と `rust-motion skill` |
+| **実験的** | ブラウザワーカーのバックエンド、Remotion ブリッジと `migrate`、`webcodecs-drift`、ネイティブ `metal` バックエンド、VEX ベクター IR、`rust-motion-mcp` サーバーの編集ツール |
 
 ---
 

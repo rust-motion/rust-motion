@@ -151,7 +151,7 @@ Output is H.264 MP4 with AAC audio, animated GIF, lossless RMLC, or PNG, JPEG an
 ## Built for agents
 
 ```bash
-rust-motion skill install                 # teaches your coding agent the workflow
+rust-motion skill install                 # (preview) teaches your coding agent the workflow
 rust-motion validate --script video.rhai  # finds errors before a render
 rust-motion --json doctor                 # machine-readable output
 ```
@@ -230,9 +230,9 @@ Rust Motion follows [SemVer 2.x](docs/specifications/stability.md).
 
 | Level | What it covers |
 |---|---|
-| **Production** | `Scene` types, `SceneEmitter` and the temporal containers, the project format, the renderer API, the commands `render`, `render-project`, `validate`, `inspect`, `doctor`, `probe` and `serve`, the CPU renderer, the `wgpu` GPU backend and the Python bindings |
-| **Preview** | 3D: `rust-motion scene3d`, both scene document formats and the path tracer; live editing with `rust-motion studio` and `rust-motion mcp` |
-| **Experimental** | The browser worker backend, the Remotion bridge and `migrate`, the native `metal` backend, the VEX vector IR, the editing tools of the `rust-motion-mcp` server |
+| **Production** | `Scene` types, `SceneEmitter` and the temporal containers, the project format, the renderer API, the commands `render`, `render-project`, `validate`, `validate-project`, `inspect`, `doctor`, `probe`, `serve` and `list-compositions`, the CPU renderer, the `wgpu` GPU backend and the Python bindings |
+| **Preview** | 3D: `rust-motion scene3d`, both scene document formats and the path tracer; live editing with `rust-motion studio` and `rust-motion mcp`; `rust-motion font` and `rust-motion skill` |
+| **Experimental** | The browser worker backend, the Remotion bridge and `migrate`, `webcodecs-drift`, the native `metal` backend, the VEX vector IR, the editing tools of the `rust-motion-mcp` server |
 
 ---
 

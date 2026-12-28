@@ -10,7 +10,7 @@ Throughout the `2.x` release series, Rust Motion guarantees semantic versioning 
 
 ## 2. API Surface Classification
 
-Rust Motion has three maturity levels, **Stable** (also called production), **Preview** and **Experimental**, next to **Internal Implementation Details** ([ADR 0015](../adr/0015-maturity-levels-and-3d-preview.md), [ADR 0016](../adr/0016-studio-and-mcp-maturity.md)).
+Rust Motion has three maturity levels, **Stable** (also called production), **Preview** and **Experimental**, next to **Internal Implementation Details** ([ADR 0015](../adr/0015-maturity-levels-and-3d-preview.md), [ADR 0016](../adr/0016-command-maturity-levels.md)).
 
 ### 2.1 Stable (production) Surfaces (Guaranteed throughout 2.x)
 
@@ -24,7 +24,7 @@ Changes to these surfaces will be strictly backward-compatible across minor and 
 | **Project Schema** | `rust-motion-project` | `Project`, `ProjectSettings`, `Track`, `Clip`, `Asset`, `NamedTimeEvent`, project file loading, editing, saving, and local asset resolution. |
 | **Renderer** | `rust-motion-renderer` | Headless render invocation, render options, frame progress callbacks, and cancellation signals. |
 | **GPU backend** | `rust-motion-rasterizer` (`gpu` feature), `rust-motion-cli` | `WgpuBackend` as a `RasterizerBackend`, its options and errors, `--backend gpu` and `--strict-gpu`. It matches the CPU reference within the conformance tolerances, not byte for byte ([ADR 0012](../adr/0012-the-wgpu-backend-is-supported.md)). |
-| **CLI** | `rust-motion-cli` (`rust-motion`) | Stable commands: `render`, `render-project`, `validate`, `inspect`, `doctor`, `probe`, `serve`. Stable JSON modes and exit codes. |
+| **CLI** | `rust-motion-cli` (`rust-motion`) | Stable commands: `render`, `render-project`, `validate`, `validate-project`, `inspect`, `doctor`, `probe`, `serve`, `list-compositions`. Stable JSON modes and exit codes. |
 | **Python Bindings** | `rust-motion` (PyPI) | Python module exports, composition contexts, project rendering functions, and CLI invocation. |
 
 ### 2.2 Preview Capabilities
@@ -39,6 +39,7 @@ formats and APIs may change in any minor release, and every such change is liste
   the edit operations, the built-in page and the Rust exports in `rust_motion_cli::studio`.
 - **`rust-motion mcp`** and its tools (`project_get`, `project_edit`, `project_undo`,
   `project_redo`, `project_save`, `preview_frame`).
+- **`rust-motion font`** (`build`, `convert`) and **`rust-motion skill`** (`show`, `install`).
 - **The path tracer crate `rust-motion-raytrace`**, including its GPU and MetalRT backends.
 - **The `scene3d_*` tools of the `rust-motion-mcp` server.**
 
@@ -60,6 +61,7 @@ Features marked experimental may evolve across minor releases based on community
   `asset_import`, `clip_insert`, `clip_trim`, `clip_split`, `color_grade_apply`,
   `subtitles_generate`, `preview_frame`, `render_composition`). `render_composition` is not
   implemented. The server is a separate program from `rust-motion mcp`.
+- **`rust-motion webcodecs-drift`**: measures timeline drift in frames from the browser worker.
 - **Experimental CLI flags**: Any argument prefixed or documented with `[EXPERIMENTAL]`.
 - **VEX vector IR (`rust-motion-vex`, `rust-motion vector ...`)**: Typed vector graphics and motion
   HIR, DSL/JSON front ends, compiler, frame evaluator and VEX v1 binary container. P0 exposes
