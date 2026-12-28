@@ -3,10 +3,6 @@
 </p>
 
 <p align="center">
-  <sub>この文書は <a href="README.md"><code>README.md</code></a> のコミット <a href="https://github.com/rust-motion/rust-motion/commit/bc5a64a0a5d620d85f985432aa8cd1bd3656c229"><code>bc5a64a</code></a> を基準に翻訳しました。内容に差異がある場合は英語の原文が優先されます。</sub>
-</p>
-
-<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg" />
     <img src="./assets/logo.svg" alt="Rust Motion" width="560" />
@@ -14,163 +10,79 @@
 </p>
 
 <p align="center">
-  <b>ブラウザ不要で決定論的に動作する、プログラマブルな動画エンジン。フレームを Rust、Rhai、Python、または WebAssembly で記述し、ネイティブのマルチスレッド・ラスタライザでレンダリングします。既存の Remotion プロジェクトは任意の委譲ブリッジで実行できます。</b>
+  <b>動画をコードで書き、ブラウザなしでレンダリングします。<br />
+  人とコーディングエージェントのための、Rust 製の決定論的な動画・グラフィックスエンジンです。</b>
 </p>
 
 <p align="center">
   <a href="https://github.com/rust-motion/rust-motion/actions/workflows/ci.yml"><img src="https://github.com/rust-motion/rust-motion/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="#ライセンス"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-4ec9b0?style=flat-square" alt="License" /></a>
-  <img src="https://img.shields.io/badge/version-2.0.0-6c63ff?style=flat-square" alt="Version 2.0.0" />
   <a href="docs/specifications/stability.md"><img src="https://img.shields.io/badge/API-SemVer%202.x-22c55e?style=flat-square" alt="SemVer 2.x" /></a>
 </p>
 
 <p align="center">
-  <img src="./assets/showcase.gif" alt="Rust Motion ショーケース: ロゴとタイトルがスプリングで登場し、コードカードが spring(frame, fps) をプロットする間、四角形がその値に追従し、下ではタイムラインの再生ヘッドが進みます" width="720" />
+  <img src="./assets/showcase.gif" alt="Rust Motion ショーケース: ロゴとタイトルがスプリングで現れ、コードカードが spring(frame, fps) をグラフに描くあいだ四角形がその値を追い、下ではタイムラインの再生ヘッドが動きます" width="720" />
   <br />
-  <sub>このバナーは単一の Rhai スクリプト <a href="./examples/showcase.rhai"><code>examples/showcase.rhai</code></a> を
-  1080p60(300 フレーム)でネイティブレンダリングしたものです。
-  <a href="./assets/showcase.mp4">MP4</a> ·
-  <a href="./scripts/make-showcase.sh">生成方法</a></sub>
+  <sub>1 つの Rhai スクリプト <a href="./examples/showcase.rhai"><code>examples/showcase.rhai</code></a>、1080p60 ·
+  <a href="./assets/showcase.mp4">MP4</a> · <a href="./scripts/make-showcase.sh">生成方法</a></sub>
 </p>
-
----
-
-## Rust Motion を選ぶ理由
-
-Rust Motion は、フレーム番号の関数を動画に変換します。Web ブラウザは動かしません。各フレームは型付きのシーングラフとして構築され、ネイティブにラスタライズされたあと、組み込みエンコーダでエンコードされます。H.264 MP4 の出力に外部プログラムは不要です。
-
-- **ブラウザ不要。** Chromium、Puppeteer、Electron は不要です。起動はプロセスの立ち上げだけで、レンダリングは単一のネイティブプロセスで完結します。
-- **決定論的。** CPU ラスタライザ(`tiny-skia`)がリファレンス実装です。順方向でも、逆順でも、ランダムな順序でレンダリングしても、同じフレームインデックスは常に同じピクセルを生成します。[Backend Capabilities](docs/architecture/backends.md) を参照してください。
-- **並列。** フレームを複数のスレッドで同時にラスタライズし、順序どおりにエンコードします。オプションで `wgpu` GPU バックエンドとハードウェアエンコーダ(VideoToolbox、NVENC)も利用できます。
-- **多様なフロントエンド、単一のエンジン。** Rust、Rhai スクリプト、Python、WebAssembly のいずれも、同じ `Scene` IR を生成します。既存の Remotion プロジェクトは任意の委譲ブリッジを使用します。
-- **充実した機能。** アニメーション(補間、スプリング、イージング)、トランジション、ノイズ、シェイプと SVG パス、テキストのフィットとレイアウト、キャプション(SRT/VTT/Whisper/ASS)、オーディオ DSP、チャート、カラーツールが、このワークスペース内の個別の crate として提供されます。
-- **エージェントに優しい CLI。** JSON 出力モード、安定した終了コード、メディアアセット用のサンドボックス、`validate` / `inspect` / `doctor` コマンドを備えています。[CLI & Agent Reference](docs/user-guide/cli.md) を参照してください。 `rust-motion skill install` を実行すると、コーディングエージェントが使い方を学びます。 [`rust-motion mcp`](docs/user-guide/cli.md#313-mcp) を使うと、エージェントが MCP でプロジェクトを編集する様子をブラウザで見られます。
-
-### Remotion との比較
-
-Rust Motion は Remotion の完全な代替ではありません。両者は異なるトレードオフを選んでいます。
-
-| | Remotion | Rust Motion |
-|---|---|---|
-| レンダリング | React が DOM をレンダリングし、ヘッドレス Chromium がフレームをキャプチャ | シーングラフをネイティブにラスタライズ(CPU、オプションで GPU) |
-| 描画できるもの | ブラウザが描けるものすべて: CSS 全般、SVG、Canvas、Web フォント、React ライブラリ | Scene IR がサポートするもの: シェイプ、パス、テキスト、画像、動画、レイヤー、フィルター、ブレンドモード、Flexbox/Grid レイアウト |
-| 制作方法 | TSX / React コンポーネント | Rust、Rhai、Python、または WebAssembly。既存の Remotion プロジェクトは任意の委譲ブリッジで実行 |
-| ランタイム規模 | Node + Chromium | ネイティブバイナリ 1 つ |
-| エコシステム | 大規模(Studio、Lambda、テンプレート、コミュニティ) | 若く小規模 |
-
-任意の Web コンテンツや React エコシステムが必要なら Remotion を選んでください。シーンを Rust Motion のシーングラフで表現でき、メモリ、起動時間、決定性、1 台のマシンで多数のレンダリングを実行することを重視するなら Rust Motion を選んでください。既存の Remotion プロジェクトは任意の [Remotion 互換ブリッジ](docs/user-guide/remotion-compat.md)でほぼそのまま実行でき、そのモードでのみ Node.js と Chromium を使用します。何を測定し、何を測定していないかは[ベンチマーク](#ベンチマーク)を参照してください。
-
----
-
-## ギャラリー
-
-### 現在の Rust Motion で制作した作品
 
 <p align="center">
-  <img src="./assets/luna-moth-collage.jpg" alt="扇形模様の空と花畑の間で、羽に目を持つオオミズアオが石のアーチの上に浮かぶコラージュ" width="480" />
+  <a href="#インストール">インストール</a> ·
+  <a href="#クイックスタート">クイックスタート</a> ·
+  <a href="#エージェント向けの機能">エージェント</a> ·
+  <a href="#gpu-レンダリング">GPU</a> ·
+  <a href="#3d-プレビュー">3D (プレビュー)</a> ·
+  <a href="#ステータス">ステータス</a> ·
+  <a href="#ドキュメント">ドキュメント</a>
 </p>
-
-WGSL シェーダーを含む 1 本の Rhai スクリプト [`examples/luna-moth-collage.rhai`](examples/luna-moth-collage.rhai) で描いており、画像ファイルは使いません。シェーダーは GPU でしか実行されないため、`--backend gpu` が必要です。このリポジトリをチェックアウトしたディレクトリで実行してください。
-
-```bash
-cargo run --release -p rust-motion-cli -- render \
-  --script examples/luna-moth-collage.rhai --backend gpu \
-  --width 1080 --height 1350 --fps 30 --duration 120 -o luna-moth.mp4
-```
-
-出力は 1080x1350、4 秒の動画で、上の画像はその最初のフレームを縮小したものです。
-
-### 3D パストレースアート
-
-6 枚すべてをエンジンが描画します。`hearts` はエンジン自身の CPU パストレーサー
-([`rust-motion-raytrace`](crates/raytrace)) が位置・回転・パスを持たない小さなバージョン 2 の
-JSON ドキュメント([`examples/3d/hearts.json`](examples/3d/hearts.json))から描画し、`quill` は
-組み込みの CPU プリセットです。`jelly`、`glass`、`flower cluster`、`toy creature` はプロトタイプから
-移植した GPU SDF パストレーサーのプリセットで、`--features gpu` で有効になります。上の画像は
-プロトタイプの描画で、同じ設定でエンジンがピクセル単位で再現します。画像、テクスチャ、メッシュ、
-フォントのファイルは使っていません。
-
-| ハート | クイリング | ゼリー |
-|---|---|---|
-| ![つやのある立体的なハートの列](assets/3d-art/hearts.jpg) | ![巻いた紙のコイルとリボン](assets/3d-art/quill.jpg) | ![さくらんぼをのせた虹色のゼリードーム](assets/3d-art/jelly.jpg) |
-| **ガラス** | **花の束** | **おもちゃの生き物** |
-| ![宙に浮かぶ透明なガラスの形状](assets/3d-art/glass.jpg) | ![つやのあるおもちゃの花とブロックの束](assets/3d-art/flower-cluster.jpg) | ![棒付きキャンディーを持つ小さなおもちゃの生き物](assets/3d-art/toy-creature.jpg) |
-
-```bash
-# CPU パストレーサー: プレビュー約 3 秒、スケッチ 1 秒未満、512 spp の最終出力は約 2 分
-cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json --tier preview -o hearts.png
-cargo run --release -p rust-motion-cli -- scene3d render --preset quill --tier preview -o quill.png
-cargo run --release -p rust-motion-cli -- scene3d explain examples/3d/hearts.json
-
-# GPU SDF プリセット(wgpu の Metal/Vulkan/DX12): プレビュー 1〜2 秒、最終出力は 1 分未満
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly --tier final --spp 1024 -o jelly.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset glass --tier final --spp 1024 -o glass.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset cluster --tier final --spp 512 -o cluster.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature --tier final --spp 512 -o creature.png
-```
-
-ドキュメントの語句、ティア、実測時間、現在の範囲(M1 ドキュメントと 6 種のプリセット作品、
-M2〜M10 のドキュメント語彙とタイムラインはまだ提案段階)は
-[3D パストレースレンダリング](docs/user-guide/scene3d-render.md)を参照してください。参考用の
-独立プロトタイプは [`examples/3d-art`](examples/3d-art) に残っています:
-[ハートとクイリング](examples/3d-art/hearts-quill/README.md)、
-[ゼリーとガラス](examples/3d-art/jelly-glass/README.md)、
-[花の束とおもちゃの生き物](examples/3d-art/toys/README.md)。
 
 ---
 
-## ステータス
+## 概要
 
-Rust Motion は [SemVer 2.x](docs/specifications/stability.md) に従います。
+Rust Motion は、フレーム番号の関数を動画に変換します。各フレームは型付きのシーングラフで、ネイティブにラスタライズし、組み込みエンコーダでエンコードします。Chromium、Node.js、外部のメディアプログラムは不要です。
 
-**安定(Stable):** `Scene` / `SceneNode` 型、`SceneEmitter` と時間コンテナ(`SceneSequence`、`SceneSeries`、`SceneLoop`、`SceneTransitionSeries`)、プロジェクトスキーマ、レンダラ API、CLI コマンド `render`、`render-project`、`validate`、`inspect`、`doctor`、`probe`、`serve`、`wgpu` GPU バックエンド(`--backend gpu`。CPU ラスタライザが引き続きリファレンスでありデフォルトです)、そして Python のバインディング。
-
-**実験的(Experimental)**(マイナーリリースで変更される可能性があります):
-- ブラウザワーカーバックエンド(`--backend browser`)、
-- 任意の Remotion 互換ブリッジ(`rust-motion remotion ...`): ユーザーのプロジェクトにインストールされた Remotion パッケージと Node.js に委譲します、
-- `rust-motion migrate`: Remotion の `.tsx` ファイル向けのヒューリスティックなスキャフォールダです。出力は忠実な移植ではなく、出発点として扱ってください。
+- **決定論的。** CPU ラスタライザがリファレンスです。順方向、逆順、ランダムな順序のいずれでレンダリングしても、同じフレームインデックスは同じピクセルになります。
+- **軽快に動作。** 1 つのネイティブプロセスでフレームを並列にラスタライズし、任意で [GPU バックエンド](#gpu-レンダリング)とハードウェアエンコーダを使います。
+- **1 つのエンジン、複数のフロントエンド。** Rhai スクリプト、Rust、Python、WebAssembly、JSON プロジェクトはすべて同じシーングラフを生成します。
+- **エージェントに優しい。** 機械可読な出力、安定した終了コード、MCP によるライブ編集、コーディングエージェントに使い方を教えるスキルを備えます。
+- **機能が揃っています。** スプリングとイージング、トランジション、図形と SVG パス、テキストレイアウト、字幕、音声ミキシング、チャート、ノイズ、色のツール。
 
 ---
 
 ## インストール
 
-外部のメディアツールは不要で、使用されません。H.264 動画(AAC 音声を含む)は組み込みコードでエンコードされ、H.264 および HEVC の MP4 ファイルも組み込みコードでデコードされます(progressive 8-bit 4:2:0 H.264; 制限事項は[コーデックとコンテナのサポート](docs/user-guide/media-support.md)を参照)。アニメーション GIF 出力(`--codec gif`、`.gif`)とロスレス RGBA8 の RMLC 出力(`--codec lossless`、`.rmlc`)も組み込まれています。外部プレーヤーは RMLC を読み込めません。形式は [RMLC v1 仕様](docs/specifications/rmlc-v1.md)に記載されています。VP9、AV1、ProRes の出力、WebM/MKV コンテナおよび macOS 以外での H.265 出力はサポートされていません。[コーデックとコンテナのサポート](docs/user-guide/media-support.md)を参照し、`rust-motion doctor` で環境を確認してください。
-
-### CLI
+> **最新リリースは 1.3.0 で、このページは 2.0.0 としてリリースされる `main` を説明しています。** 以下の機能をすべて使うには、ソースからビルドしてください: `cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`
 
 ```bash
-# Prebuilt binary (installs to ~/.local/bin; set RUST_MOTION_INSTALL_DIR to change)
+# ビルド済みバイナリ (~/.local/bin にインストール。RUST_MOTION_INSTALL_DIR で変更)
 curl -fsSL https://raw.githubusercontent.com/rust-motion/rust-motion/main/scripts/install.sh | bash
 
-# From crates.io
+# crates.io
 cargo install --locked rust-motion-cli
 
 # Homebrew (macOS, Linux x86-64)
 brew install rust-motion/tap/rust-motion
+
+# Python 3.10-3.13
+pip install rust-motion
 ```
 
-> **1.3.0 にはまだ含まれていません:** `--codec lossless`、`rust-motion remotion`、`rust-motion vector`、`rust-motion scene3d`、フォントのフォールバックリストは `main` にあり、次のリリースに含まれます。今すぐ使うにはソースからビルドしてください: `cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`。
-
-### ライブラリ
-
-```bash
-pip install rust-motion             # Python 3.10-3.13
-```
-
-Rust では、必要なワークスペース crate(例: `rust-motion-composition` と `rust-motion-rasterizer`)に依存してください。
+`rust-motion doctor` で GPU を含む環境を確認できます。Rust ライブラリとして使う場合は、必要なワークスペースの crate (例: `rust-motion-composition`、`rust-motion-rasterizer`) に依存してください。
 
 ---
 
 ## クイックスタート
 
-内蔵レジストリのコンポジションをレンダリングします。ほかのファイルは不要です。
+組み込みレジストリのコンポジションをレンダリングします。他のファイルは不要です。
 
 ```bash
 rust-motion render --composition HelloWorld --output video.mp4
 rust-motion list-compositions
 ```
 
-または、Rhai のサンプルと JSON props をダウンロードしてレンダリングします。
+または Rhai のサンプルと JSON の props をダウンロードしてレンダリングします。
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/rust-motion/rust-motion/main/examples/hello.rhai
@@ -182,17 +94,13 @@ rust-motion render \
   --width 1280 --height 720 --fps 30 --duration 90
 ```
 
-主なフラグ: `--codec`(`h264`、`h265`、`vp9`、`av1`、`prores`、`gif`、`lossless`、`png`、`jpeg`、`webp`)、`--crf`、`--preset`、`--hw-accel`(デフォルトは `auto`)、`--concurrency`、`--frame-start` / `--frame-end`、`--audio <PATH>`(複数指定可)、そしてメディアアセットを読み込めるディレクトリを制限する `--sandbox-root <DIR>`。完全なリファレンスは [docs/user-guide/cli.md](docs/user-guide/cli.md) にあります。手順に沿った解説は [Quickstart](docs/user-guide/quickstart.md) と [Hello World tutorial](docs/user-guide/hello-world.md) を参照してください。
+詳しい手順は [Quickstart](docs/user-guide/quickstart.md) と [Hello World チュートリアル](docs/user-guide/hello-world.md)、全オプションは [CLI リファレンス](docs/user-guide/cli.md)を参照してください。
 
 ---
 
-## 動画の作り方
+## 動画を書く
 
-以下はいずれも同じエンジンを対象としています。ワークフローに合うものを選んでください。
-
-### Rhai スクリプト — コンパイル不要のテンプレート
-
-素早い反復とテンプレート化のためのサンドボックス化されたスクリプトです。これは `examples/hello.rhai` です。
+スクリプトは、フレームを受け取ってシーンを返す関数です。次は `examples/hello.rhai` です。
 
 ```rhai
 fn render(ctx, props) {
@@ -219,237 +127,182 @@ fn render(ctx, props) {
 }
 ```
 
-自動フィットと折り返しに対応したテキストボックスも使えます。
-
-```rhai
-// x, y, width, height, text, font_size, min_font_size, max_lines, color, font_file, align
-output.text_box(80.0, 120.0, 960.0, 200.0, props.title, 56.0, 24.0, 2, "#ffffff", "assets/Inter-Bold.ttf", "left");
-```
-
-### Rust — 型安全なシーン
-
-`SceneEmitter` を実装して、1 フレームをシーンノードのリストとして記述します。
-
-```rust
-use rust_motion_animation::interpolate::{interpolate, ExtrapolateType, InterpolateOptions};
-use rust_motion_animation::spring::{spring, SpringConfig};
-use rust_motion_composition::{CompositionError, SceneEmitter, SceneFrameContext};
-use rust_motion_rasterizer::{Color, Scene, SceneNode};
-use serde_json::Value;
-
-pub struct IntroCard;
-
-impl SceneEmitter for IntroCard {
-    fn emit(
-        &self,
-        ctx: SceneFrameContext,
-        _props: &Value,
-        scene: &mut Scene,
-    ) -> Result<(), CompositionError> {
-        let opacity = interpolate(
-            ctx.frame as f64,
-            &[0.0, 30.0],
-            &[0.0, 1.0],
-            InterpolateOptions {
-                extrapolate_right: ExtrapolateType::Clamp,
-                ..Default::default()
-            },
-        ) as f32;
-        let scale = spring(ctx.frame, ctx.composition.fps, SpringConfig::default()) as f32;
-
-        scene.push(SceneNode::Rect {
-            x: 100.0,
-            y: 100.0,
-            w: 400.0 * scale,
-            h: 200.0 * scale,
-            fill: Color::rgba(255, 230, 0, (opacity * 255.0) as u8),
-            stroke: None,
-            stroke_width: 0.0,
-            corner_radius: 16.0,
-        });
-        Ok(())
-    }
-}
-```
-
-`SceneSequence`、`SceneSeries`、`SceneLoop`、`SceneTransitionSeries` で emitter を時間軸上に組み立て、Taffy ベースの `LayoutBox`(Flexbox と Grid)で子要素をレイアウトします。
-
-### Remotion プロジェクト — 任意の委譲ブリッジ
-
-既存の Remotion プロジェクトは、任意の `rust-motion remotion` コマンドでほぼ変更せずにレンダリングできます。プロジェクトにインストールされた公式 Remotion パッケージ(`@remotion/bundler`、`@remotion/renderer`)が Node.js と Chromium を使ってバンドルとレンダリングを行うため、React DOM、CSS、`staticFile`、`delayRender`、トランジション、canvas/WebGL は Remotion 本来の動作に従います。
-
-```bash
-rust-motion remotion compositions src/index.ts
-rust-motion remotion render src/index.ts --composition HelloWorld --output out/video.mp4
-rust-motion remotion still src/index.ts --composition HelloWorld --output out/thumb.png --frame 30
-```
-
-この経路は任意であり、Node.js 18 以上、Remotion 4.x パッケージ、Remotion のブラウザ前提条件が必要です。Remotion のライセンスはユーザーのプロジェクトの責任です。ネイティブな Rust/Rhai/Python レンダラが既定で、Node.js や Chromium を起動しません。オプション、JSON 出力、終了コード、制限事項は [Remotion 互換ブリッジ](docs/user-guide/remotion-compat.md)を参照してください。
-
-既存の Remotion コンポーネントからネイティブ移植の雛形を作るには(実験的):
-
-```bash
-rust-motion migrate Intro.tsx --target rust --output src/intro.rs   # or: rhai, python
-```
-
-[Remotion Migration Guide](docs/user-guide/migration-1.0.md) と [compatibility matrix](docs/specifications/compatibility-matrix.md) を参照してください。
-
-### Python
+| フロントエンド | 用途 | ガイド |
+|---|---|---|
+| Rhai | コンパイル不要のサンドボックス化されたテンプレート | [スクリプトリファレンス](docs/user-guide/rhai.md) |
+| Rust | 型安全なコンポジション、シーケンス、Flexbox・Grid レイアウト | [Hello World](docs/user-guide/hello-world.md) |
+| Python | Python プログラムやノートブックからのレンダリング | [Python ガイド](docs/user-guide/python.md) |
+| JSON プロジェクト | ツールが編集できるトラックとクリップのタイムライン | [プロジェクト形式](docs/specifications/project-format.md) |
+| WebAssembly | ブラウザ内のプレーヤーとスクラバー | [`rust-motion-wasm`](crates/wasm/README.md) |
 
 ```python
 import rust_motion
 
-# Render a registered composition
-rust_motion.render("HelloWorld", "clip.mp4", props={"title": "Hello"},
-                   width=1920, height=1080, fps=30.0, duration=90)
-
-# Render a Rhai script
 rust_motion.render_script("hello.rhai", "output.mp4",
                           props={"title": "Hello", "subtitle": "From Python",
                                  "background": "#0f172a", "accent": "#6c63ff55"},
-                          width=3840, height=2160, fps=60.0, duration=180,
-                          hw_accel="auto")
-
-# Still frame
-rust_motion.render_still("HelloWorld", frame=30, output="thumbnail.png")
+                          width=1920, height=1080, fps=30.0, duration=90)
 ```
 
-このモジュールは、`interpolate`、`spring`、`parse_srt` / `parse_vtt` / `parse_whisper`、`get_video_metadata`、`get_audio_spectrum` などのヘルパーも公開しています。[Python Guide](docs/user-guide/python.md) を参照してください。
-
-### WebAssembly — ブラウザ内プレーヤー
-
-`rust-motion-wasm` は、エンジンの数値計算とキャンバスプレーヤーを `wasm32-unknown-unknown` にコンパイルし、ブラウザでのタイムライン・スクラビングを可能にします。
-
-```html
-<canvas id="video-canvas"></canvas>
-<input type="range" id="scrubber" min="0" max="149" value="0">
-
-<script type="module">
-  import init, { WasmPlayer } from './pkg/rust_motion_wasm.js';
-  await init();
-
-  // canvas id, width, height, fps, duration in frames
-  const player = new WasmPlayer('video-canvas', 1280, 720, 30.0, 150);
-  document.getElementById('scrubber').addEventListener('input', (e) => {
-    player.seek(Number(e.target.value));
-  });
-
-  function loop(timestamp) {
-    if (player.is_playing()) player.tick(timestamp);
-    requestAnimationFrame(loop);
-  }
-  requestAnimationFrame(loop);
-  player.play();
-</script>
-```
-
-`WasmPlayer` API の全体は [`crates/wasm/README.md`](crates/wasm/README.md) を参照してください。
+出力は H.264 MP4 (AAC 音声)、アニメーション GIF、可逆の RMLC、PNG・JPEG・WebP の静止画です。入力には H.264 と HEVC の MP4 を使えます。正確な制限は[コーデックとコンテナの対応](docs/user-guide/media-support.md)を参照してください。
 
 ---
 
-## アーキテクチャ
+## エージェント向けの機能
+
+```bash
+rust-motion skill install                 # コーディングエージェントに作業手順を教えます
+rust-motion validate --script video.rhai  # レンダリング前にエラーを見つけます
+rust-motion --json doctor                 # どのコマンドでも機械可読な出力
+```
+
+- **MCP によるライブ編集。** `rust-motion mcp --project video.rust_motion.json` を使うと、エージェントがプロジェクトを編集する様子をブラウザで見ながら、同時に自分でも編集できます。Claude Code では `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`。[MCP ガイド](docs/user-guide/cli.md#313-mcp)を参照してください。
+- **スタジオ。** `rust-motion studio --project video.rust_motion.json` は、エージェントなしで同じエディタを HTTP と WebSocket で提供します。
+- **予測しやすい。** [安定した終了コード](docs/user-guide/cli.md#1-exit-code-contract)、警告を含む JSON の結果、スクリプトが読めるファイルを制限するサンドボックス (`--sandbox-root`)。
+
+---
+
+## GPU レンダリング
+
+`wgpu` バックエンドは**本番利用可能**です。Metal、Vulkan、Direct3D 12 で動作し、CLI に標準で組み込まれ、2.x の安定性ポリシーの対象です。
+
+```bash
+rust-motion render --composition HelloWorld --backend gpu -o video.mp4   # または auto
+```
+
+| `--backend` | 動作 |
+|---|---|
+| `native` (既定) | CPU のリファレンスレンダラー |
+| `auto` | ハードウェアアダプタが動けば GPU、そうでなければ CPU を使い、理由を示します |
+| `gpu` | GPU を使います。アダプタがない場合は別のレンダラーに黙って切り替えず、失敗します |
+
+使う前に知っておくこと:
+
+- GPU の出力は [conformance の許容誤差](docs/architecture/backends.md)内で CPU リファレンスと一致しますが、バイト単位で同一ではありません。
+- GPU 経路が実装していない内容は CPU で描画し、結果にその数を記録します。`--strict-gpu` を指定するとエラーになります。
+- Apple Silicon と NVIDIA のハードウェアで検証済みです。AMD と Intel の GPU は未検証です。
+- 単純なシーンでは GPU が自動的に速いわけではありません。`--profile` か [GPU ベンチマーク](docs/performance/benchmarks.md#gpu-benchmark)で比較してください。
+
+`shader()` ノードは自分で書いた WGSL を実行します。これは GPU でのみ可能です。
+
+<p align="center">
+  <img src="./assets/luna-moth-collage.jpg" alt="目玉模様の翅を持つオオミズアオが石のアーチの上にいる、波形の空と花畑のあいだのコラージュ" width="360" />
+  <br />
+  <sub><a href="examples/luna-moth-collage.rhai"><code>examples/luna-moth-collage.rhai</code></a>: WGSL シェーダーを含むスクリプト 1 つ、画像ファイルなし</sub>
+</p>
+
+---
+
+## 3D (プレビュー)
+
+3D は**プレビュー**です。CLI に含まれ文書もありますが、コマンド、ドキュメント形式、API はどのマイナーリリースでも変わる可能性があります。
+
+| ![光沢のある膨らんだハートの列](assets/3d-art/hearts.jpg) | ![丸めた紙のコイルとリボン](assets/3d-art/quill.jpg) | ![さくらんぼを載せた虹色のゼリードーム](assets/3d-art/jelly.jpg) |
+|---|---|---|
+| ![浮かぶ透明なガラスの形](assets/3d-art/glass.jpg) | ![光沢のあるおもちゃの花とブロックの束](assets/3d-art/flower-cluster.jpg) | ![棒付きキャンディを持つ小さなおもちゃの生き物](assets/3d-art/toy-creature.jpg) |
+
+これらの絵の中身はすべてコードから生成しています。モデル、テクスチャ、画像、フォントのファイルは使っていません。
+
+シーンドキュメントには、何が写るかと部品どうしの関係 (「カップはテーブルの上にある」) を書きます。位置とカメラはエンジンが決めます。ドキュメントの `version` がレンダラーを選びます。
+
+| | Version 1: シーンドキュメント | Version 2: パストレース用ドキュメント |
+|---|---|---|
+| レンダラー | 高速な CPU ラスタライザ | CPU パストレーサー (リファレンス)、GPU と MetalRT のバックエンド |
+| 出力 | PNG | PNG、フレームシーケンス、MP4 |
+| ライブプレビュー | `rust-motion studio --project scene.json` | |
+| ガイド | [シーンドキュメント](docs/user-guide/scene3d-documents.md) | [パストレースレンダリング](docs/user-guide/scene3d-render.md) |
+
+```bash
+# このリポジトリをチェックアウトした場所で
+rust-motion scene3d render examples/scene3d/cup-table-lamp.json -o cup.png
+rust-motion scene3d render examples/3d/hearts.json --tier preview -o hearts.png
+rust-motion scene3d render --preset jelly --tier final -o jelly.png
+rust-motion scene3d inspect examples/3d/hearts.json   # 露出、構図、ピントを数値で
+```
+
+コンポジションでは、`Scene3D` ビューポートが glTF モデルを含む 3D メッシュを 2D フレームの中に描きます。安定版のシーン型の一部で、CPU と GPU の両方のバックエンドが描画します。[3D シーンレンダリング](docs/user-guide/scene3d-rendering.md)を参照してください。
+
+---
+
+## ステータス
+
+Rust Motion は [SemVer 2.x](docs/specifications/stability.md) に従います。
+
+| 段階 | 対象 |
+|---|---|
+| **本番 (安定)** | `Scene` の型、`SceneEmitter` と時間コンテナ、プロジェクト形式、レンダラー API、`render`・`render-project`・`validate`・`inspect`・`doctor`・`probe`・`serve` コマンド、CPU レンダラー、`wgpu` GPU バックエンド、Python バインディング |
+| **プレビュー** | 3D: `rust-motion scene3d`、2 つのシーンドキュメント形式、パストレーサー、3D スタジオ表示 |
+| **実験的** | ブラウザワーカーのバックエンド、Remotion ブリッジと `migrate`、ネイティブ `metal` バックエンド、VEX ベクター IR |
+
+---
+
+## 仕組み
 
 ```text
- ┌────────────────────────────────────────────────────────────────────────┐
- │                      Compositions & entry points                       │
- │   Rust │ Rhai │ Python │ WebAssembly │ Project (JSON)                   │
- └───────────────────────────────────┬────────────────────────────────────┘
-                                     │ evaluate frame N
-                                     ▼
- ┌────────────────────────────────────────────────────────────────────────┐
- │                   Deterministic scene graph (Scene IR)                 │
- │      Rect, Circle, Path, Text, Image, Video, Layer, Filter, Blend      │
- └───────────────────────────────────┬────────────────────────────────────┘
-                  ┌──────────────────┴──────────────────┐
-                  ▼                                     ▼
-     ┌─────────────────────────┐           ┌─────────────────────────┐
-     │ CPU rasterizer          │           │ GPU rasterizer          │
-     │ tiny-skia + Rayon       │           │ wgpu                    │
-     │ (reference output)      │           │                         │
-     └────────────┬────────────┘           └────────────┬────────────┘
-                  └──────────────────┬──────────────────┘
-                                     ▼  ordered frames
- ┌────────────────────────────────────────────────────────────────────────┐
- │ Encoder: built-in pure-Rust H.264 + MP4 (VideoToolbox H.264/HEVC on    │
- │ macOS), animated GIF (.gif) and RMLC lossless (.rmlc)                  │
- │ Stills: PNG, JPEG, WebP                                                │
- └────────────────────────────────────────────────────────────────────────┘
+ Rust · Rhai · Python · WebAssembly · JSON project
+                       │  evaluate frame N
+                       ▼
+          Deterministic scene graph (Scene IR)
+              ┌────────┴────────┐
+              ▼                 ▼
+      CPU rasterizer       GPU rasterizer
+      tiny-skia + Rayon    wgpu
+      (reference)          (production)
+              └────────┬────────┘
+                       ▼  ordered frames
+   Built-in H.264 + MP4 · GIF · RMLC · PNG / JPEG / WebP
 ```
 
+### Rust Motion と Remotion
+
+Rust Motion は Remotion の完全な代替ではありません。両者は異なる選択をしています。
+
+| | Remotion | Rust Motion |
+|---|---|---|
+| レンダリング | ヘッドレス Chromium が React DOM をキャプチャ | シーングラフをネイティブにラスタライズ |
+| 描けるもの | ブラウザが描けるものすべて | シーングラフが対応するもの |
+| 記述方法 | TSX | Rhai、Rust、Python、WebAssembly、JSON |
+| ランタイム | Node.js と Chromium | ネイティブバイナリ 1 つ |
+| エコシステム | 大きい | 若く小さい |
+
+任意の Web コンテンツや React のエコシステムが必要なら Remotion を選んでください。既存の Remotion プロジェクトは任意の[互換ブリッジ](docs/user-guide/remotion-compat.md) (`rust-motion remotion render src/index.ts --composition HelloWorld`) で実行できます。これは公式の Remotion レンダラーを使うため、Node.js と Chromium が必要で、Remotion のライセンスが適用されます。
+
 ---
 
-## ワークスペースの crate
+## ワークスペース
 
-ワークスペースには多数の crate がありますが、多くのユーザーが触れるのは次のものです。
-
-| パッケージ | 目的 |
+| パッケージ | 役割 |
 |---|---|
-| [`rust-motion-cli`](crates/cli) | `rust-motion` バイナリ: render、serve、validate、inspect、probe、doctor、migrate。Rhai ランタイム |
-| [`rust-motion-composition`](crates/composition) | `SceneEmitter`、シーケンス制御、タイムイベント、Taffy レイアウト、3D シーンヘルパー |
-| [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR、CPU(`tiny-skia`)および GPU(`wgpu`)ラスタライザ、フィルター、テキスト |
-| [`rust-motion-raytrace`](crates/raytrace) | CPU パストレーサー、GPU SDF プリセット、バージョン 2 の 3D シーンドキュメント |
-| [`rust-motion-typeface`](crates/typeface) | コードで描く内蔵書体: フォントファイルなしでラテン、ギリシャ、キリル文字、ハングルと記号を表示 |
-| [`rust-motion-animation`](crates/animation) | 補間、スプリング物理、イージング、カラートランジション |
-| [`rust-motion-transitions`](crates/transitions) | フェード、スライド、ワイプ、フリップ、アイリス、ズーム |
-| [`rust-motion-shapes`](crates/shapes) / [`paths`](crates/paths) | プロシージャルなシェイプ。SVG パスの解析、長さ、ダッシュ、モーフィング |
-| [`rust-motion-noise`](crates/noise) | Remotion 互換の simplex noise、fBm、turbulence |
-| [`rust-motion-captions`](crates/captions) | SRT / VTT / Whisper / ASS のパースとアニメーションキャプション |
-| [`rust-motion-media`](crates/media) | メディアのプローブ、サンプル抽出、オーディオ可視化 |
-| [`rust-motion-audio-dsp`](crates/audio-dsp) | オーディオエフェクトとダイナミクス |
-| [`rust-motion-charts`](crates/charts) | アニメーションする棒グラフ、折れ線グラフ、円グラフ |
-| [`rust-motion-renderer`](crates/renderer) | フレームから動画へのエンコード(ピュア Rust H.264)、静的サーバー |
-| [`rust-motion-h264enc`](crates/h264enc) / [`h264dec`](crates/h264dec) / [`hevc`](crates/hevc) | ピュア Rust の H.264 エンコーダ。H.264・HEVC デコーダ |
-| [`rust-motion-aacenc`](crates/aacenc) | MP4 音声用のピュア Rust AAC-LC エンコーダ |
-| [`rust-motion-project`](crates/project) | `.rust_motion.json` プロジェクトスキーマ([フォーマット](docs/specifications/project-format.md)) |
-| [`rust-motion-python`](crates/python) | Python SDK(PyO3) |
-| [`rust-motion-wasm`](crates/wasm) | WebAssembly ビルドとブラウザ内プレーヤー |
+| [`rust-motion-cli`](crates/cli) | `rust-motion` バイナリと Rhai ランタイム |
+| [`rust-motion-composition`](crates/composition) | `SceneEmitter`、シーケンス、時間イベント、レイアウト |
+| [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR、CPU・GPU ラスタライザ、フィルター、テキスト |
+| [`rust-motion-raytrace`](crates/raytrace) | パストレーサーと version 2 の 3D ドキュメント (プレビュー) |
+| [`rust-motion-renderer`](crates/renderer) | フレームパイプラインとエンコード |
+| [`rust-motion-animation`](crates/animation) | 補間、スプリング、イージング、色の遷移 |
+| [`rust-motion-typeface`](crates/typeface) | フォントファイルを使わず、コードで描く書体 |
+| [`rust-motion-python`](crates/python) / [`wasm`](crates/wasm) | Python と WebAssembly のフロントエンド |
 
-リポジトリには、コンピュータビジョンとカラー機能に使われる画像・色彩科学系の crate(`algo`、`color`、`cms`、`lensdb`、`psd`、`dng` など)も含まれています。
-
----
-
-## ベンチマーク
-
-各 crate にはマイクロベンチマーク(`cargo bench -p <crate> --bench micro`)があり、**Benchmark** ワークフローは変更前後の `gpu_profile` の時間を比較します。性能に関するメモは [`docs/performance/`](docs/performance/) に、以前の計測スクリプトは [`benchmarks/`](benchmarks/) にあります。ここに掲載していた Remotion との比較数値は、それを生成した FFmpeg ベースのスクリプトとともに削除しました。
-
----
+[その他の crate](crates) はコーデック、メディア、字幕、チャート、図形、色彩科学を担当します。すべての crate にマイクロベンチマークがあり、性能に関する主張は[このルール](docs/performance/benchmarks.md)に従います。
 
 ## 開発
 
 ```bash
-# Build and test the workspace (the Python crate needs a Python toolchain)
-cargo test --workspace --exclude rust-motion-python
-
-# Lint
-cargo clippy --workspace --all-targets
-
-# Optional Remotion bridge tests (Node.js)
-node --test crates/cli/tests/remotion_bridge.test.mjs
-
-# Verify version consistency before a release
-./scripts/verify-release.sh
+cargo xtask ci   # フォーマット、lint、テスト、依存関係の検査、ベンチマークのスモーク実行を CI と同じ内容で
 ```
 
----
+[CONTRIBUTING.md](CONTRIBUTING.md) と [AGENTS.md](AGENTS.md) を参照してください。
 
 ## ドキュメント
 
-- [Quickstart](docs/user-guide/quickstart.md) と [Hello World tutorial](docs/user-guide/hello-world.md)
-- [CLI & Agent Reference](docs/user-guide/cli.md) と [AI-first rendering](docs/specifications/ai-first-rendering.md)
-- [Python Guide](docs/user-guide/python.md)
-- [Remotion Migration Guide](docs/user-guide/migration-1.0.md) と [compatibility matrix](docs/specifications/compatibility-matrix.md)
-- [Backend Capabilities](docs/architecture/backends.md) と [hybrid rendering](docs/architecture/hybrid-rendering.md)
-- [Project Format](docs/specifications/project-format.md) と [time events](docs/user-guide/time-events.md)
-- [API Stability](docs/specifications/stability.md)、[Security](docs/architecture/security.md)、[Release Runbook](docs/development/release-runbook.md)
-- [Changelog](CHANGELOG.md)
-
----
+- [ドキュメント索引](docs/README.md)
+- [CLI・エージェントリファレンス](docs/user-guide/cli.md)、[AI-first レンダリング](docs/specifications/ai-first-rendering.md)
+- [バックエンド](docs/architecture/backends.md)、[ハイブリッドレンダリング](docs/architecture/hybrid-rendering.md)、[セキュリティ](docs/architecture/security.md)
+- [API の安定性](docs/specifications/stability.md)、[Remotion からの移行](docs/user-guide/migration-1.0.md)、[互換性マトリクス](docs/specifications/compatibility-matrix.md)
+- [変更履歴](CHANGELOG.md)
 
 ## ライセンス
 
-以下のいずれかのライセンスで提供されます。
+次のいずれかを選んで利用できます。
 
 - Apache License, Version 2.0 ([LICENSE](LICENSE) または http://www.apache.org/licenses/LICENSE-2.0)
 - MIT license ([LICENSE-MIT](LICENSE-MIT) または http://opensource.org/licenses/MIT)
-
-どちらを選択するかは利用者の任意です。

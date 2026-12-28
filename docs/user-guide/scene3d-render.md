@@ -1,5 +1,8 @@
 # 3D path-traced rendering (`scene3d`)
 
+> **Preview.** Commands, document formats and APIs on this page may change in any minor release
+> ([stability policy](../specifications/stability.md#22-preview-capabilities)).
+
 Rust Motion renders 3D in two paths inside the `rust-motion-raytrace` crate:
 
 - **CPU reference path tracer** — `hearts` and `quill` artworks and version 2 scene documents
