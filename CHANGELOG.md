@@ -5,6 +5,7 @@
 ### Breaking changes
 
 - **3D viewports use physically based shading**: `Scene3D` content looks different. The CPU reference renderer resolves visibility with a depth buffer and 4× MSAA instead of drawing whole faces from back to front, shades every pixel with a GGX metallic/roughness model plus emissive light instead of one flat colour per face, clips faces at the near plane instead of dropping them, and draws shadows for lights with `casts_shadows`. Unlit materials cast no shadows, `MatCap` materials draw as a matte tint, wireframes are unlit, and a viewport no longer draws outside its rectangle. Planes, spheres, cylinders and tori have at most 1,024 segments in each direction. See [3D scene rendering](docs/user-guide/scene3d-rendering.md) and [ADR 0013](docs/adr/0013-scene3d-reference-rasterizer.md).
+- **`rust-motion validate-project` exits with 4 for a project that it rejects**, as the [exit code contract](docs/user-guide/cli.md#1-exit-code-contract) and `validate` do; it exited with 1. A script that compares with 1 has to compare with 4, or with anything but 0.
 
 ### Added
 

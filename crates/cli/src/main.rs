@@ -489,12 +489,19 @@ async fn run_main() -> anyhow::Result<()> {
             );
         }
         Commands::ValidateProject { input } => {
-            let project = rust_motion_project::Project::load(input)
-                .map_err(|error| anyhow::anyhow!("Project validation failed: {error}"))?;
-            if let Some(parent) = input.parent() {
-                project.validate_asset_files(parent)?;
+            let checked = rust_motion_project::Project::load(input).and_then(|project| {
+                if let Some(parent) = input.parent() {
+                    project.validate_asset_files(parent)?;
+                }
+                Ok(project)
+            });
+            match checked {
+                Ok(project) => println!("{}", serde_json::to_string_pretty(&project)?),
+                Err(error) => {
+                    eprintln!("Error: Project validation failed: {error}");
+                    std::process::exit(EXIT_VALIDATION_ERROR);
+                }
             }
-            println!("{}", serde_json::to_string_pretty(&project)?);
         }
         Commands::RenderProject {
             input,
