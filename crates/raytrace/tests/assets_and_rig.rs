@@ -1085,6 +1085,7 @@ fn gpu_bvh_rejects_material_graph_scenes_explicitly() {
     let asset = load_gltf_json(&json).expect("loads");
     let scene = asset.build_scene(None, 0.0).expect("builds");
     assert!(scene.has_material_graphs());
+    assert!(!scene.has_unsupported_gpu_materials());
     let Ok(session) = GpuBvhSession::new(AccelBackend::GpuBvh) else {
         return; // skip cleanly on headless CI without GPU adapter
     };
@@ -1108,5 +1109,5 @@ fn gpu_bvh_rejects_material_graph_scenes_explicitly() {
     };
     assert!(session
         .try_render_scene(&scene, &cam, &set, &grade, false)
-        .is_err());
+        .is_ok());
 }

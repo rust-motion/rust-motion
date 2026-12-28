@@ -9,7 +9,9 @@ use crate::anim_clip::{
     validate_keyframe_times, AnimationClip, ClipSample, Interpolation, KeyframeCurve,
     MorphWeightCurve, Quat, QuatCurve, TargetId, TransformTrack, TrsPose,
 };
-use crate::material_graph::{MaterialGraph, MaterialNode, TextureImage, WrapMode};
+use crate::material_graph::{
+    AlphaMode, ColorChannel, MaterialGraph, MaterialNode, TextureImage, WrapMode,
+};
 use crate::math::{v3, Affine, V3};
 use crate::render::Camera;
 use crate::rig::{
@@ -103,9 +105,14 @@ pub struct GltfMaterial {
     pub roughness: f32,
     pub emissive: V3,
     pub base_color_texture: Option<usize>,
+    pub metallic_roughness_texture: Option<usize>,
+    pub occlusion_texture: Option<usize>,
+    pub occlusion_strength: f32,
     pub normal_texture: Option<usize>,
     pub normal_scale: f32,
     pub emissive_texture: Option<usize>,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
     pub flat: Material,
     pub graph: MaterialGraph,
 }
@@ -266,6 +273,13 @@ fn default_one() -> f32 {
 }
 
 #[derive(Deserialize, Default)]
+struct RawOcclusionTextureInfo {
+    index: usize,
+    #[serde(default = "default_one")]
+    strength: f32,
+}
+
+#[derive(Deserialize, Default)]
 struct RawMaterial {
     #[serde(default)]
     name: Option<String>,
@@ -273,10 +287,18 @@ struct RawMaterial {
     pbr: Option<RawPbr>,
     #[serde(default, rename = "normalTexture")]
     normal_texture: Option<RawNormalTextureInfo>,
+    #[serde(default, rename = "occlusionTexture")]
+    occlusion_texture: Option<RawOcclusionTextureInfo>,
     #[serde(default, rename = "emissiveTexture")]
     emissive_texture: Option<RawTextureInfo>,
     #[serde(default, rename = "emissiveFactor")]
     emissive_factor: Option<[f32; 3]>,
+    #[serde(default, rename = "alphaMode")]
+    alpha_mode: Option<String>,
+    #[serde(default, rename = "alphaCutoff")]
+    alpha_cutoff: Option<f32>,
+    #[serde(default, rename = "doubleSided")]
+    double_sided: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -285,6 +307,8 @@ struct RawPbr {
     base_color_factor: Option<[f32; 4]>,
     #[serde(default, rename = "baseColorTexture")]
     base_color_texture: Option<RawTextureInfo>,
+    #[serde(default, rename = "metallicRoughnessTexture")]
+    metallic_roughness_texture: Option<RawTextureInfo>,
     #[serde(default, rename = "metallicFactor")]
     metallic_factor: Option<f32>,
     #[serde(default, rename = "roughnessFactor")]
@@ -354,6 +378,31 @@ struct RawAnimSampler {
 }
 
 #[derive(Deserialize)]
+struct RawAccessorSparse {
+    count: usize,
+    indices: RawAccessorSparseIndices,
+    values: RawAccessorSparseValues,
+}
+
+#[derive(Deserialize)]
+struct RawAccessorSparseIndices {
+    #[serde(rename = "bufferView")]
+    buffer_view: usize,
+    #[serde(default, rename = "byteOffset")]
+    byte_offset: usize,
+    #[serde(rename = "componentType")]
+    component_type: u32,
+}
+
+#[derive(Deserialize)]
+struct RawAccessorSparseValues {
+    #[serde(rename = "bufferView")]
+    buffer_view: usize,
+    #[serde(default, rename = "byteOffset")]
+    byte_offset: usize,
+}
+
+#[derive(Deserialize)]
 struct RawAccessor {
     #[serde(default, rename = "bufferView")]
     buffer_view: Option<usize>,
@@ -366,6 +415,8 @@ struct RawAccessor {
     count: usize,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    sparse: Option<RawAccessorSparse>,
 }
 
 #[derive(Deserialize)]
@@ -736,12 +787,24 @@ fn parse_raw_gltf(
         }
     }
 
-    // 2. Determine texture color spaces (sRGB for baseColor/emissive, linear for normal maps).
+    // 2. Determine texture color spaces (sRGB for baseColor/emissive, linear for data maps).
     let mut is_srgb_tex = vec![true; raw.textures.len()];
     for rm in &raw.materials {
         if let Some(nt) = &rm.normal_texture {
             if let Some(slot) = is_srgb_tex.get_mut(nt.index) {
                 *slot = false;
+            }
+        }
+        if let Some(ot) = &rm.occlusion_texture {
+            if let Some(slot) = is_srgb_tex.get_mut(ot.index) {
+                *slot = false;
+            }
+        }
+        if let Some(pbr) = &rm.pbr {
+            if let Some(mr) = &pbr.metallic_roughness_texture {
+                if let Some(slot) = is_srgb_tex.get_mut(mr.index) {
+                    *slot = false;
+                }
             }
         }
     }
@@ -849,6 +912,10 @@ fn parse_raw_gltf(
                 Some(&acc) => reader.read_vec2(acc)?,
                 None => Vec::new(),
             };
+            let uv1 = match rp.attributes.get("TEXCOORD_1") {
+                Some(&acc) => reader.read_vec2(acc)?,
+                None => Vec::new(),
+            };
             let tangent = match rp.attributes.get("TANGENT") {
                 Some(&acc) => reader.read_vec4(acc)?,
                 None => Vec::new(),
@@ -876,6 +943,11 @@ fn parse_raw_gltf(
                 },
                 uv: if uv.len() == vertex_count {
                     uv
+                } else {
+                    Vec::new()
+                },
+                uv1: if uv1.len() == vertex_count {
+                    uv1
                 } else {
                     Vec::new()
                 },
@@ -1193,12 +1265,26 @@ fn build_material(
     let bc_tex = pbr
         .and_then(|p| p.base_color_texture.as_ref())
         .map(|t| t.index);
+    let mr_tex = pbr
+        .and_then(|p| p.metallic_roughness_texture.as_ref())
+        .map(|t| t.index);
+    let occ_tex = rm.occlusion_texture.as_ref().map(|t| t.index);
+    let occ_strength = rm.occlusion_texture.as_ref().map_or(1.0, |t| t.strength);
     let nrm_tex = rm.normal_texture.as_ref().map(|t| t.index);
     let nrm_scale = rm.normal_texture.as_ref().map_or(1.0, |t| t.scale);
     let em_tex = rm.emissive_texture.as_ref().map(|t| t.index);
+    let alpha_mode = match rm.alpha_mode.as_deref() {
+        Some("MASK") => AlphaMode::Mask {
+            cutoff: rm.alpha_cutoff.unwrap_or(0.5).clamp(0.0, 1.0),
+        },
+        Some("BLEND") => AlphaMode::Blend,
+        _ => AlphaMode::Opaque,
+    };
 
     for (label, opt) in [
         ("baseColorTexture", bc_tex),
+        ("metallicRoughnessTexture", mr_tex),
+        ("occlusionTexture", occ_tex),
         ("normalTexture", nrm_tex),
         ("emissiveTexture", em_tex),
     ] {
@@ -1227,8 +1313,22 @@ fn build_material(
         }
         None => factor_c,
     };
-    let n_r = graph.push(MaterialNode::ConstantFloat(roughness));
-    let n_m = graph.push(MaterialNode::ConstantFloat(metallic));
+    let n_r = match mr_tex {
+        Some(ti) => graph.push(MaterialNode::ChannelSelect {
+            texture: ti,
+            channel: ColorChannel::G,
+            uv: Some(uv),
+        }),
+        None => graph.push(MaterialNode::ConstantFloat(roughness)),
+    };
+    let n_m = match mr_tex {
+        Some(ti) => graph.push(MaterialNode::ChannelSelect {
+            texture: ti,
+            channel: ColorChannel::B,
+            uv: Some(uv),
+        }),
+        None => graph.push(MaterialNode::ConstantFloat(metallic)),
+    };
     let em_factor = graph.push(MaterialNode::ConstantColor(emissive));
     let n_e = match em_tex {
         Some(ti) => {
@@ -1283,9 +1383,14 @@ fn build_material(
         roughness,
         emissive,
         base_color_texture: bc_tex,
+        metallic_roughness_texture: mr_tex,
+        occlusion_texture: occ_tex,
+        occlusion_strength: occ_strength,
         normal_texture: nrm_tex,
         normal_scale: nrm_scale,
         emissive_texture: em_tex,
+        alpha_mode,
+        double_sided: rm.double_sided,
         flat,
         graph,
     })
@@ -1626,6 +1731,7 @@ impl GltfAsset {
                         pos,
                         nrm,
                         uv: prim.mesh.uv.clone(),
+                        uv1: prim.mesh.uv1.clone(),
                         tangent: Vec::new(),
                         tris: prim.mesh.tris.clone(),
                     };
@@ -1823,7 +1929,191 @@ impl<'a> AccessorReader<'a> {
         }
     }
 
+    fn resolve_buffer_slice(
+        &self,
+        bv_idx: usize,
+        byte_offset: usize,
+        count: usize,
+        elem_bytes: usize,
+        acc_index: usize,
+    ) -> Result<(&'a [u8], usize), GltfError> {
+        let bv = self
+            .buffer_views
+            .get(bv_idx)
+            .ok_or(GltfError::InvalidBufferView(bv_idx))?;
+        let buf = self
+            .buffers
+            .get(bv.buffer)
+            .ok_or(GltfError::MissingBuffer(bv.buffer))?;
+        let stride = bv.byte_stride.unwrap_or(elem_bytes);
+        if stride < elem_bytes {
+            return Err(GltfError::InvalidAccessor {
+                index: acc_index,
+                reason: "bufferView stride smaller than element".to_string(),
+            });
+        }
+        let start =
+            bv.byte_offset
+                .checked_add(byte_offset)
+                .ok_or_else(|| GltfError::InvalidAccessor {
+                    index: acc_index,
+                    reason: "offset overflow".to_string(),
+                })?;
+        let bv_end = bv
+            .byte_offset
+            .checked_add(bv.byte_length)
+            .ok_or(GltfError::InvalidBufferView(bv_idx))?;
+        if bv_end > buf.len() || start > bv_end {
+            return Err(GltfError::InvalidBufferView(bv_idx));
+        }
+        if count > 0 {
+            let needed = (count - 1)
+                .checked_mul(stride)
+                .and_then(|s| s.checked_add(elem_bytes))
+                .ok_or_else(|| GltfError::InvalidAccessor {
+                    index: acc_index,
+                    reason: "byte span overflow".to_string(),
+                })?;
+            if start.checked_add(needed).is_none_or(|end| end > bv_end) {
+                return Err(GltfError::InvalidAccessor {
+                    index: acc_index,
+                    reason: "accessor exceeds bufferView".to_string(),
+                });
+            }
+        }
+        Ok((&buf[start..bv_end], stride))
+    }
+
+    /// Reads an accessor's raw element bytes into a dense tightly-packed buffer when `sparse` is
+    /// present (supports both base+sparse overrides and zero-initialized sparse-only accessors).
+    fn materialize_sparse_f32s(
+        &self,
+        index: usize,
+        expected_components: usize,
+    ) -> Result<Vec<f32>, GltfError> {
+        let acc = self
+            .accessors
+            .get(index)
+            .ok_or_else(|| GltfError::InvalidAccessor {
+                index,
+                reason: "index out of range".to_string(),
+            })?;
+        if acc.count > MAX_ACCESSOR_COUNT {
+            return Err(GltfError::LimitExceeded("accessor count exceeds limit"));
+        }
+        let comps = match acc.kind.as_str() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            "MAT4" => 16,
+            other => {
+                return Err(GltfError::InvalidAccessor {
+                    index,
+                    reason: format!("unsupported type {other}"),
+                })
+            }
+        };
+        if comps != expected_components {
+            return Err(GltfError::InvalidAccessor {
+                index,
+                reason: format!("expected {expected_components} components, got {comps}"),
+            });
+        }
+        let comp_bytes = match acc.component_type {
+            COMP_I8 | COMP_U8 => 1,
+            COMP_I16 | COMP_U16 => 2,
+            COMP_U32 | COMP_F32 => 4,
+            other => {
+                return Err(GltfError::InvalidAccessor {
+                    index,
+                    reason: format!("unsupported componentType {other}"),
+                })
+            }
+        };
+        let elem_bytes = comps * comp_bytes;
+        let mut out = vec![0.0_f32; acc.count * comps];
+        if let Some(bv_idx) = acc.buffer_view {
+            let (data, stride) =
+                self.resolve_buffer_slice(bv_idx, acc.byte_offset, acc.count, elem_bytes, index)?;
+            for i in 0..acc.count {
+                let base = i * stride;
+                for c in 0..comps {
+                    out[i * comps + c] = Self::read_component_f32(
+                        &data[base + c * comp_bytes..],
+                        acc.component_type,
+                        acc.normalized,
+                    );
+                }
+            }
+        }
+        if let Some(sparse) = &acc.sparse {
+            if sparse.count > acc.count {
+                return Err(GltfError::InvalidAccessor {
+                    index,
+                    reason: "sparse count exceeds accessor count".to_string(),
+                });
+            }
+            let idx_bytes = match sparse.indices.component_type {
+                COMP_U8 => 1,
+                COMP_U16 => 2,
+                COMP_U32 => 4,
+                other => {
+                    return Err(GltfError::InvalidAccessor {
+                        index,
+                        reason: format!("unsupported sparse index componentType {other}"),
+                    })
+                }
+            };
+            let (idx_data, idx_stride) = self.resolve_buffer_slice(
+                sparse.indices.buffer_view,
+                sparse.indices.byte_offset,
+                sparse.count,
+                idx_bytes,
+                index,
+            )?;
+            let (val_data, val_stride) = self.resolve_buffer_slice(
+                sparse.values.buffer_view,
+                sparse.values.byte_offset,
+                sparse.count,
+                elem_bytes,
+                index,
+            )?;
+            for s in 0..sparse.count {
+                let ib = &idx_data[s * idx_stride..];
+                let dst_i = match sparse.indices.component_type {
+                    COMP_U8 => usize::from(ib[0]),
+                    COMP_U16 => usize::from(u16::from_le_bytes([ib[0], ib[1]])),
+                    COMP_U32 => u32::from_le_bytes([ib[0], ib[1], ib[2], ib[3]]) as usize,
+                    _ => unreachable!(),
+                };
+                if dst_i >= acc.count {
+                    return Err(GltfError::InvalidAccessor {
+                        index,
+                        reason: format!("sparse index {dst_i} out of range (count={})", acc.count),
+                    });
+                }
+                let vb = s * val_stride;
+                for c in 0..comps {
+                    out[dst_i * comps + c] = Self::read_component_f32(
+                        &val_data[vb + c * comp_bytes..],
+                        acc.component_type,
+                        acc.normalized,
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn read_scalars(&self, index: usize) -> Result<Vec<f32>, GltfError> {
+        if self
+            .accessors
+            .get(index)
+            .is_some_and(|a| a.sparse.is_some() || a.buffer_view.is_none())
+        {
+            return self.materialize_sparse_f32s(index, 1);
+        }
         let (data, count, stride, ct, norm, _) = self.slice_info(index, 1)?;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
@@ -1833,6 +2123,14 @@ impl<'a> AccessorReader<'a> {
     }
 
     fn read_vec2(&self, index: usize) -> Result<Vec<[f32; 2]>, GltfError> {
+        if self
+            .accessors
+            .get(index)
+            .is_some_and(|a| a.sparse.is_some() || a.buffer_view.is_none())
+        {
+            let flat = self.materialize_sparse_f32s(index, 2)?;
+            return Ok(flat.as_chunks::<2>().0.to_vec());
+        }
         let (data, count, stride, ct, norm, cb) = self.slice_info(index, 2)?;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
@@ -1846,6 +2144,19 @@ impl<'a> AccessorReader<'a> {
     }
 
     fn read_vec3(&self, index: usize) -> Result<Vec<V3>, GltfError> {
+        if self
+            .accessors
+            .get(index)
+            .is_some_and(|a| a.sparse.is_some() || a.buffer_view.is_none())
+        {
+            let flat = self.materialize_sparse_f32s(index, 3)?;
+            return Ok(flat
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[x, y, z]| v3(x, y, z))
+                .collect());
+        }
         let (data, count, stride, ct, norm, cb) = self.slice_info(index, 3)?;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
@@ -1860,6 +2171,14 @@ impl<'a> AccessorReader<'a> {
     }
 
     fn read_vec4(&self, index: usize) -> Result<Vec<[f32; 4]>, GltfError> {
+        if self
+            .accessors
+            .get(index)
+            .is_some_and(|a| a.sparse.is_some() || a.buffer_view.is_none())
+        {
+            let flat = self.materialize_sparse_f32s(index, 4)?;
+            return Ok(flat.as_chunks::<4>().0.to_vec());
+        }
         let (data, count, stride, ct, norm, cb) = self.slice_info(index, 4)?;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
