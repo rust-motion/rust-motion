@@ -19,6 +19,7 @@ after it is accepted; a later decision that changes it gets a new record that su
 | [0012](0012-the-wgpu-backend-is-supported.md) | The `wgpu` GPU backend is supported | Accepted |
 | [0013](0013-scene3d-reference-rasterizer.md) | Scene3D is defined by a shared draw list and a CPU reference rasterizer | Accepted |
 | [0014](0014-cpu-ray-tracer-is-the-3d-oracle.md) | The CPU path tracer defines 3D frames | Accepted |
+| [0015](0015-maturity-levels-and-3d-preview.md) | Maturity levels: stable, preview, experimental; 3D is a preview | Accepted |
 
 New records are numbered in order and use the sections of the existing ones: Context, Decision,
 Consequences.

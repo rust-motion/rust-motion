@@ -10,9 +10,9 @@ Throughout the `2.x` release series, Rust Motion guarantees semantic versioning 
 
 ## 2. API Surface Classification
 
-Rust Motion explicitly delineates between **Stable Public APIs**, **Experimental Capabilities**, and **Internal Implementation Details**.
+Rust Motion has three maturity levels, **Stable** (also called production), **Preview** and **Experimental**, next to **Internal Implementation Details** ([ADR 0015](../adr/0015-maturity-levels-and-3d-preview.md)).
 
-### 2.1 Stable Public Surfaces (Guaranteed throughout 2.x)
+### 2.1 Stable (production) Surfaces (Guaranteed throughout 2.x)
 
 Changes to these surfaces will be strictly backward-compatible across minor and patch releases (`2.x.y`):
 
@@ -27,7 +27,20 @@ Changes to these surfaces will be strictly backward-compatible across minor and 
 | **CLI** | `rust-motion-cli` (`rust-motion`) | Stable commands: `render`, `render-project`, `validate`, `inspect`, `doctor`, `probe`, `serve`. Stable JSON modes and exit codes. |
 | **Python Bindings** | `rust-motion` (PyPI) | Python module exports, composition contexts, project rendering functions, and CLI invocation. |
 
-### 2.2 Experimental Capabilities
+### 2.2 Preview Capabilities
+
+Preview features ship in the default CLI and are documented and tested. Their commands, document
+formats and APIs may change in any minor release, and every such change is listed in the
+[changelog](../../CHANGELOG.md).
+
+- **3D scene documents**: version 1 (`rust_motion_rasterizer::scene3d::document`) and version 2.
+- **`rust-motion scene3d`** (`check`, `explain`, `inspect`, `render`) and the studio scene mode.
+- **The path tracer crate `rust-motion-raytrace`**, including its GPU and MetalRT backends.
+- **The `scene3d_*` tools of the MCP server.**
+
+`SceneNode::Scene3D` is part of the stable `Scene` types and is not a preview.
+
+### 2.3 Experimental Capabilities
 
 Features marked experimental may evolve across minor releases based on community feedback. They require explicit flags or module access:
 
@@ -45,7 +58,7 @@ Features marked experimental may evolve across minor releases based on community
   into the native scene pipeline and the standalone format/SDK are later milestones. The name VEX
   is a working codename. See [the VEX v1 specification](vex-v1.md).
 
-### 2.3 Internal Implementation Details
+### 2.4 Internal Implementation Details
 
 The following are private and may change without notice:
 - Internal memory cache key schemas and internal layout representations.

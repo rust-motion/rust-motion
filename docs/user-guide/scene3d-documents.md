@@ -1,5 +1,8 @@
 # 3D scene documents
 
+> **Preview.** Commands, document formats and APIs on this page may change in any minor release
+> ([stability policy](../specifications/stability.md#22-preview-capabilities)).
+
 A scene document describes a 3D scene by what is in it and how objects relate. The engine works out
 the transforms and the camera, then reports facts about the result. An agent writes "the cup rests on
 the table" instead of computing coordinates and projections.

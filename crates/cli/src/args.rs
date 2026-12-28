@@ -388,7 +388,7 @@ pub enum Commands {
         command: VectorCommands,
     },
 
-    /// Work with 3D scene documents: check, explain, inspect and render them.
+    /// (Preview) Work with 3D scene documents: check, explain, inspect and render them.
     Scene3d {
         #[command(subcommand)]
         command: Box<Scene3dCommands>,

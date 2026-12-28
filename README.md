@@ -10,129 +10,50 @@
 </p>
 
 <p align="center">
-  <b>A deterministic, browser-free engine for programmatic video. Describe frames in Rust, Rhai, Python, or WebAssembly and render them with a native multi-threaded rasterizer; existing Remotion projects can run through an optional delegated bridge.</b>
+  <b>Write video as code and render it without a browser.<br />
+  A deterministic video and graphics engine in Rust, built for people and coding agents.</b>
 </p>
 
 <p align="center">
   <a href="https://github.com/rust-motion/rust-motion/actions/workflows/ci.yml"><img src="https://github.com/rust-motion/rust-motion/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-4ec9b0?style=flat-square" alt="License" /></a>
-  <img src="https://img.shields.io/badge/version-2.0.0-6c63ff?style=flat-square" alt="Version 2.0.0" />
   <a href="docs/specifications/stability.md"><img src="https://img.shields.io/badge/API-SemVer%202.x-22c55e?style=flat-square" alt="SemVer 2.x" /></a>
 </p>
 
 <p align="center">
   <img src="./assets/showcase.gif" alt="Rust Motion showcase: the logo and title spring in, a code card plots spring(frame, fps) while a square follows the value, and a timeline playhead runs underneath" width="720" />
   <br />
-  <sub>This banner is a single Rhai script, <a href="./examples/showcase.rhai"><code>examples/showcase.rhai</code></a>,
-  rendered natively at 1080p60 (300 frames).
-  <a href="./assets/showcase.mp4">MP4</a> ·
-  <a href="./scripts/make-showcase.sh">how it is generated</a></sub>
+  <sub>One Rhai script, <a href="./examples/showcase.rhai"><code>examples/showcase.rhai</code></a>, 1080p60 ·
+  <a href="./assets/showcase.mp4">MP4</a> · <a href="./scripts/make-showcase.sh">how it is generated</a></sub>
 </p>
-
----
-
-## Why Rust Motion
-
-Rust Motion turns a function of a frame number into video. It does not drive a web browser: each frame is built as a typed scene graph and rasterized natively, then encoded by a built-in encoder. H.264 MP4 output needs no external program.
-
-- **No browser.** No Chromium, Puppeteer, or Electron. Start-up is a process launch, and a render is a single native process.
-- **Deterministic.** The CPU rasterizer (`tiny-skia`) is the reference implementation: the same frame index always produces the same pixels, whether rendered sequentially, in reverse, or at random. See [Backend Capabilities](docs/architecture/backends.md).
-- **Parallel.** Frames are rasterized concurrently across threads and encoded in order. An optional `wgpu` GPU backend and hardware encoders (VideoToolbox, NVENC) are available.
-- **Many front ends, one engine.** Rust, Rhai scripts, Python and WebAssembly all produce the same `Scene` IR. Existing Remotion projects use an optional delegated bridge instead.
-- **Batteries included.** Animation (interpolation, springs, easing), transitions, noise, shapes and SVG paths, text fitting and layout, captions (SRT/VTT/Whisper/ASS), audio DSP, charts, and color tools are separate crates in this workspace.
-- **Agent-friendly CLI.** JSON output modes, stable exit codes, a sandbox for media assets, and `validate` / `inspect` / `doctor` commands. See [CLI & Agent Reference](docs/user-guide/cli.md). `rust-motion skill install` teaches your coding agent to use it. With [`rust-motion mcp`](docs/user-guide/cli.md#313-mcp), an agent edits a project over MCP while you watch it in the browser.
-
-### How it compares to Remotion
-
-Rust Motion is not a drop-in replacement for Remotion. The two make different trade-offs:
-
-| | Remotion | Rust Motion |
-|---|---|---|
-| Rendering | React renders DOM; headless Chromium captures frames | Scene graph rasterized natively (CPU, optional GPU) |
-| What you can draw | Anything a browser can: full CSS, SVG, Canvas, web fonts, React libraries | What the Scene IR supports: shapes, paths, text, images, video, layers, filters, blend modes, Flexbox/Grid layout |
-| Authoring | TSX / React components | Rust, Rhai, Python, or WebAssembly; existing Remotion projects can run through the optional delegated bridge |
-| Runtime footprint | Node + Chromium | One native binary |
-| Ecosystem | Large (Studio, Lambda, templates, community) | Young and small |
-
-Choose Remotion when you need arbitrary web content or the React ecosystem. Choose Rust Motion when scenes can be expressed in its scene graph and you care about memory, start-up time, determinism, or running many renders per machine. Existing Remotion projects can still run almost unchanged through the optional [Remotion compatibility bridge](docs/user-guide/remotion-compat.md), which delegates to the official Remotion renderer and requires Node.js and Chromium only in that mode. See [Benchmarks](#benchmarks) for what has and has not been measured.
-
----
-
-## Gallery
-
-### Made with Rust Motion today
 
 <p align="center">
-  <img src="./assets/luna-moth-collage.jpg" alt="Collage of a luna moth with eyes on its wings above a stone arch, between a scalloped sky and a flower meadow" width="480" />
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#built-for-agents">For agents</a> ·
+  <a href="#gpu-rendering">GPU</a> ·
+  <a href="#3d-preview">3D (preview)</a> ·
+  <a href="#status">Status</a> ·
+  <a href="#documentation">Docs</a>
 </p>
 
-One Rhai script, [`examples/luna-moth-collage.rhai`](examples/luna-moth-collage.rhai), with WGSL shaders and no image files. It needs `--backend gpu`, because shaders only run there. From a checkout of this repository:
+---
 
-```bash
-cargo run --release -p rust-motion-cli -- render \
-  --script examples/luna-moth-collage.rhai --backend gpu \
-  --width 1080 --height 1350 --fps 30 --duration 120 -o luna-moth.mp4
-```
+## What it is
 
-The result is a 4-second 1080x1350 video; the image above is its first frame, scaled down.
+Rust Motion turns a function of a frame number into video. Each frame is a typed scene graph that is rasterized natively and encoded by a built-in encoder: no Chromium, no Node.js, no external media program.
 
-### 3D path-traced art
-
-All six images are rendered by the engine. `hearts` runs on the CPU path tracer
-([`rust-motion-raytrace`](crates/raytrace)) from a small version 2 JSON document with no
-positions, rotations or paths ([`examples/3d/hearts.json`](examples/3d/hearts.json)); `quill` is a
-built-in CPU preset. `jelly`, `glass`, `flower cluster` and `toy creature` are GPU SDF path-tracer
-presets ported from the prototypes and enabled with `--features gpu`. The pictures above are
-those prototypes' renders; at identical settings the engine reproduces them pixel for pixel. No
-image, texture, mesh or font file is used.
-
-| Hearts | Quill | Jelly |
-|---|---|---|
-| ![Rows of glossy inflated hearts](assets/3d-art/hearts.jpg) | ![Coils and ribbons of rolled paper](assets/3d-art/quill.jpg) | ![An iridescent jelly dome with a cherry](assets/3d-art/jelly.jpg) |
-| **Glass** | **Flower cluster** | **Toy creature** |
-| ![Floating clear glass shapes](assets/3d-art/glass.jpg) | ![A cluster of glossy toy flowers and blocks](assets/3d-art/flower-cluster.jpg) | ![A small toy creature holding a lollipop](assets/3d-art/toy-creature.jpg) |
-
-```bash
-# CPU path tracer: preview about 3 seconds, sketch under 1 second, final 512 spp about 2 minutes
-cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json --tier preview -o hearts.png
-cargo run --release -p rust-motion-cli -- scene3d render --preset quill --tier preview -o quill.png
-cargo run --release -p rust-motion-cli -- scene3d explain examples/3d/hearts.json
-
-# GPU SDF presets (Metal/Vulkan/DX12 through wgpu): preview 1-2 seconds, final under a minute
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly --tier final --spp 1024 -o jelly.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset glass --tier final --spp 1024 -o glass.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset cluster --tier final --spp 512 -o cluster.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature --tier final --spp 512 -o creature.png
-```
-
-See [3D path-traced rendering](docs/user-guide/scene3d-render.md) for document words, tiers,
-measured timings and the current scope (M1 documents and the six preset artworks; the M2–M10
-document vocabulary and timeline are still proposed). The standalone prototype projects remain
-at [`examples/3d-art`](examples/3d-art) for reference:
-[hearts and quill](examples/3d-art/hearts-quill/README.md),
-[jelly and glass](examples/3d-art/jelly-glass/README.md),
-[flower cluster and toy creature](examples/3d-art/toys/README.md).
+- **Deterministic.** The CPU rasterizer is the reference. The same frame index gives the same pixels, whether frames are rendered in order, in reverse or at random.
+- **Fast to run.** One native process, frames rasterized in parallel, an optional [GPU backend](#gpu-rendering) and hardware encoders.
+- **One engine, several front ends.** Rhai scripts, Rust, Python, WebAssembly and JSON projects all produce the same scene graph.
+- **Agent-friendly.** Machine-readable output, stable exit codes, live editing over MCP and a skill that teaches a coding agent to use the tool.
+- **Batteries included.** Springs and easing, transitions, shapes and SVG paths, text layout, captions, audio mixing, charts, noise and color tools.
 
 ---
 
-## Status
+## Install
 
-Rust Motion follows [SemVer 2.x](docs/specifications/stability.md).
-
-**Stable:** `Scene` / `SceneNode` types, `SceneEmitter` and the temporal containers (`SceneSequence`, `SceneSeries`, `SceneLoop`, `SceneTransitionSeries`), the project schema, the renderer API, the CLI commands `render`, `render-project`, `validate`, `inspect`, `doctor`, `probe`, `serve`, the `wgpu` GPU backend (`--backend gpu`; the CPU rasterizer stays the reference and the default), and the Python bindings.
-
-**Experimental** (may change in minor releases):
-- the browser worker backend (`--backend browser`),
-- the optional Remotion compatibility bridge (`rust-motion remotion ...`), which delegates to Node.js and the Remotion packages installed in the user's project,
-- `rust-motion migrate`, a heuristic scaffolder for Remotion `.tsx` files — treat its output as a starting point, not a faithful port.
-
----
-
-## Installation
-
-No external media tool is needed or used. H.264 video (with AAC audio) is encoded by built-in code, and H.264 and HEVC MP4 files are decoded by built-in code (progressive 8-bit 4:2:0 H.264; see the limits in [Codec and container support](docs/user-guide/media-support.md)). Animated GIF output (`--codec gif`, `.gif`) and lossless RGBA8 RMLC output (`--codec lossless`, `.rmlc`) are also built in. External players cannot read RMLC; the format is documented in the [RMLC v1 specification](docs/specifications/rmlc-v1.md). VP9, AV1 and ProRes output, WebM/MKV containers and H.265 output outside macOS are not supported. See [Codec and container support](docs/user-guide/media-support.md). Run `rust-motion doctor` to check your setup.
-
-### CLI
+> **The latest release is 1.3.0, and this page describes `main`, which will be released as 2.0.0.** For everything below, build from source: `cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`
 
 ```bash
 # Prebuilt binary (installs to ~/.local/bin; set RUST_MOTION_INSTALL_DIR to change)
@@ -143,17 +64,12 @@ cargo install --locked rust-motion-cli
 
 # Homebrew (macOS, Linux x86-64)
 brew install rust-motion/tap/rust-motion
+
+# Python 3.10-3.13
+pip install rust-motion
 ```
 
-> **Not in 1.3.0 yet:** `--codec lossless`, `rust-motion remotion`, `rust-motion vector`, `rust-motion scene3d` and font fallback lists are on `main` and ship with the next release. To use them now, build from source: `cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`.
-
-### Libraries
-
-```bash
-pip install rust-motion             # Python 3.10-3.13
-```
-
-For Rust, depend on the workspace crates you need (for example `rust-motion-composition` and `rust-motion-rasterizer`).
+Run `rust-motion doctor` to check the machine, including its GPU. Rust libraries depend on the workspace crates they need, for example `rust-motion-composition` and `rust-motion-rasterizer`.
 
 ---
 
@@ -178,19 +94,13 @@ rust-motion render \
   --width 1280 --height 720 --fps 30 --duration 90
 ```
 
-Useful flags: `--codec` (`h264`, `h265`, `vp9`, `av1`, `prores`, `gif`, `lossless`, `png`, `jpeg`, `webp`), `--crf`, `--preset`, `--hw-accel` (`auto` by default), `--concurrency`, `--frame-start` / `--frame-end`, `--audio <PATH>` (repeatable), and `--sandbox-root <DIR>` to restrict which directories media assets can be read from. Full reference: [docs/user-guide/cli.md](docs/user-guide/cli.md). For a guided walkthrough see the [Quickstart](docs/user-guide/quickstart.md) and [Hello World tutorial](docs/user-guide/hello-world.md).
+See the [Quickstart guide](docs/user-guide/quickstart.md) and the [Hello World tutorial](docs/user-guide/hello-world.md) for a walkthrough, and the [CLI reference](docs/user-guide/cli.md) for every flag.
 
 ---
 
-## Authoring a video
+## Write a video
 
-All of these target the same engine. Pick the one that fits your workflow.
-
-### Rhai scripts — templates without compiling
-
-See the [Rhai script reference](docs/user-guide/rhai.md) for time units, text styling and fonts.
-
-Sandboxed scripts for fast iteration and templating. This is `examples/hello.rhai`:
+A script is a function of the frame that returns a scene. This is `examples/hello.rhai`:
 
 ```rhai
 fn render(ctx, props) {
@@ -217,231 +127,178 @@ fn render(ctx, props) {
 }
 ```
 
-Text boxes with automatic fitting and wrapping are also available:
-
-```rhai
-// x, y, width, height, text, font_size, min_font_size, max_lines, color, font_file, align
-output.text_box(80.0, 120.0, 960.0, 200.0, props.title, 56.0, 24.0, 2, "#ffffff", "assets/Inter-Bold.ttf", "left");
-```
-
-### Rust — type-safe scenes
-
-Implement `SceneEmitter` to describe one frame as a list of scene nodes:
-
-```rust
-use rust_motion_animation::interpolate::{interpolate, ExtrapolateType, InterpolateOptions};
-use rust_motion_animation::spring::{spring, SpringConfig};
-use rust_motion_composition::{CompositionError, SceneEmitter, SceneFrameContext};
-use rust_motion_rasterizer::{Color, Scene, SceneNode};
-use serde_json::Value;
-
-pub struct IntroCard;
-
-impl SceneEmitter for IntroCard {
-    fn emit(
-        &self,
-        ctx: SceneFrameContext,
-        _props: &Value,
-        scene: &mut Scene,
-    ) -> Result<(), CompositionError> {
-        let opacity = interpolate(
-            ctx.frame as f64,
-            &[0.0, 30.0],
-            &[0.0, 1.0],
-            InterpolateOptions {
-                extrapolate_right: ExtrapolateType::Clamp,
-                ..Default::default()
-            },
-        ) as f32;
-        let scale = spring(ctx.frame, ctx.composition.fps, SpringConfig::default()) as f32;
-
-        scene.push(SceneNode::Rect {
-            x: 100.0,
-            y: 100.0,
-            w: 400.0 * scale,
-            h: 200.0 * scale,
-            fill: Color::rgba(255, 230, 0, (opacity * 255.0) as u8),
-            stroke: None,
-            stroke_width: 0.0,
-            corner_radius: 16.0,
-        });
-        Ok(())
-    }
-}
-```
-
-Compose emitters in time with `SceneSequence`, `SceneSeries`, `SceneLoop`, and `SceneTransitionSeries`, and lay out children with the Taffy-based `LayoutBox` (Flexbox and Grid).
-
-### Remotion projects — optional delegated bridge
-
-Existing Remotion projects can be rendered almost unchanged through the optional `rust-motion remotion` commands. They bundle and render with the official Remotion packages (`@remotion/bundler` and `@remotion/renderer`) installed in your project, via Node.js and Chromium, so React DOM, CSS, `staticFile`, `delayRender`, transitions and canvas/WebGL follow Remotion's own behaviour.
-
-```bash
-rust-motion remotion compositions src/index.ts
-rust-motion remotion render src/index.ts --composition HelloWorld --output out/video.mp4
-rust-motion remotion still src/index.ts --composition HelloWorld --output out/thumb.png --frame 30
-```
-
-This path is optional and requires Node.js 18+, Remotion 4.x packages and Remotion's browser prerequisites; Remotion's licence is your project's responsibility. The native Rust/Rhai/Python renderer stays the default and never starts Node.js or Chromium. See the [Remotion compatibility bridge](docs/user-guide/remotion-compat.md) for options, JSON output, exit codes and limitations.
-
-To scaffold a native port from an existing Remotion component (experimental):
-
-```bash
-rust-motion migrate Intro.tsx --target rust --output src/intro.rs   # or: rhai, python
-```
-
-See the [Remotion Migration Guide](docs/user-guide/migration-1.0.md) and the [compatibility matrix](docs/specifications/compatibility-matrix.md).
-
-### Python
+| Front end | Use it for | Guide |
+|---|---|---|
+| Rhai | Templates without a compile step, sandboxed | [Script reference](docs/user-guide/rhai.md) |
+| Rust | Type-safe compositions, sequencing, Flexbox and Grid layout | [Hello World](docs/user-guide/hello-world.md) |
+| Python | Rendering from Python programs and notebooks | [Python guide](docs/user-guide/python.md) |
+| JSON project | A timeline of tracks and clips that tools can edit | [Project format](docs/specifications/project-format.md) |
+| WebAssembly | An in-browser player and scrubber | [`rust-motion-wasm`](crates/wasm/README.md) |
 
 ```python
 import rust_motion
 
-# Render a registered composition
-rust_motion.render("HelloWorld", "clip.mp4", props={"title": "Hello"},
-                   width=1920, height=1080, fps=30.0, duration=90)
-
-# Render a Rhai script
 rust_motion.render_script("hello.rhai", "output.mp4",
                           props={"title": "Hello", "subtitle": "From Python",
                                  "background": "#0f172a", "accent": "#6c63ff55"},
-                          width=3840, height=2160, fps=60.0, duration=180,
-                          hw_accel="auto")
-
-# Still frame
-rust_motion.render_still("HelloWorld", frame=30, output="thumbnail.png")
+                          width=1920, height=1080, fps=30.0, duration=90)
 ```
 
-The module also exposes helpers such as `interpolate`, `spring`, `parse_srt` / `parse_vtt` / `parse_whisper`, `get_video_metadata`, and `get_audio_spectrum`. See the [Python Guide](docs/user-guide/python.md).
-
-### WebAssembly — in-browser player
-
-`rust-motion-wasm` compiles the engine's math and a canvas player to `wasm32-unknown-unknown` for timeline scrubbing in the browser:
-
-```html
-<canvas id="video-canvas"></canvas>
-<input type="range" id="scrubber" min="0" max="149" value="0">
-
-<script type="module">
-  import init, { WasmPlayer } from './pkg/rust_motion_wasm.js';
-  await init();
-
-  // canvas id, width, height, fps, duration in frames
-  const player = new WasmPlayer('video-canvas', 1280, 720, 30.0, 150);
-  document.getElementById('scrubber').addEventListener('input', (e) => {
-    player.seek(Number(e.target.value));
-  });
-
-  function loop(timestamp) {
-    if (player.is_playing()) player.tick(timestamp);
-    requestAnimationFrame(loop);
-  }
-  requestAnimationFrame(loop);
-  player.play();
-</script>
-```
-
-See [`crates/wasm/README.md`](crates/wasm/README.md) for the full `WasmPlayer` API.
+Output is H.264 MP4 with AAC audio, animated GIF, lossless RMLC, or PNG, JPEG and WebP stills; H.264 and HEVC MP4 files can be used as input. See [codec and container support](docs/user-guide/media-support.md) for the exact limits.
 
 ---
 
-## Architecture
+## Built for agents
+
+```bash
+rust-motion skill install                 # teaches your coding agent the workflow
+rust-motion validate --script video.rhai  # finds errors before a render
+rust-motion --json doctor                 # machine-readable output
+```
+
+- **Live editing over MCP.** `rust-motion mcp --project video.rust_motion.json` lets an agent edit a project while you watch it in the browser, and edit it yourself at the same time. With Claude Code: `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`. See [the MCP guide](docs/user-guide/cli.md#313-mcp).
+- **Studio.** `rust-motion studio --project video.rust_motion.json` serves the same editor over HTTP and WebSocket, without an agent.
+- **Predictable.** [Stable exit codes](docs/user-guide/cli.md#1-exit-code-contract), JSON results with warnings, and a sandbox for the files a script may read (`--sandbox-root`).
+
+---
+
+## GPU rendering
+
+The `wgpu` backend is **production ready**. It runs on Metal, Vulkan and Direct3D 12, is built into the CLI by default, and is covered by the 2.x stability policy.
+
+```bash
+rust-motion render --composition HelloWorld --backend gpu -o video.mp4   # or: auto
+```
+
+| `--backend` | What it does |
+|---|---|
+| `native` (default) | The CPU reference renderer |
+| `auto` | The GPU if a hardware adapter works, otherwise the CPU, and says why |
+| `gpu` | The GPU; fails instead of silently using another renderer when there is no adapter |
+
+What to know before relying on it:
+
+- GPU output matches the CPU reference within the [conformance tolerances](docs/architecture/backends.md), not byte for byte.
+- Content the GPU path does not implement is drawn on the CPU and counted in the result; `--strict-gpu` makes that an error.
+- Verified on Apple Silicon and NVIDIA hardware. AMD and Intel GPUs are not verified.
+- The GPU is not always faster. On an Apple M4 Pro, from 1080p to 8K, it rendered 1.2 to 4.3 times as many frames per second as the CPU for vector, effect, noise and 3D scenes, while text-only and image-only scenes were faster on the CPU (rendering only, without encoding: [measurements](docs/performance/benchmarks.md#hardware-measurement-apple-m4-pro-2026-12-28)).
+
+`shader()` nodes run your WGSL, which only the GPU can do:
+
+<p align="center">
+  <img src="./assets/luna-moth-collage.jpg" alt="Collage of a luna moth with eyes on its wings above a stone arch, between a scalloped sky and a flower meadow" width="360" />
+  <br />
+  <sub><a href="examples/luna-moth-collage.rhai"><code>examples/luna-moth-collage.rhai</code></a>: one script with WGSL shaders, no image files</sub>
+</p>
+
+---
+
+## 3D (preview)
+
+3D is a **preview**: it ships in the CLI and is documented, but its commands, document formats and APIs may change in any minor release.
+
+| ![Rows of glossy inflated hearts](assets/3d-art/hearts.jpg) | ![Coils and ribbons of rolled paper](assets/3d-art/quill.jpg) | ![An iridescent jelly dome with a cherry](assets/3d-art/jelly.jpg) |
+|---|---|---|
+| ![Floating clear glass shapes](assets/3d-art/glass.jpg) | ![A cluster of glossy toy flowers and blocks](assets/3d-art/flower-cluster.jpg) | ![A small toy creature holding a lollipop](assets/3d-art/toy-creature.jpg) |
+
+Everything in these pictures is generated from code: no model, texture, image or font file.
+
+A scene document says what is in the picture and how the parts relate ("the cup rests on the table"); the engine works out positions and the camera. The document's `version` picks the renderer:
+
+| | Version 1: scene documents | Version 2: path-traced documents |
+|---|---|---|
+| Renderer | CPU rasterizer, fast | CPU path tracer (reference), GPU and MetalRT backends |
+| Output | PNG | PNG, frame sequences, MP4 |
+| Live preview | `rust-motion studio --project scene.json` | |
+| Guide | [Scene documents](docs/user-guide/scene3d-documents.md) | [Path-traced rendering](docs/user-guide/scene3d-render.md) |
+
+```bash
+# From a checkout of this repository
+rust-motion scene3d render examples/scene3d/cup-table-lamp.json -o cup.png
+rust-motion scene3d render examples/3d/hearts.json --tier preview -o hearts.png
+rust-motion scene3d render --preset jelly --tier final -o jelly.png
+rust-motion scene3d inspect examples/3d/hearts.json   # exposure, framing and focus as numbers
+```
+
+In a composition, the `Scene3D` viewport draws 3D geometry (primitives, extruded SVG paths, and meshes, including ones decoded from glTF) inside a 2D frame. It is part of the stable scene types and is drawn by both the CPU and the GPU backend: see [3D scene rendering](docs/user-guide/scene3d-rendering.md).
+
+---
+
+## Status
+
+Rust Motion follows [SemVer 2.x](docs/specifications/stability.md).
+
+| Level | What it covers |
+|---|---|
+| **Production** | `Scene` types, `SceneEmitter` and the temporal containers, the project format, the renderer API, the commands `render`, `render-project`, `validate`, `inspect`, `doctor`, `probe` and `serve`, the CPU renderer, the `wgpu` GPU backend and the Python bindings |
+| **Preview** | 3D: `rust-motion scene3d`, both scene document formats, the path tracer and the 3D studio view |
+| **Experimental** | The browser worker backend, the Remotion bridge and `migrate`, the native `metal` backend, the VEX vector IR |
+
+---
+
+## How it works
 
 ```text
- ┌────────────────────────────────────────────────────────────────────────┐
- │                      Compositions & entry points                       │
- │   Rust │ Rhai │ Python │ WebAssembly │ Project (JSON)                   │
- └───────────────────────────────────┬────────────────────────────────────┘
-                                     │ evaluate frame N
-                                     ▼
- ┌────────────────────────────────────────────────────────────────────────┐
- │                   Deterministic scene graph (Scene IR)                 │
- │      Rect, Circle, Path, Text, Image, Video, Layer, Filter, Blend      │
- └───────────────────────────────────┬────────────────────────────────────┘
-                  ┌──────────────────┴──────────────────┐
-                  ▼                                     ▼
-     ┌─────────────────────────┐           ┌─────────────────────────┐
-     │ CPU rasterizer          │           │ GPU rasterizer          │
-     │ tiny-skia + Rayon       │           │ wgpu                    │
-     │ (reference output)      │           │                         │
-     └────────────┬────────────┘           └────────────┬────────────┘
-                  └──────────────────┬──────────────────┘
-                                     ▼  ordered frames
- ┌────────────────────────────────────────────────────────────────────────┐
- │ Encoder: built-in pure-Rust H.264 + MP4 (VideoToolbox H.264/HEVC on    │
- │ macOS), animated GIF (.gif) and RMLC lossless (.rmlc)                  │
- │ Stills: PNG, JPEG, WebP                                                │
- └────────────────────────────────────────────────────────────────────────┘
+ Rust · Rhai · Python · WebAssembly · JSON project
+                       │  evaluate frame N
+                       ▼
+          Deterministic scene graph (Scene IR)
+              ┌────────┴────────┐
+              ▼                 ▼
+      CPU rasterizer       GPU rasterizer
+      tiny-skia + Rayon    wgpu
+      (reference)          (production)
+              └────────┬────────┘
+                       ▼  ordered frames
+   Built-in H.264 + MP4 · GIF · RMLC · PNG / JPEG / WebP
 ```
+
+### Rust Motion and Remotion
+
+Rust Motion is not a drop-in replacement for Remotion. The two make different trade-offs:
+
+| | Remotion | Rust Motion |
+|---|---|---|
+| Rendering | Headless Chromium captures a React DOM | A scene graph rasterized natively |
+| What you can draw | Anything a browser can | What the scene graph supports |
+| Authoring | TSX | Rhai, Rust, Python, WebAssembly, JSON |
+| Runtime | Node.js and Chromium | One native binary |
+| Ecosystem | Large | Young and small |
+
+Choose Remotion when you need arbitrary web content or the React ecosystem. Existing Remotion projects can run through the optional [compatibility bridge](docs/user-guide/remotion-compat.md) (`rust-motion remotion render src/index.ts --composition HelloWorld`), which uses the official Remotion renderer, needs Node.js and Chromium, and is subject to Remotion's licence.
 
 ---
 
-## Workspace crates
-
-The workspace has many crates; the ones most users touch are:
+## Workspace
 
 | Package | Purpose |
 |---|---|
-| [`rust-motion-cli`](crates/cli) | `rust-motion` binary: render, serve, validate, inspect, probe, doctor, migrate; Rhai runtime |
-| [`rust-motion-composition`](crates/composition) | `SceneEmitter`, sequencing, time events, Taffy layout, 3D scene helpers |
-| [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR, CPU (`tiny-skia`) and GPU (`wgpu`) rasterizers, filters, text |
-| [`rust-motion-raytrace`](crates/raytrace) | CPU path tracer, GPU SDF presets and version 2 3D scene documents |
-| [`rust-motion-typeface`](crates/typeface) | Built-in typefaces drawn by code: Latin, Greek, Cyrillic, Hangul and symbols without a font file |
-| [`rust-motion-animation`](crates/animation) | Interpolation, spring physics, easing, color transitions |
-| [`rust-motion-transitions`](crates/transitions) | Fade, slide, wipes, flip, iris, zoom |
-| [`rust-motion-shapes`](crates/shapes) / [`paths`](crates/paths) | Procedural shapes; SVG path parsing, length, dashes, morphing |
-| [`rust-motion-noise`](crates/noise) | Remotion-compatible simplex noise, fBm, turbulence |
-| [`rust-motion-captions`](crates/captions) | SRT / VTT / Whisper / ASS parsing and animated captions |
-| [`rust-motion-media`](crates/media) | Media probing, sample extraction, audio visualization |
-| [`rust-motion-audio-dsp`](crates/audio-dsp) | Audio effects and dynamics |
-| [`rust-motion-charts`](crates/charts) | Animated bar, line, and pie charts |
-| [`rust-motion-renderer`](crates/renderer) | Frame-to-video encoding (pure-Rust H.264), static server |
-| [`rust-motion-h264enc`](crates/h264enc) / [`h264dec`](crates/h264dec) / [`hevc`](crates/hevc) | Pure-Rust H.264 encoder; H.264 and HEVC decoders |
-| [`rust-motion-aacenc`](crates/aacenc) | Pure-Rust AAC-LC encoder for MP4 audio |
-| [`rust-motion-project`](crates/project) | `.rust_motion.json` project schema ([format](docs/specifications/project-format.md)) |
-| [`rust-motion-python`](crates/python) | Python SDK (PyO3) |
-| [`rust-motion-wasm`](crates/wasm) | WebAssembly build and in-browser player |
+| [`rust-motion-cli`](crates/cli) | The `rust-motion` binary and the Rhai runtime |
+| [`rust-motion-composition`](crates/composition) | `SceneEmitter`, sequencing, time events, layout |
+| [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR, CPU and GPU rasterizers, filters, text |
+| [`rust-motion-raytrace`](crates/raytrace) | Path tracer and version 2 3D documents (preview) |
+| [`rust-motion-renderer`](crates/renderer) | Frame pipeline and encoding |
+| [`rust-motion-animation`](crates/animation) | Interpolation, springs, easing, color transitions |
+| [`rust-motion-typeface`](crates/typeface) | Typefaces drawn by code, without a font file |
+| [`rust-motion-python`](crates/python) / [`wasm`](crates/wasm) | Python and WebAssembly front ends |
 
-The repository also contains image and color-science crates (`algo`, `color`, `cms`, `lensdb`, `psd`, `dng`, and others) used for the computer-vision and color features.
-
----
-
-## Benchmarks
-
-Each crate has micro-benchmarks (`cargo bench -p <crate> --bench micro`), and the **Benchmark** workflow compares the `gpu_profile` timings of a change with those of its base. [`docs/performance/`](docs/performance/) holds performance notes and [`benchmarks/`](benchmarks/) older measurement scripts. The comparison figures against Remotion that used to be quoted here were removed together with the FFmpeg-based scripts that produced them.
-
----
+The [other crates](crates) cover codecs, media, captions, charts, shapes and color science. Every crate has micro-benchmarks; performance claims follow [these rules](docs/performance/benchmarks.md).
 
 ## Development
 
 ```bash
-# Build and test the workspace (the Python crate needs a Python toolchain)
-cargo test --workspace --exclude rust-motion-python
-
-# Lint
-cargo clippy --workspace --all-targets
-
-# Optional Remotion bridge tests (Node.js)
-node --test crates/cli/tests/remotion_bridge.test.mjs
-
-# Verify version consistency before a release
-./scripts/verify-release.sh
+cargo xtask ci   # format, lint, tests, dependency checks and benchmark smoke run, as in CI
 ```
 
----
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
 ## Documentation
 
-- [Quickstart](docs/user-guide/quickstart.md) and [Hello World tutorial](docs/user-guide/hello-world.md)
-- [CLI & Agent Reference](docs/user-guide/cli.md) and [AI-first rendering](docs/specifications/ai-first-rendering.md)
-- [Python Guide](docs/user-guide/python.md)
-- [Remotion compatibility bridge](docs/user-guide/remotion-compat.md), [Remotion Migration Guide](docs/user-guide/migration-1.0.md) and [compatibility matrix](docs/specifications/compatibility-matrix.md)
-- [Backend Capabilities](docs/architecture/backends.md) and [hybrid rendering](docs/architecture/hybrid-rendering.md)
-- [Project Format](docs/specifications/project-format.md) and [time events](docs/user-guide/time-events.md)
-- [API Stability](docs/specifications/stability.md), [Security](docs/architecture/security.md), and [Release Runbook](docs/development/release-runbook.md)
+- [Documentation index](docs/README.md)
+- [CLI and agent reference](docs/user-guide/cli.md), [AI-first rendering](docs/specifications/ai-first-rendering.md)
+- [Backends](docs/architecture/backends.md), [hybrid rendering](docs/architecture/hybrid-rendering.md), [security](docs/architecture/security.md)
+- [API stability](docs/specifications/stability.md), [Remotion migration](docs/user-guide/migration-1.0.md), [compatibility matrix](docs/specifications/compatibility-matrix.md)
 - [Changelog](CHANGELOG.md)
-
----
 
 ## License
 

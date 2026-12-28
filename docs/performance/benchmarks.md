@@ -34,7 +34,7 @@ cargo run --release -p rust-motion-rasterizer --features gpu --example gpu_profi
     --resolutions 720p,1080p,4k --frames 30 --runs 3 --out gpu-bench.json
 ```
 
-- **Scenes**: vector shapes, text, images, a GPU blur layer, a GPU color effect, GPU fractal noise, a native `Scene3D` viewport and a whole-frame CPU fallback. `--scenes` picks a subset.
+- **Scenes**: vector shapes, text, images, a GPU blur layer, a GPU color effect, GPU fractal noise, a native `Scene3D` viewport and an unsharp-mask layer. `--scenes` picks a subset.
 - **Runs**: each scene and resolution gets a cold run on fresh backends (GPU device creation is reported apart as `init_ms`), then `--runs` warm runs paired with the same inputs. Pairs alternate which backend goes first. The GPU side goes through `render_stream`, like `--backend gpu`. The CPU side renders frames in parallel on every core, like `--backend native`.
 - **Per run**: wall-clock FPS, frame-time p50/p95, upload and readback bytes, GPU frame coverage, fallback categories, CPU island area, GPU execution time from timestamp queries when the adapter has them, and the full stage profile.
 - **Stages**: `stages_p50_ms` gives the per-frame p50 of each host-side stage. `scene_compile` is turning the scene into draw lists or a pass plan, `encode_submit` is recording and submitting GPU commands, `cpu_render` is CPU fallback and island rendering, and `submission_wait` is waiting for the GPU. Stages of frames in flight overlap, so they need not add up to the frame interval.
@@ -60,6 +60,67 @@ python3 scripts/ci/bench_compare.py --base base-*.json --head head-*.json
 
 Quote a speedup only with the artifacts that back it, and against the CPU reference or the
 previous commit, not against another machine.
+
+## Hardware measurement (Apple M4 Pro, 2026-12-28)
+
+`gpu_profile` on an Apple M4 Pro (14 CPU threads, integrated GPU, Metal), release build, 120 frames
+per run, 5 paired warm runs, at the rasterizer code of [#348](https://github.com/rust-motion/rust-motion/pull/348):
+
+```sh
+cargo run --release -p rust-motion-rasterizer --features gpu --example gpu_profile -- \
+    --resolutions 1080p,4k,8k --frames 120 --runs 5 --out gpu-bench.json
+```
+
+Each cell is the median FPS with the slowest and fastest run. Frames are rendered and read back;
+**encoding is not measured**. The machine was shared with other work (1-minute load average 7.5 when
+the run started), so treat differences below about 10% as noise. Every GPU case drew all of its
+frames on the GPU.
+
+**1080p**
+
+| Scene | CPU fps | GPU fps | Speedup | Verdict |
+|---|---:|---:|---:|---|
+| `vector_grid` | 747 (733–786) | 985 (885–1051) | 1.32× | `gpu_faster` |
+| `overdraw_stress` | 151 (142–155) | 251 (244–255) | 1.67× | `gpu_faster` |
+| `text_80` | 1548 (1459–1596) | 943 (916–1049) | 0.61× | `cpu_faster` |
+| `media_images` | 5108 (5012–5263) | 826 (813–870) | 0.16× | `cpu_faster` |
+| `vfx_blur_layer` | 354 (319–372) | 949 (877–958) | 2.68× | `gpu_faster` |
+| `vfx_hue_rotate` | 520 (479–566) | 1127 (1033–1146) | 2.17× | `gpu_faster` |
+| `mixed_fractal_noise` | 438 (404–444) | 904 (863–955) | 2.06× | `gpu_faster` |
+| `mixed_3d` | 590 (588–659) | 894 (841–908) | 1.52× | `gpu_faster` |
+| `mixed_unsharp` | 423 (412–433) | 780 (721–790) | 1.85× | `gpu_faster` |
+
+**4K**
+
+| Scene | CPU fps | GPU fps | Speedup | Verdict |
+|---|---:|---:|---:|---|
+| `vector_grid` | 206 (203–209) | 386 (379–391) | 1.88× | `gpu_faster` |
+| `overdraw_stress` | 43.2 (43.0–43.3) | 66.6 (66.0–66.7) | 1.54× | `gpu_faster` |
+| `text_80` | 699 (686–735) | 465 (457–505) | 0.66× | `cpu_faster` |
+| `media_images` | 1354 (1336–1360) | 498 (489–500) | 0.37× | `cpu_faster` |
+| `vfx_blur_layer` | 85.7 (84.5–88.2) | 262 (254–263) | 3.06× | `gpu_faster` |
+| `vfx_hue_rotate` | 135 (134–136) | 575 (528–586) | 4.25× | `gpu_faster` |
+| `mixed_fractal_noise` | 119 (115–120) | 381 (365–386) | 3.19× | `gpu_faster` |
+| `mixed_3d` | 178 (177–182) | 377 (366–387) | 2.12× | `gpu_faster` |
+| `mixed_unsharp` | 90.4 (87.9–91.2) | 159 (155–160) | 1.76× | `gpu_faster` |
+
+**8K**
+
+| Scene | CPU fps | GPU fps | Speedup | Verdict |
+|---|---:|---:|---:|---|
+| `vector_grid` | 77.7 (71.0–79.0) | 108 (106–109) | 1.40× | `gpu_faster` |
+| `overdraw_stress` | 13.8 (13.4–14.2) | 17.1 (17.1–17.2) | 1.24× | `gpu_faster` |
+| `text_80` | 378 (373–386) | 168 (162–171) | 0.44× | `cpu_faster` |
+| `media_images` | 393 (387–396) | 130 (127–130) | 0.33× | `cpu_faster` |
+| `vfx_blur_layer` | 22.2 (21.0–23.6) | 58.0 (50.8–60.3) | 2.61× | `gpu_faster` |
+| `vfx_hue_rotate` | 37.4 (36.1–38.8) | 156 (125–158) | 4.16× | `gpu_faster` |
+| `mixed_fractal_noise` | 42.1 (40.3–42.9) | 95.6 (91.9–95.9) | 2.27× | `gpu_faster` |
+| `mixed_3d` | 69.9 (68.4–70.7) | 99.0 (96.1–100.0) | 1.42× | `gpu_faster` |
+| `mixed_unsharp` | 15.9 (15.6–16.9) | 27.3 (25.8–27.5) | 1.72× | `gpu_faster` |
+
+The GPU was faster for vector shapes, layer effects, fractal noise and 3D, by 1.2 to 4.3 times.
+The CPU was faster for frames that are only text or only images, whose cost on the GPU path is the
+upload and readback. No AMD or Intel GPU was measured.
 
 ## Hardware validation (Google Colab NVIDIA Tesla T4)
 

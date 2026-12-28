@@ -497,7 +497,7 @@ A failed call has `isError` set and a text that starts with `Error: [code]`, wit
 ---
 
 ### 3.14 `scene3d`
-`scene3d` serves two document formats, told apart by the document's `version`:
+**Preview** ([stability policy](../specifications/stability.md#22-preview-capabilities)). `scene3d` serves two document formats, told apart by the document's `version`:
 
 | Document | `scene3d render` | Guide |
 |---|---|---|

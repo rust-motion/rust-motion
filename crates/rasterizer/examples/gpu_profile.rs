@@ -114,11 +114,7 @@ mod bench {
             "Scene3D cube drawn by the GPU between 2D content",
             mixed_3d,
         ),
-        (
-            "mixed_unsharp",
-            "unsharp-mask layer, a whole-frame CPU fallback",
-            mixed_unsharp,
-        ),
+        ("mixed_unsharp", "unsharp-mask layer", mixed_unsharp),
     ];
 
     fn rect(x: f32, y: f32, w: f32, h: f32, fill: Color, s: f32) -> SceneNode {

@@ -3,10 +3,6 @@
 </p>
 
 <p align="center">
-  <sub>本文档基于 <a href="README.md"><code>README.md</code></a> 的提交 <a href="https://github.com/rust-motion/rust-motion/commit/bc5a64a0a5d620d85f985432aa8cd1bd3656c229"><code>bc5a64a</code></a> 翻译。如有出入,以英文原文为准。</sub>
-</p>
-
-<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg" />
     <img src="./assets/logo.svg" alt="Rust Motion" width="560" />
@@ -14,153 +10,72 @@
 </p>
 
 <p align="center">
-  <b>一个无需浏览器、结果确定的程序化视频引擎。用 Rust、Rhai、Python 或 WebAssembly 描述帧,再由原生多线程光栅化器渲染;现有 Remotion 项目可以通过可选委托桥运行。</b>
+  <b>用代码编写视频,无需浏览器即可渲染。<br />
+  一个用 Rust 编写、结果确定的视频与图形引擎,为人和编程智能体而设计。</b>
 </p>
 
 <p align="center">
   <a href="https://github.com/rust-motion/rust-motion/actions/workflows/ci.yml"><img src="https://github.com/rust-motion/rust-motion/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="#许可证"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-4ec9b0?style=flat-square" alt="License" /></a>
-  <img src="https://img.shields.io/badge/version-2.0.0-6c63ff?style=flat-square" alt="Version 2.0.0" />
   <a href="docs/specifications/stability.md"><img src="https://img.shields.io/badge/API-SemVer%202.x-22c55e?style=flat-square" alt="SemVer 2.x" /></a>
 </p>
 
 <p align="center">
-  <img src="./assets/showcase.gif" alt="Rust Motion 展示:标志和标题以弹簧效果入场,代码卡片绘制 spring(frame, fps) 曲线的同时,一个方块跟随该值运动,下方是时间轴播放头在移动" width="720" />
+  <img src="./assets/showcase.gif" alt="Rust Motion 演示:徽标和标题以弹簧动画出现,代码卡片绘制 spring(frame, fps) 曲线,方块跟随该值移动,下方时间轴播放头同步前进" width="720" />
   <br />
-  <sub>这个横幅由单个 Rhai 脚本 <a href="./examples/showcase.rhai"><code>examples/showcase.rhai</code></a>
-  以 1080p60(300 帧)原生渲染而成。
-  <a href="./assets/showcase.mp4">MP4</a> ·
-  <a href="./scripts/make-showcase.sh">生成方法</a></sub>
+  <sub>单个 Rhai 脚本 <a href="./examples/showcase.rhai"><code>examples/showcase.rhai</code></a>,1080p60 ·
+  <a href="./assets/showcase.mp4">MP4</a> · <a href="./scripts/make-showcase.sh">生成方式</a></sub>
 </p>
-
----
-
-## 为什么选择 Rust Motion
-
-Rust Motion 把"帧号的函数"变成视频。它不驱动 Web 浏览器:每一帧都被构建为带类型的场景图,以原生方式光栅化,然后由内置编码器完成编码。输出 H.264 MP4 不需要任何外部程序。
-
-- **无需浏览器。** 不需要 Chromium、Puppeteer 或 Electron。启动只是一次进程启动,一次渲染只是一个原生进程。
-- **结果确定。** CPU 光栅化器(`tiny-skia`)是参考实现:无论按顺序、倒序还是随机顺序渲染,相同的帧索引总是产生相同的像素。参见 [Backend Capabilities](docs/architecture/backends.md)。
-- **并行。** 帧在多个线程上并发光栅化,并按顺序编码。另有可选的 `wgpu` GPU 后端和硬件编码器(VideoToolbox、NVENC)。
-- **多种前端,同一个引擎。** Rust、Rhai 脚本、Python 以及 WebAssembly,都产生同一份 `Scene` IR。现有 Remotion 项目使用可选委托桥。
-- **功能齐全。** 动画(插值、弹簧、缓动)、转场、噪声、形状与 SVG 路径、文本适配与布局、字幕(SRT/VTT/Whisper/ASS)、音频 DSP、图表以及色彩工具,都是本工作区中独立的 crate。
-- **对智能体友好的 CLI。** 提供 JSON 输出模式、稳定的退出码、用于媒体资源的沙箱,以及 `validate` / `inspect` / `doctor` 命令。参见 [CLI & Agent Reference](docs/user-guide/cli.md)。 运行 `rust-motion skill install` 可让编程智能体学会使用它。 使用 [`rust-motion mcp`](docs/user-guide/cli.md#313-mcp),智能体通过 MCP 编辑项目时,你可以在浏览器中观看。
-
-### 与 Remotion 的比较
-
-Rust Motion 不是 Remotion 的即插即用替代品。两者做出了不同的取舍:
-
-| | Remotion | Rust Motion |
-|---|---|---|
-| 渲染 | React 渲染 DOM;无头 Chromium 捕获帧 | 场景图以原生方式光栅化(CPU,可选 GPU) |
-| 能绘制的内容 | 浏览器能绘制的一切:完整的 CSS、SVG、Canvas、Web 字体、React 库 | Scene IR 所支持的内容:形状、路径、文本、图像、视频、图层、滤镜、混合模式、Flexbox/Grid 布局 |
-| 创作方式 | TSX / React 组件 | Rust、Rhai、Python 或 WebAssembly;现有 Remotion 项目可通过可选委托桥运行 |
-| 运行时体量 | Node + Chromium | 一个原生二进制文件 |
-| 生态 | 庞大(Studio、Lambda、模板、社区) | 年轻且规模小 |
-
-如果你需要任意的 Web 内容或 React 生态,请选择 Remotion。如果场景可以用它的场景图表达,并且你在意内存、启动时间、确定性,或者想在一台机器上运行大量渲染,请选择 Rust Motion。现有 Remotion 项目仍可通过可选的 [Remotion 兼容桥](docs/user-guide/remotion-compat.md)几乎原样运行,该模式才需要 Node.js 与 Chromium。哪些已经测量、哪些尚未测量,参见[基准测试](#基准测试)。
-
----
-
-## 画廊
-
-### 用现在的 Rust Motion 制作
 
 <p align="center">
-  <img src="./assets/luna-moth-collage.jpg" alt="拼贴画:扇贝纹天空与花田之间,一只翅膀上长着眼睛的月形天蚕蛾悬在石拱门上方" width="480" />
+  <a href="#安装">安装</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#面向智能体">智能体</a> ·
+  <a href="#gpu-渲染">GPU</a> ·
+  <a href="#3d-预览">3D (预览)</a> ·
+  <a href="#状态">状态</a> ·
+  <a href="#文档">文档</a>
 </p>
-
-整幅画由一个包含 WGSL 着色器的 Rhai 脚本 [`examples/luna-moth-collage.rhai`](examples/luna-moth-collage.rhai) 绘制,不使用任何图像文件。着色器只能在 GPU 上运行,因此需要 `--backend gpu`。请在本仓库的检出目录中运行:
-
-```bash
-cargo run --release -p rust-motion-cli -- render \
-  --script examples/luna-moth-collage.rhai --backend gpu \
-  --width 1080 --height 1350 --fps 30 --duration 120 -o luna-moth.mp4
-```
-
-输出为一段 1080x1350、时长 4 秒的视频,上图是它的第一帧(已缩小)。
-
-### 3D 路径追踪艺术
-
-六张图像全部由引擎渲染。`hearts` 由引擎自带的 CPU 路径追踪器
-([`rust-motion-raytrace`](crates/raytrace)) 从一份不含位置、旋转或路径数据的小型版本 2 JSON
-文档([`examples/3d/hearts.json`](examples/3d/hearts.json))渲染，`quill` 是内置 CPU 预设。
-`jelly`、`glass`、`flower cluster` 和 `toy creature` 是从原型移植的 GPU SDF 路径追踪器预设，
-通过 `--features gpu` 启用。上面的图片来自原型，在相同设置下引擎会逐像素复现。全程不使用任何
-图像、纹理、网格或字体文件。
-
-| 爱心 | 衍纸 | 果冻 |
-|---|---|---|
-| ![成排的光滑立体爱心](assets/3d-art/hearts.jpg) | ![卷起的纸圈和纸带](assets/3d-art/quill.jpg) | ![顶着樱桃的炫彩果冻](assets/3d-art/jelly.jpg) |
-| **玻璃** | **花束** | **玩具小生物** |
-| ![悬浮的透明玻璃造型](assets/3d-art/glass.jpg) | ![一簇光亮的玩具花朵和积木](assets/3d-art/flower-cluster.jpg) | ![拿着棒棒糖的小玩具生物](assets/3d-art/toy-creature.jpg) |
-
-```bash
-# CPU 路径追踪器:预览约 3 秒,草图不到 1 秒,512 spp 最终输出约 2 分钟
-cargo run --release -p rust-motion-cli -- scene3d render examples/3d/hearts.json --tier preview -o hearts.png
-cargo run --release -p rust-motion-cli -- scene3d render --preset quill --tier preview -o quill.png
-cargo run --release -p rust-motion-cli -- scene3d explain examples/3d/hearts.json
-
-# GPU SDF 预设(wgpu 的 Metal/Vulkan/DX12):预览 1~2 秒,最终输出不到 1 分钟
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset jelly --tier final --spp 1024 -o jelly.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset glass --tier final --spp 1024 -o glass.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset cluster --tier final --spp 512 -o cluster.png
-cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset creature --tier final --spp 512 -o creature.png
-```
-
-文档词汇、渲染档位、实测时间和当前范围(M1 文档与六种预设作品；M2–M10 文档词汇和时间线仍处于
-提案阶段)请见[3D 路径追踪渲染](docs/user-guide/scene3d-render.md)。独立原型项目仍保留在
-[`examples/3d-art`](examples/3d-art):[爱心与衍纸](examples/3d-art/hearts-quill/README.md)、
-[果冻与玻璃](examples/3d-art/jelly-glass/README.md)、
-[花束与玩具小生物](examples/3d-art/toys/README.md)。
 
 ---
 
-## 状态
+## 这是什么
 
-Rust Motion 遵循 [SemVer 2.x](docs/specifications/stability.md)。
+Rust Motion 把"帧号的函数"变成视频。每一帧都是带类型的场景图,以原生方式光栅化,再由内置编码器编码:不需要 Chromium、Node.js,也不需要任何外部媒体程序。
 
-**稳定(Stable):** `Scene` / `SceneNode` 类型,`SceneEmitter` 及时间容器(`SceneSequence`、`SceneSeries`、`SceneLoop`、`SceneTransitionSeries`),项目 schema,渲染器 API,CLI 命令 `render`、`render-project`、`validate`、`inspect`、`doctor`、`probe`、`serve`,`wgpu` GPU 后端(`--backend gpu`;CPU 光栅化器仍是参考实现,也是默认后端),以及 Python 绑定。
-
-**实验性(Experimental)**(可能在次版本中变更):
-- 浏览器 worker 后端(`--backend browser`),
-- 可选的 Remotion 兼容桥(`rust-motion remotion ...`):委托给用户项目安装的 Remotion 包和 Node.js,
-- `rust-motion migrate`:针对 Remotion `.tsx` 文件的启发式脚手架工具,请把它的输出当作起点,而不是忠实的移植。
+- **结果确定。** CPU 光栅化器是参考实现。无论按顺序、倒序还是随机顺序渲染,相同的帧索引都得到相同的像素。
+- **运行轻快。** 一个原生进程并行光栅化各帧,另有可选的 [GPU 后端](#gpu-渲染)和硬件编码器。
+- **一个引擎,多种前端。** Rhai 脚本、Rust、Python、WebAssembly 和 JSON 项目都生成同一种场景图。
+- **对智能体友好。** 机器可读的输出、稳定的退出码、通过 MCP 实时编辑,以及教编程智能体使用本工具的技能。
+- **功能齐备。** 弹簧与缓动、转场、形状与 SVG 路径、文本排版、字幕、音频混合、图表、噪声与色彩工具。
 
 ---
 
 ## 安装
 
-不需要也不使用任何外部媒体工具。H.264 视频(含 AAC 音频)由内置代码编码,H.264 和 HEVC MP4 文件也由内置代码解码(progressive 8-bit 4:2:0 H.264;限制见[编解码器与容器支持](docs/user-guide/media-support.md))。动画 GIF 输出(`--codec gif`、`.gif`)和无损 RGBA8 RMLC 输出(`--codec lossless`、`.rmlc`)也已内置。外部播放器无法读取 RMLC;其格式记录在 [RMLC v1 规范](docs/specifications/rmlc-v1.md)中。不支持 VP9、AV1 和 ProRes 输出、WebM/MKV 容器以及非 macOS 平台的 H.265 输出。参见[编解码器与容器支持](docs/user-guide/media-support.md),并可运行 `rust-motion doctor` 检查环境。
-
-### CLI
+> **最新发布版本是 1.3.0,本页描述的是将作为 2.0.0 发布的 `main`。** 要使用下面的全部功能,请从源码构建:`cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`
 
 ```bash
-# Prebuilt binary (installs to ~/.local/bin; set RUST_MOTION_INSTALL_DIR to change)
+# 预编译二进制 (安装到 ~/.local/bin;可用 RUST_MOTION_INSTALL_DIR 修改)
 curl -fsSL https://raw.githubusercontent.com/rust-motion/rust-motion/main/scripts/install.sh | bash
 
-# From crates.io
+# crates.io
 cargo install --locked rust-motion-cli
 
-# Homebrew (macOS, Linux x86-64)
+# Homebrew (macOS、Linux x86-64)
 brew install rust-motion/tap/rust-motion
+
+# Python 3.10-3.13
+pip install rust-motion
 ```
 
-> **1.3.0 尚未包含:** `--codec lossless`、`rust-motion remotion`、`rust-motion vector`、`rust-motion scene3d` 和字体回退列表位于 `main`,将随下一个版本发布。如需立即使用,请从源码构建:`cargo install --locked --git https://github.com/rust-motion/rust-motion rust-motion-cli`。
-
-### 库
-
-```bash
-pip install rust-motion             # Python 3.10-3.13
-```
-
-在 Rust 中,依赖你需要的工作区 crate 即可(例如 `rust-motion-composition` 和 `rust-motion-rasterizer`)。
+运行 `rust-motion doctor` 可检查包括 GPU 在内的运行环境。作为 Rust 库使用时,依赖所需的工作区 crate 即可,例如 `rust-motion-composition` 和 `rust-motion-rasterizer`。
 
 ---
 
 ## 快速开始
 
-渲染内置注册表中的合成。不需要其他文件:
+渲染内置注册表中的合成,不需要其他文件:
 
 ```bash
 rust-motion render --composition HelloWorld --output video.mp4
@@ -179,17 +94,13 @@ rust-motion render \
   --width 1280 --height 720 --fps 30 --duration 90
 ```
 
-常用参数:`--codec`(`h264`、`h265`、`vp9`、`av1`、`prores`、`gif`、`lossless`、`png`、`jpeg`、`webp`)、`--crf`、`--preset`、`--hw-accel`(默认 `auto`)、`--concurrency`、`--frame-start` / `--frame-end`、`--audio <PATH>`(可重复),以及用于限制可读取媒体资源目录的 `--sandbox-root <DIR>`。完整参考见 [docs/user-guide/cli.md](docs/user-guide/cli.md)。逐步指南请参见 [Quickstart](docs/user-guide/quickstart.md) 和 [Hello World tutorial](docs/user-guide/hello-world.md)。
+完整步骤见 [Quickstart](docs/user-guide/quickstart.md) 和 [Hello World 教程](docs/user-guide/hello-world.md),全部参数见 [CLI 参考](docs/user-guide/cli.md)。
 
 ---
 
-## 制作视频
+## 编写视频
 
-以下所有方式都面向同一个引擎。请选择适合你工作流的一种。
-
-### Rhai 脚本 — 无需编译的模板
-
-沙箱化的脚本,适合快速迭代和模板化。这是 `examples/hello.rhai`:
+脚本是一个接收帧并返回场景的函数。下面是 `examples/hello.rhai`:
 
 ```rhai
 fn render(ctx, props) {
@@ -216,237 +127,182 @@ fn render(ctx, props) {
 }
 ```
 
-也可以使用支持自动适配和换行的文本框:
-
-```rhai
-// x, y, width, height, text, font_size, min_font_size, max_lines, color, font_file, align
-output.text_box(80.0, 120.0, 960.0, 200.0, props.title, 56.0, 24.0, 2, "#ffffff", "assets/Inter-Bold.ttf", "left");
-```
-
-### Rust — 类型安全的场景
-
-实现 `SceneEmitter`,把一帧描述为一组场景节点:
-
-```rust
-use rust_motion_animation::interpolate::{interpolate, ExtrapolateType, InterpolateOptions};
-use rust_motion_animation::spring::{spring, SpringConfig};
-use rust_motion_composition::{CompositionError, SceneEmitter, SceneFrameContext};
-use rust_motion_rasterizer::{Color, Scene, SceneNode};
-use serde_json::Value;
-
-pub struct IntroCard;
-
-impl SceneEmitter for IntroCard {
-    fn emit(
-        &self,
-        ctx: SceneFrameContext,
-        _props: &Value,
-        scene: &mut Scene,
-    ) -> Result<(), CompositionError> {
-        let opacity = interpolate(
-            ctx.frame as f64,
-            &[0.0, 30.0],
-            &[0.0, 1.0],
-            InterpolateOptions {
-                extrapolate_right: ExtrapolateType::Clamp,
-                ..Default::default()
-            },
-        ) as f32;
-        let scale = spring(ctx.frame, ctx.composition.fps, SpringConfig::default()) as f32;
-
-        scene.push(SceneNode::Rect {
-            x: 100.0,
-            y: 100.0,
-            w: 400.0 * scale,
-            h: 200.0 * scale,
-            fill: Color::rgba(255, 230, 0, (opacity * 255.0) as u8),
-            stroke: None,
-            stroke_width: 0.0,
-            corner_radius: 16.0,
-        });
-        Ok(())
-    }
-}
-```
-
-用 `SceneSequence`、`SceneSeries`、`SceneLoop` 和 `SceneTransitionSeries` 在时间上组合 emitter,并用基于 Taffy 的 `LayoutBox`(Flexbox 和 Grid)排布子元素。
-
-### Remotion 项目 — 可选委托桥
-
-现有 Remotion 项目可以通过可选的 `rust-motion remotion` 命令几乎不做修改地渲染。它通过 Node.js 和 Chromium 使用项目里安装的官方 Remotion 包(`@remotion/bundler`、`@remotion/renderer`)进行打包和渲染,因此 React DOM、CSS、`staticFile`、`delayRender`、转场以及 canvas/WebGL 都遵循 Remotion 自身的行为。
-
-```bash
-rust-motion remotion compositions src/index.ts
-rust-motion remotion render src/index.ts --composition HelloWorld --output out/video.mp4
-rust-motion remotion still src/index.ts --composition HelloWorld --output out/thumb.png --frame 30
-```
-
-这条路径是可选的,需要 Node.js 18+、Remotion 4.x 包以及 Remotion 的浏览器前提条件;Remotion 的许可证由你的项目负责。原生 Rust/Rhai/Python 渲染器仍是默认路径,从不启动 Node.js 或 Chromium。选项、JSON 输出、退出码和限制见 [Remotion 兼容桥](docs/user-guide/remotion-compat.md)。
-
-若要从现有的 Remotion 组件生成原生移植的脚手架(实验性):
-
-```bash
-rust-motion migrate Intro.tsx --target rust --output src/intro.rs   # or: rhai, python
-```
-
-参见 [Remotion Migration Guide](docs/user-guide/migration-1.0.md) 和[兼容性矩阵](docs/specifications/compatibility-matrix.md)。
-
-### Python
+| 前端 | 适用场景 | 指南 |
+|---|---|---|
+| Rhai | 无需编译、运行在沙箱中的模板 | [脚本参考](docs/user-guide/rhai.md) |
+| Rust | 类型安全的合成、时序编排、Flexbox 与 Grid 布局 | [Hello World](docs/user-guide/hello-world.md) |
+| Python | 在 Python 程序和笔记本中渲染 | [Python 指南](docs/user-guide/python.md) |
+| JSON 项目 | 可由工具编辑的轨道与片段时间轴 | [项目格式](docs/specifications/project-format.md) |
+| WebAssembly | 浏览器内的播放器和拖动预览 | [`rust-motion-wasm`](crates/wasm/README.md) |
 
 ```python
 import rust_motion
 
-# Render a registered composition
-rust_motion.render("HelloWorld", "clip.mp4", props={"title": "Hello"},
-                   width=1920, height=1080, fps=30.0, duration=90)
-
-# Render a Rhai script
 rust_motion.render_script("hello.rhai", "output.mp4",
                           props={"title": "Hello", "subtitle": "From Python",
                                  "background": "#0f172a", "accent": "#6c63ff55"},
-                          width=3840, height=2160, fps=60.0, duration=180,
-                          hw_accel="auto")
-
-# Still frame
-rust_motion.render_still("HelloWorld", frame=30, output="thumbnail.png")
+                          width=1920, height=1080, fps=30.0, duration=90)
 ```
 
-该模块还提供 `interpolate`、`spring`、`parse_srt` / `parse_vtt` / `parse_whisper`、`get_video_metadata` 和 `get_audio_spectrum` 等辅助函数。参见 [Python Guide](docs/user-guide/python.md)。
-
-### WebAssembly — 浏览器内播放器
-
-`rust-motion-wasm` 把引擎的数学运算和一个 canvas 播放器编译到 `wasm32-unknown-unknown`,用于在浏览器中拖动时间轴:
-
-```html
-<canvas id="video-canvas"></canvas>
-<input type="range" id="scrubber" min="0" max="149" value="0">
-
-<script type="module">
-  import init, { WasmPlayer } from './pkg/rust_motion_wasm.js';
-  await init();
-
-  // canvas id, width, height, fps, duration in frames
-  const player = new WasmPlayer('video-canvas', 1280, 720, 30.0, 150);
-  document.getElementById('scrubber').addEventListener('input', (e) => {
-    player.seek(Number(e.target.value));
-  });
-
-  function loop(timestamp) {
-    if (player.is_playing()) player.tick(timestamp);
-    requestAnimationFrame(loop);
-  }
-  requestAnimationFrame(loop);
-  player.play();
-</script>
-```
-
-完整的 `WasmPlayer` API 见 [`crates/wasm/README.md`](crates/wasm/README.md)。
+输出支持带 AAC 音频的 H.264 MP4、动画 GIF、无损 RMLC,以及 PNG、JPEG、WebP 静帧;输入支持 H.264 和 HEVC 的 MP4 文件。确切限制见[编解码器与容器支持](docs/user-guide/media-support.md)。
 
 ---
 
-## 架构
+## 面向智能体
+
+```bash
+rust-motion skill install                 # 教编程智能体掌握工作流程
+rust-motion validate --script video.rhai  # 在渲染前发现错误
+rust-motion --json doctor                 # 输出机器可读结果
+```
+
+- **通过 MCP 实时编辑。** `rust-motion mcp --project video.rust_motion.json` 让智能体编辑项目,你在浏览器中观看,也可以同时自己编辑。在 Claude Code 中:`claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`。参见 [MCP 指南](docs/user-guide/cli.md#313-mcp)。
+- **Studio。** `rust-motion studio --project video.rust_motion.json` 在没有智能体时通过 HTTP 和 WebSocket 提供同一个编辑器。
+- **行为可预期。** [稳定的退出码](docs/user-guide/cli.md#1-exit-code-contract)、带警告信息的 JSON 结果,以及限制脚本可读文件的沙箱 (`--sandbox-root`)。
+
+---
+
+## GPU 渲染
+
+`wgpu` 后端**已可用于生产环境**。它运行在 Metal、Vulkan 和 Direct3D 12 上,默认编译进 CLI,并受 2.x 稳定性策略保障。
+
+```bash
+rust-motion render --composition HelloWorld --backend gpu -o video.mp4   # 或 auto
+```
+
+| `--backend` | 行为 |
+|---|---|
+| `native` (默认) | CPU 参考渲染器 |
+| `auto` | 硬件适配器可用时使用 GPU,否则使用 CPU,并说明原因 |
+| `gpu` | 使用 GPU;没有适配器时直接失败,不会悄悄换用其他渲染器 |
+
+使用前需要了解:
+
+- GPU 输出在 [conformance 容差](docs/architecture/backends.md)内与 CPU 参考一致,但并非逐字节相同。
+- GPU 路径未实现的内容由 CPU 绘制并计入结果;使用 `--strict-gpu` 时视为错误。
+- 已在 Apple Silicon 和 NVIDIA 硬件上验证。AMD 和 Intel GPU 尚未验证。
+- GPU 并非总是更快。在 Apple M4 Pro 上对 1080p 到 8K 的测量中,矢量、特效、噪声和 3D 场景的每秒帧数是 CPU 的 1.2 到 4.3 倍,而只有文本或只有图像的场景是 CPU 更快(仅测渲染,不含编码:[测量结果](docs/performance/benchmarks.md#hardware-measurement-apple-m4-pro-2026-12-28))。
+
+`shader()` 节点运行你编写的 WGSL,这只有 GPU 能做到:
+
+<p align="center">
+  <img src="./assets/luna-moth-collage.jpg" alt="翅膀带眼状斑纹的月神蛾停在石拱门上方,位于扇形天空与花丛之间的拼贴画" width="360" />
+  <br />
+  <sub><a href="examples/luna-moth-collage.rhai"><code>examples/luna-moth-collage.rhai</code></a>:一个带 WGSL 着色器的脚本,不使用图片文件</sub>
+</p>
+
+---
+
+## 3D (预览)
+
+3D 目前是**预览**功能:已包含在 CLI 中并有文档,但命令、文档格式和 API 可能在任何次要版本中变化。
+
+| ![成排的光亮充气爱心](assets/3d-art/hearts.jpg) | ![卷纸形成的螺旋与缎带](assets/3d-art/quill.jpg) | ![顶着樱桃的彩虹色果冻圆顶](assets/3d-art/jelly.jpg) |
+|---|---|---|
+| ![漂浮的透明玻璃造型](assets/3d-art/glass.jpg) | ![一簇光亮的玩具花朵与积木](assets/3d-art/flower-cluster.jpg) | ![拿着棒棒糖的小玩具生物](assets/3d-art/toy-creature.jpg) |
+
+这些画面中的一切都由代码生成:没有使用模型、纹理、图片或字体文件。
+
+场景文档描述画面里有什么、各部分之间是什么关系(“杯子放在桌子上”);位置和相机由引擎计算。文档的 `version` 决定使用哪个渲染器:
+
+| | Version 1:场景文档 | Version 2:路径追踪文档 |
+|---|---|---|
+| 渲染器 | 快速的 CPU 光栅化器 | CPU 路径追踪器(参考实现)、GPU 与 MetalRT 后端 |
+| 输出 | PNG | PNG、帧序列、MP4 |
+| 实时预览 | `rust-motion studio --project scene.json` | |
+| 指南 | [场景文档](docs/user-guide/scene3d-documents.md) | [路径追踪渲染](docs/user-guide/scene3d-render.md) |
+
+```bash
+# 在本仓库的检出目录中
+rust-motion scene3d render examples/scene3d/cup-table-lamp.json -o cup.png
+rust-motion scene3d render examples/3d/hearts.json --tier preview -o hearts.png
+rust-motion scene3d render --preset jelly --tier final -o jelly.png
+rust-motion scene3d inspect examples/3d/hearts.json   # 以数值给出曝光、构图和对焦
+```
+
+在合成中,`Scene3D` 视口可在 2D 画面内绘制 3D 几何体(基本图元、挤出的 SVG 路径,以及包括从 glTF 解码得到的网格)。它属于稳定的场景类型,CPU 和 GPU 后端都能绘制:参见 [3D 场景渲染](docs/user-guide/scene3d-rendering.md)。
+
+---
+
+## 状态
+
+Rust Motion 遵循 [SemVer 2.x](docs/specifications/stability.md)。
+
+| 级别 | 涵盖内容 |
+|---|---|
+| **生产(稳定)** | `Scene` 类型、`SceneEmitter` 与时间容器、项目格式、渲染器 API、`render`、`render-project`、`validate`、`inspect`、`doctor`、`probe`、`serve` 命令、CPU 渲染器、`wgpu` GPU 后端、Python 绑定 |
+| **预览** | 3D:`rust-motion scene3d`、两种场景文档格式、路径追踪器、3D Studio 视图 |
+| **实验性** | 浏览器 worker 后端、Remotion 桥接与 `migrate`、原生 `metal` 后端、VEX 矢量 IR |
+
+---
+
+## 工作原理
 
 ```text
- ┌────────────────────────────────────────────────────────────────────────┐
- │                      Compositions & entry points                       │
- │   Rust │ Rhai │ Python │ WebAssembly │ Project (JSON)                   │
- └───────────────────────────────────┬────────────────────────────────────┘
-                                     │ evaluate frame N
-                                     ▼
- ┌────────────────────────────────────────────────────────────────────────┐
- │                   Deterministic scene graph (Scene IR)                 │
- │      Rect, Circle, Path, Text, Image, Video, Layer, Filter, Blend      │
- └───────────────────────────────────┬────────────────────────────────────┘
-                  ┌──────────────────┴──────────────────┐
-                  ▼                                     ▼
-     ┌─────────────────────────┐           ┌─────────────────────────┐
-     │ CPU rasterizer          │           │ GPU rasterizer          │
-     │ tiny-skia + Rayon       │           │ wgpu                    │
-     │ (reference output)      │           │                         │
-     └────────────┬────────────┘           └────────────┬────────────┘
-                  └──────────────────┬──────────────────┘
-                                     ▼  ordered frames
- ┌────────────────────────────────────────────────────────────────────────┐
- │ Encoder: built-in pure-Rust H.264 + MP4 (VideoToolbox H.264/HEVC on    │
- │ macOS), animated GIF (.gif) and RMLC lossless (.rmlc)                  │
- │ Stills: PNG, JPEG, WebP                                                │
- └────────────────────────────────────────────────────────────────────────┘
+ Rust · Rhai · Python · WebAssembly · JSON project
+                       │  evaluate frame N
+                       ▼
+          Deterministic scene graph (Scene IR)
+              ┌────────┴────────┐
+              ▼                 ▼
+      CPU rasterizer       GPU rasterizer
+      tiny-skia + Rayon    wgpu
+      (reference)          (production)
+              └────────┬────────┘
+                       ▼  ordered frames
+   Built-in H.264 + MP4 · GIF · RMLC · PNG / JPEG / WebP
 ```
+
+### Rust Motion 与 Remotion
+
+Rust Motion 不是 Remotion 的即插即用替代品。两者做出了不同的取舍:
+
+| | Remotion | Rust Motion |
+|---|---|---|
+| 渲染 | 无头 Chromium 捕获 React DOM | 场景图以原生方式光栅化 |
+| 能绘制的内容 | 浏览器能绘制的一切 | 场景图支持的内容 |
+| 编写方式 | TSX | Rhai、Rust、Python、WebAssembly、JSON |
+| 运行时 | Node.js 与 Chromium | 单个原生二进制 |
+| 生态 | 庞大 | 年轻且较小 |
+
+如果需要任意网页内容或 React 生态,请选择 Remotion。现有 Remotion 项目可以通过可选的[兼容桥](docs/user-guide/remotion-compat.md)运行(`rust-motion remotion render src/index.ts --composition HelloWorld`),它使用官方 Remotion 渲染器,需要 Node.js 和 Chromium,并受 Remotion 许可证约束。
 
 ---
 
-## 工作区 crate
-
-工作区包含许多 crate,大多数用户会接触到的有:
+## 工作区
 
 | 包 | 用途 |
 |---|---|
-| [`rust-motion-cli`](crates/cli) | `rust-motion` 二进制文件:render、serve、validate、inspect、probe、doctor、migrate;Rhai 运行时 |
-| [`rust-motion-composition`](crates/composition) | `SceneEmitter`、序列编排、时间事件、Taffy 布局、3D 场景辅助 |
-| [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR、CPU(`tiny-skia`)和 GPU(`wgpu`)光栅化器、滤镜、文本 |
-| [`rust-motion-raytrace`](crates/raytrace) | CPU 路径追踪器、GPU SDF 预设和版本 2 的 3D 场景文档 |
-| [`rust-motion-typeface`](crates/typeface) | 由代码绘制的内置字体:无需字体文件即可显示拉丁、希腊、西里尔字母、韩文和符号 |
-| [`rust-motion-animation`](crates/animation) | 插值、弹簧物理、缓动、颜色过渡 |
-| [`rust-motion-transitions`](crates/transitions) | 淡入淡出、滑动、擦除、翻转、光圈、缩放 |
-| [`rust-motion-shapes`](crates/shapes) / [`paths`](crates/paths) | 程序化形状;SVG 路径解析、长度、虚线、变形 |
-| [`rust-motion-noise`](crates/noise) | 与 Remotion 兼容的 simplex noise、fBm、turbulence |
-| [`rust-motion-captions`](crates/captions) | SRT / VTT / Whisper / ASS 解析与动画字幕 |
-| [`rust-motion-media`](crates/media) | 媒体探测、样本提取、音频可视化 |
-| [`rust-motion-audio-dsp`](crates/audio-dsp) | 音频效果与动态处理 |
-| [`rust-motion-charts`](crates/charts) | 动画柱状图、折线图和饼图 |
-| [`rust-motion-renderer`](crates/renderer) | 帧到视频的编码(纯 Rust H.264)、静态服务器 |
-| [`rust-motion-h264enc`](crates/h264enc) / [`h264dec`](crates/h264dec) / [`hevc`](crates/hevc) | 纯 Rust H.264 编码器;H.264 与 HEVC 解码器 |
-| [`rust-motion-aacenc`](crates/aacenc) | 用于 MP4 音频的纯 Rust AAC-LC 编码器 |
-| [`rust-motion-project`](crates/project) | `.rust_motion.json` 项目 schema([格式](docs/specifications/project-format.md)) |
-| [`rust-motion-python`](crates/python) | Python SDK(PyO3) |
-| [`rust-motion-wasm`](crates/wasm) | WebAssembly 构建与浏览器内播放器 |
+| [`rust-motion-cli`](crates/cli) | `rust-motion` 二进制与 Rhai 运行时 |
+| [`rust-motion-composition`](crates/composition) | `SceneEmitter`、时序编排、时间事件、布局 |
+| [`rust-motion-rasterizer`](crates/rasterizer) | Scene IR、CPU 与 GPU 光栅化器、滤镜、文本 |
+| [`rust-motion-raytrace`](crates/raytrace) | 路径追踪器与 version 2 3D 文档(预览) |
+| [`rust-motion-renderer`](crates/renderer) | 帧流水线与编码 |
+| [`rust-motion-animation`](crates/animation) | 插值、弹簧、缓动、颜色过渡 |
+| [`rust-motion-typeface`](crates/typeface) | 不依赖字体文件、由代码绘制的字体 |
+| [`rust-motion-python`](crates/python) / [`wasm`](crates/wasm) | Python 与 WebAssembly 前端 |
 
-仓库中还包含用于计算机视觉和色彩功能的图像与色彩科学 crate(`algo`、`color`、`cms`、`lensdb`、`psd`、`dng` 等)。
-
----
-
-## 基准测试
-
-每个 crate 都有微基准测试(`cargo bench -p <crate> --bench micro`),**Benchmark** 工作流会比较变更前后的 `gpu_profile` 耗时。性能笔记见 [`docs/performance/`](docs/performance/),较早的测量脚本见 [`benchmarks/`](benchmarks/)。此前在这里列出的 Remotion 对比数据已随生成它们的基于 FFmpeg 的脚本一起删除。
-
----
+[其他 crate](crates) 负责编解码器、媒体、字幕、图表、形状和色彩科学。每个 crate 都有微基准测试;性能结论须遵守[这些规则](docs/performance/benchmarks.md)。
 
 ## 开发
 
 ```bash
-# Build and test the workspace (the Python crate needs a Python toolchain)
-cargo test --workspace --exclude rust-motion-python
-
-# Lint
-cargo clippy --workspace --all-targets
-
-# Optional Remotion bridge tests (Node.js)
-node --test crates/cli/tests/remotion_bridge.test.mjs
-
-# Verify version consistency before a release
-./scripts/verify-release.sh
+cargo xtask ci   # 按 CI 的方式运行格式化、lint、测试、依赖检查和基准冒烟测试
 ```
 
----
+参见 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [AGENTS.md](AGENTS.md)。
 
 ## 文档
 
-- [Quickstart](docs/user-guide/quickstart.md) 和 [Hello World tutorial](docs/user-guide/hello-world.md)
-- [CLI & Agent Reference](docs/user-guide/cli.md) 和 [AI-first rendering](docs/specifications/ai-first-rendering.md)
-- [Python Guide](docs/user-guide/python.md)
-- [Remotion Migration Guide](docs/user-guide/migration-1.0.md) 和[兼容性矩阵](docs/specifications/compatibility-matrix.md)
-- [Backend Capabilities](docs/architecture/backends.md) 和 [hybrid rendering](docs/architecture/hybrid-rendering.md)
-- [Project Format](docs/specifications/project-format.md) 和 [time events](docs/user-guide/time-events.md)
-- [API Stability](docs/specifications/stability.md)、[Security](docs/architecture/security.md) 和 [Release Runbook](docs/development/release-runbook.md)
-- [Changelog](CHANGELOG.md)
-
----
+- [文档索引](docs/README.md)
+- [CLI 与智能体参考](docs/user-guide/cli.md)、[AI-first 渲染](docs/specifications/ai-first-rendering.md)
+- [后端](docs/architecture/backends.md)、[混合渲染](docs/architecture/hybrid-rendering.md)、[安全](docs/architecture/security.md)
+- [API 稳定性](docs/specifications/stability.md)、[从 Remotion 迁移](docs/user-guide/migration-1.0.md)、[兼容性矩阵](docs/specifications/compatibility-matrix.md)
+- [更新日志](CHANGELOG.md)
 
 ## 许可证
 
-可在以下任一许可证下使用:
+可任选以下之一:
 
 - Apache License, Version 2.0 ([LICENSE](LICENSE) 或 http://www.apache.org/licenses/LICENSE-2.0)
 - MIT license ([LICENSE-MIT](LICENSE-MIT) 或 http://opensource.org/licenses/MIT)
-
-由你任选其一。

@@ -9,7 +9,7 @@ Rust Motion provides a multi-backend rendering architecture designed around dete
 | **`native`** | **Reference (Tier 1)** | **Supported (Production Ready)** | **100% Deterministic (Bit-exact CPU)** | Default CLI & server renders, CI/CD, headless automated pipelines |
 | **`browser`** | **Compatibility (Tier 2)** | **Supported with Fallback** | Browser engine dependent | Complex Web/DOM animations, Remotion parity, Three.js/WebGL exports |
 | **`auto`** | **Hybrid Orchestrator** | **Supported (Production Ready)** | Dynamic by sub-scene and machine | Automatic routing: the GPU backend when a hardware adapter works (otherwise Native) for motion graphics/subtitles, Chromium for Web/3D |
-| **`gpu`** | **Accelerated (Tier 2)** | **Supported** | Hardware- & driver-dependent | Scenes made of shapes, text, images, video and the effects listed in section 3.2 |
+| **`gpu`** | **Accelerated (Tier 2)** | **Supported (Production Ready)** | Hardware- & driver-dependent | Scenes made of shapes, text, images, video and the effects listed in section 3.2 |
 
 
 ---
