@@ -497,10 +497,7 @@ async fn run_main() -> anyhow::Result<()> {
             });
             match checked {
                 Ok(project) => println!("{}", serde_json::to_string_pretty(&project)?),
-                Err(error) => {
-                    eprintln!("Error: Project validation failed: {error}");
-                    std::process::exit(EXIT_VALIDATION_ERROR);
-                }
+                Err(error) => reject_project(&error),
             }
         }
         Commands::RenderProject {
@@ -512,21 +509,29 @@ async fn run_main() -> anyhow::Result<()> {
             permissive,
         } => {
             let mut project = rust_motion_project::Project::load(input)
-                .map_err(|error| anyhow::anyhow!("Project validation failed: {error}"))?;
+                .unwrap_or_else(|error| reject_project(&error));
             let project_dir = input
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(std::path::Path::to_path_buf)
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| std::path::PathBuf::from("."));
-            project.validate_asset_files(&project_dir)?;
+            if let Err(error) = project.validate_asset_files(&project_dir) {
+                reject_project(&error);
+            }
             project.resolve_local_asset_paths(&project_dir);
             if let Some(cache_dir) = asset_cache_dir {
-                project.materialize_remote_assets(
+                if let Err(error) = project.materialize_remote_assets(
                     cache_dir,
                     256 * 1024 * 1024,
                     *max_total_asset_bytes,
-                )?;
+                ) {
+                    // A cache directory that cannot be made says nothing about the project.
+                    if matches!(error, rust_motion_project::ProjectError::File(_)) {
+                        return Err(error.into());
+                    }
+                    reject_project(&error);
+                }
             }
             let effective_sandbox_roots = rust_motion_cli::args::project_sandbox_roots(
                 &project_dir,
@@ -536,7 +541,7 @@ async fn run_main() -> anyhow::Result<()> {
             );
             let props_path = unique_temp_props_path();
             std::fs::write(&props_path, serde_json::to_vec(&project.props)?)?;
-            let _props_guard = TempFileGuard(props_path.clone());
+            let props_guard = TempFileGuard(props_path.clone());
             let request = RenderRequest {
                 composition: Some(project.composition.clone()),
                 script: None,
@@ -651,12 +656,20 @@ async fn run_main() -> anyhow::Result<()> {
                         .as_deref(),
                 );
             }
-            rust_motion_cli::execute_project_render_command_with_control(
+            let rendered = rust_motion_cli::execute_project_render_command_with_control(
                 &request,
                 &project,
                 rust_motion_cli::default_render_control(&request),
             )
-            .await?;
+            .await;
+            if let Err(error) = rendered {
+                if error.is::<rust_motion_cli::CompositionRegistryError>() {
+                    // `exit` runs no destructors.
+                    drop(props_guard);
+                    reject_project(&error);
+                }
+                return Err(error);
+            }
         }
         Commands::Probe { path, full } => {
             if *full {
@@ -942,6 +955,12 @@ fn set_optional_browser_env(name: &str, value: Option<&str>) {
     } else {
         std::env::remove_var(name);
     }
+}
+
+/// Stop with the validation code, as `validate` does, for a project that cannot be accepted.
+fn reject_project(error: &dyn std::fmt::Display) -> ! {
+    eprintln!("Error: Project validation failed: {error}");
+    std::process::exit(EXIT_VALIDATION_ERROR);
 }
 
 fn unique_temp_props_path() -> std::path::PathBuf {

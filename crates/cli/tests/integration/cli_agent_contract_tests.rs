@@ -732,6 +732,70 @@ fn validate_project_exits_with_the_validation_code() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// `render-project` exits with the validation code for a project that it rejects, before it renders
+/// anything, and leaves no output behind.
+#[test]
+fn render_project_exits_with_the_validation_code() {
+    let dir = tmp_dir("unrenderable_project");
+    let project = |extra: serde_json::Value| {
+        let mut project = serde_json::json!({
+            "version": 1,
+            "composition": "HelloWorld",
+            "settings": {"width": 64, "height": 64, "fps": 30.0, "duration": 2},
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            project[key] = value.clone();
+        }
+        project.to_string()
+    };
+    let clip = serde_json::json!({"id": "c", "composition": "Nope", "start": 1, "duration": 1});
+    let remote = serde_json::json!({"id": "logo", "path": "http://127.0.0.1/logo.png"});
+    for (name, contents) in [
+        ("empty", "{}".to_string()),
+        (
+            "no-asset",
+            project(serde_json::json!({"assets": [{"id": "logo", "path": "gone.png"}]})),
+        ),
+        (
+            "remote-asset",
+            project(serde_json::json!({"assets": [remote]})),
+        ),
+        (
+            "composition",
+            project(serde_json::json!({"composition": "Nope"})),
+        ),
+        (
+            "clip-composition",
+            project(serde_json::json!({"tracks": [{"id": "t", "clips": [clip]}]})),
+        ),
+    ] {
+        fs::write(dir.join(format!("{name}.json")), contents).unwrap();
+    }
+    for name in [
+        "empty",
+        "no-asset",
+        "remote-asset",
+        "composition",
+        "clip-composition",
+        "not-there",
+    ] {
+        let still = dir.join(format!("{name}.png"));
+        let output = Command::new(cli_bin())
+            .arg("render-project")
+            .arg(dir.join(format!("{name}.json")))
+            .arg("--output")
+            .arg(&still)
+            .arg("--asset-cache-dir")
+            .arg(dir.join("cache"))
+            .output()
+            .expect("render-project command executes");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(4), "{name}: {stderr}");
+        assert!(!still.exists(), "{name}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_project_file_named_without_a_directory_is_validated() {
     let dir = tmp_dir("bare_project");
