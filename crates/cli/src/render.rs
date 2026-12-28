@@ -115,6 +115,12 @@ pub async fn execute_project_render_command_with_control(
         )
         .await;
     }
+    // A clip that names no composition is met only at its first frame, as a render error that has
+    // lost its type, so it is looked up before anything is rendered.
+    let built_ins = built_in_registry();
+    for clip in project.tracks.iter().flat_map(|track| &track.clips) {
+        built_ins.get(&clip.composition)?;
+    }
     let registry = project_timeline_registry(project)?;
     execute_render_command_with_registry_and_time_events_and_control(
         request,
