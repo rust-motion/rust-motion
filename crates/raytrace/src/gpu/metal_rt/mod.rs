@@ -230,6 +230,7 @@ impl MetalRtSession {
                 "metal-rt backend does not yet support MaterialGraph shading; use --backend cpu",
             );
         }
+        #[allow(deprecated)]
         Ok(self.render_scene(scene, cam, set, grade, denoise))
     }
 
@@ -248,12 +249,15 @@ impl MetalRtSession {
                 "metal-rt backend does not yet support MaterialGraph shading; use --backend cpu",
             );
         }
+        #[allow(deprecated)]
         Ok(self.render_scene_cached(scene, cam, set, grade, denoise))
     }
 
     /// Convenience one-shot wrapper for callers that only hold `&self`.
-    /// Prefer [`Self::render_scene_cached`] for multi-frame animations and interactive orbits so
-    /// hardware BLAS/TLAS acceleration structures stay resident.
+    /// Prefer [`Self::try_render_scene_cached`] for multi-frame animations and interactive orbits.
+    #[deprecated(
+        note = "use try_render_scene to fail explicitly on MaterialGraph scenes instead of panicking"
+    )]
     pub fn render_scene(
         &self,
         scene: &Scene,
@@ -262,6 +266,10 @@ impl MetalRtSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
+        assert!(
+            !scene.has_material_graphs(),
+            "metal-rt backend does not yet support MaterialGraph shading; call try_render_scene or use --backend cpu"
+        );
         let mut temp = Self {
             device: self.device.clone(),
             queue: self.queue.clone(),
@@ -270,6 +278,7 @@ impl MetalRtSession {
             cache: None,
             adapter: self.adapter.clone(),
         };
+        #[allow(deprecated)]
         temp.render_scene_cached(scene, cam, set, grade, denoise)
     }
 
@@ -277,6 +286,9 @@ impl MetalRtSession {
     /// `scene` according to [`SceneDepsGraph`] dirty flags, then traces `cam` on Apple Silicon RT
     /// cores and finishes with the CPU reference [`develop`] post pipeline (plus optional
     /// guiding-pass denoising via [`crate::denoise`]).
+    #[deprecated(
+        note = "use try_render_scene_cached to fail explicitly on MaterialGraph scenes instead of panicking"
+    )]
     pub fn render_scene_cached(
         &mut self,
         scene: &Scene,
@@ -285,6 +297,10 @@ impl MetalRtSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
+        assert!(
+            !scene.has_material_graphs(),
+            "metal-rt backend does not yet support MaterialGraph shading; call try_render_scene_cached or use --backend cpu"
+        );
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
         let spp = set.spp.max(1);

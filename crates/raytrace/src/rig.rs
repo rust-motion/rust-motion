@@ -54,10 +54,10 @@ pub fn mat4_transform_vector(m: &[f32; 16], v: V3) -> V3 {
     )
 }
 
-/// Transforms a surface normal by the inverse-transpose (cofactor matrix) of `m`'s upper 3×3
-/// block, staying accurate under non-uniform and mirrored bone/node scales.
+/// Transforms a surface normal by the unnormalized inverse-transpose `(M⁻¹)ᵀ` of `m`'s upper
+/// 3×3 block so weighted multi-bone blends preserve exact relative scaling before normalizing.
 #[inline]
-pub fn mat4_inverse_transpose_vector(m: &[f32; 16], n: V3) -> V3 {
+pub fn mat4_inverse_transpose_vector_raw(m: &[f32; 16], n: V3) -> V3 {
     let c0 = v3(m[0], m[1], m[2]);
     let c1 = v3(m[4], m[5], m[6]);
     let c2 = v3(m[8], m[9], m[10]);
@@ -66,10 +66,16 @@ pub fn mat4_inverse_transpose_vector(m: &[f32; 16], n: V3) -> V3 {
     let cof2 = c0.cross(c1);
     let det = c0.dot(cof0);
     if !det.is_finite() || det.abs() < 1e-12 {
-        return n.norm();
+        return n;
     }
-    let sign = if det < 0.0 { -1.0 } else { 1.0 };
-    (cof0 * n.x + cof1 * n.y + cof2 * n.z).norm() * sign
+    (cof0 * n.x + cof1 * n.y + cof2 * n.z) * (1.0 / det)
+}
+
+/// Transforms a surface normal by the inverse-transpose (cofactor matrix) of `m`'s upper 3×3
+/// block, staying accurate under non-uniform and mirrored bone/node scales.
+#[inline]
+pub fn mat4_inverse_transpose_vector(m: &[f32; 16], n: V3) -> V3 {
+    mat4_inverse_transpose_vector_raw(m, n).norm()
 }
 
 /// One joint (bone) in a [`Skeleton`].
@@ -239,7 +245,7 @@ pub fn apply_skinning(
                 continue;
             };
             bp += mat4_transform_point(skin_mat, p) * w;
-            bn += mat4_inverse_transpose_vector(skin_mat, nm) * w;
+            bn += mat4_inverse_transpose_vector_raw(skin_mat, nm) * w;
             used_weight += w;
         }
         if used_weight <= 1e-6 {

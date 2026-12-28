@@ -45,8 +45,12 @@ fn metal_rt_backend_reports_available_and_matches_cpu_oracle() {
         let cpu_rgb =
             rust_motion_raytrace::post::develop(&cpu_lin, set.width, set.height, &art.grade);
 
-        let rt_first = session.render_scene(&art.scene, &art.camera, &set, &art.grade, false);
-        let rt_second = session.render_scene(&art.scene, &art.camera, &set, &art.grade, false);
+        let rt_first = session
+            .try_render_scene(&art.scene, &art.camera, &set, &art.grade, false)
+            .expect("metal-rt render");
+        let rt_second = session
+            .try_render_scene(&art.scene, &art.camera, &set, &art.grade, false)
+            .expect("metal-rt repeat");
         assert_eq!(
             rt_first.rgb, rt_second.rgb,
             "{name}: metal-rt must repeat deterministically"
@@ -65,7 +69,9 @@ fn metal_rt_backend_reports_available_and_matches_cpu_oracle() {
             "{name}: MetalRT PSNR too low vs CPU oracle ({psnr:.2} dB)"
         );
 
-        let rt_dn = session.render_scene(&art.scene, &art.camera, &set, &art.grade, true);
+        let rt_dn = session
+            .try_render_scene(&art.scene, &art.camera, &set, &art.grade, true)
+            .expect("metal-rt denoise");
         assert!(rt_dn.denoised);
         assert_eq!(rt_dn.rgb.len(), set.width * set.height * 3);
     }
@@ -91,7 +97,9 @@ fn metal_rt_persistent_cache_reuses_blas_and_tlas_across_frames() {
     };
 
     // Frame 0: initial build (1 BLAS, 1 TLAS, 1 material upload).
-    let _f0 = session.render_scene_cached(&art.scene, &art.camera, &set, &art.grade, false);
+    let _f0 = session
+        .try_render_scene_cached(&art.scene, &art.camera, &set, &art.grade, false)
+        .expect("frame 0");
     assert_eq!(session.stats().blas_rebuilds, 1);
     assert_eq!(session.stats().tlas_rebuilds, 1);
     assert_eq!(session.stats().material_uploads, 1);
@@ -99,9 +107,13 @@ fn metal_rt_persistent_cache_reuses_blas_and_tlas_across_frames() {
     // Frames 1 & 2: camera-only orbit -> ZERO BLAS/TLAS rebuilds, ZERO material uploads!
     let mut cam1 = art.camera;
     cam1.eye.x += 0.8;
-    let _f1 = session.render_scene_cached(&art.scene, &cam1, &set, &art.grade, false);
+    let _f1 = session
+        .try_render_scene_cached(&art.scene, &cam1, &set, &art.grade, false)
+        .expect("frame 1");
     cam1.eye.x += 0.8;
-    let _f2 = session.render_scene_cached(&art.scene, &cam1, &set, &art.grade, false);
+    let _f2 = session
+        .try_render_scene_cached(&art.scene, &cam1, &set, &art.grade, false)
+        .expect("frame 2");
     assert_eq!(session.stats().blas_rebuilds, 1);
     assert_eq!(session.stats().tlas_rebuilds, 1);
     assert_eq!(session.stats().material_uploads, 1);
@@ -120,7 +132,9 @@ fn metal_rt_persistent_cache_reuses_blas_and_tlas_across_frames() {
             orig_t.t + rust_motion_raytrace::v3(0.4, 0.0, 0.0),
         ),
     );
-    let _f3 = session.render_scene_cached(&mat_scene, &art.camera, &set, &art.grade, false);
+    let _f3 = session
+        .try_render_scene_cached(&mat_scene, &art.camera, &set, &art.grade, false)
+        .expect("frame 3");
     assert_eq!(
         session.stats().blas_rebuilds,
         1,

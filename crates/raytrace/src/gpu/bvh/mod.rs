@@ -389,6 +389,7 @@ impl GpuBvhSession {
                 "gpu-bvh backend does not yet support MaterialGraph shading; use --backend cpu",
             );
         }
+        #[allow(deprecated)]
         Ok(self.render_scene(scene, cam, set, grade, denoise))
     }
 
@@ -407,11 +408,15 @@ impl GpuBvhSession {
                 "gpu-bvh backend does not yet support MaterialGraph shading; use --backend cpu",
             );
         }
+        #[allow(deprecated)]
         Ok(self.render_flattened(scene, flat, cam, set, grade, denoise))
     }
 
     /// Traces a CPU [`Scene`] on the GPU BVH path tracer and applies the exact same CPU
     /// [`develop`] post pipeline (plus optional guiding-pass denoising via [`crate::denoise`]).
+    #[deprecated(
+        note = "use try_render_scene to fail explicitly on MaterialGraph scenes instead of panicking"
+    )]
     pub fn render_scene(
         &self,
         scene: &Scene,
@@ -420,11 +425,19 @@ impl GpuBvhSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
+        assert!(
+            !scene.has_material_graphs(),
+            "gpu-bvh backend does not yet support MaterialGraph shading; call try_render_scene or use --backend cpu"
+        );
         let flat = flatten_scene(scene);
+        #[allow(deprecated)]
         self.render_flattened(scene, &flat, cam, set, grade, denoise)
     }
 
     /// Traces a pre-flattened scene (avoids re-uploading static geometry across camera frames).
+    #[deprecated(
+        note = "use try_render_flattened to fail explicitly on MaterialGraph scenes instead of panicking"
+    )]
     pub fn render_flattened(
         &self,
         scene: &Scene,
@@ -434,6 +447,10 @@ impl GpuBvhSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
+        assert!(
+            !scene.has_material_graphs(),
+            "gpu-bvh backend does not yet support MaterialGraph shading; call try_render_flattened or use --backend cpu"
+        );
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
         let spp = set.spp.max(1);
