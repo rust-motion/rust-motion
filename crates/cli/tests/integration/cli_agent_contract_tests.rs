@@ -695,6 +695,43 @@ fn validate_project_accepts_a_composition_a_host_registers() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// A project that `validate-project` rejects exits with the validation code, as `validate` does.
+#[test]
+fn validate_project_exits_with_the_validation_code() {
+    let dir = tmp_dir("rejected_project");
+    fs::write(dir.join("empty.rust_motion.json"), "{}").unwrap();
+    fs::write(
+        dir.join("no-asset.rust_motion.json"),
+        serde_json::json!({
+            "version": 1,
+            "composition": "HelloWorld",
+            "settings": {"width": 64, "height": 64, "fps": 30.0, "duration": 2},
+            "assets": [{"id": "logo", "path": "gone.png"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for name in [
+        "empty.rust_motion.json",
+        "no-asset.rust_motion.json",
+        "not-there.rust_motion.json",
+    ] {
+        let output = Command::new(cli_bin())
+            .arg("validate-project")
+            .arg(dir.join(name))
+            .output()
+            .expect("validate-project command executes");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(4), "{name}: {stderr}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(
+            stderr.contains("Project validation failed"),
+            "{name}: {stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_project_file_named_without_a_directory_is_validated() {
     let dir = tmp_dir("bare_project");
