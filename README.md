@@ -153,7 +153,7 @@ Output is H.264 MP4 with AAC audio, animated GIF, lossless RMLC, or PNG, JPEG an
 ```bash
 rust-motion skill install                 # teaches your coding agent the workflow
 rust-motion validate --script video.rhai  # finds errors before a render
-rust-motion --json doctor                 # machine-readable output on any command
+rust-motion --json doctor                 # machine-readable output
 ```
 
 - **Live editing over MCP.** `rust-motion mcp --project video.rust_motion.json` lets an agent edit a project while you watch it in the browser, and edit it yourself at the same time. With Claude Code: `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`. See [the MCP guide](docs/user-guide/cli.md#313-mcp).
@@ -220,7 +220,7 @@ rust-motion scene3d render --preset jelly --tier final -o jelly.png
 rust-motion scene3d inspect examples/3d/hearts.json   # exposure, framing and focus as numbers
 ```
 
-In a composition, the `Scene3D` viewport draws 3D meshes, including glTF models, inside a 2D frame. It is part of the stable scene types and is drawn by both the CPU and the GPU backend: see [3D scene rendering](docs/user-guide/scene3d-rendering.md).
+In a composition, the `Scene3D` viewport draws 3D geometry (primitives, extruded SVG paths, and meshes, including ones decoded from glTF) inside a 2D frame. It is part of the stable scene types and is drawn by both the CPU and the GPU backend: see [3D scene rendering](docs/user-guide/scene3d-rendering.md).
 
 ---
 

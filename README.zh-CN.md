@@ -153,7 +153,7 @@ rust_motion.render_script("hello.rhai", "output.mp4",
 ```bash
 rust-motion skill install                 # 教编程智能体掌握工作流程
 rust-motion validate --script video.rhai  # 在渲染前发现错误
-rust-motion --json doctor                 # 任何命令都可输出机器可读结果
+rust-motion --json doctor                 # 输出机器可读结果
 ```
 
 - **通过 MCP 实时编辑。** `rust-motion mcp --project video.rust_motion.json` 让智能体编辑项目,你在浏览器中观看,也可以同时自己编辑。在 Claude Code 中:`claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`。参见 [MCP 指南](docs/user-guide/cli.md#313-mcp)。
@@ -220,7 +220,7 @@ rust-motion scene3d render --preset jelly --tier final -o jelly.png
 rust-motion scene3d inspect examples/3d/hearts.json   # 以数值给出曝光、构图和对焦
 ```
 
-在合成中,`Scene3D` 视口可在 2D 画面内绘制包括 glTF 模型在内的 3D 网格。它属于稳定的场景类型,CPU 和 GPU 后端都能绘制:参见 [3D 场景渲染](docs/user-guide/scene3d-rendering.md)。
+在合成中,`Scene3D` 视口可在 2D 画面内绘制 3D 几何体(基本图元、挤出的 SVG 路径,以及包括从 glTF 解码得到的网格)。它属于稳定的场景类型,CPU 和 GPU 后端都能绘制:参见 [3D 场景渲染](docs/user-guide/scene3d-rendering.md)。
 
 ---
 

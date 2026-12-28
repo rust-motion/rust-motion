@@ -153,7 +153,7 @@ rust_motion.render_script("hello.rhai", "output.mp4",
 ```bash
 rust-motion skill install                 # 코딩 에이전트에게 작업 흐름을 가르칩니다
 rust-motion validate --script video.rhai  # 렌더링 전에 오류를 찾습니다
-rust-motion --json doctor                 # 모든 명령에서 기계가 읽는 출력
+rust-motion --json doctor                 # 기계가 읽는 출력
 ```
 
 - **MCP 실시간 편집.** `rust-motion mcp --project video.rust_motion.json`을 쓰면 에이전트가 프로젝트를 편집하는 모습을 브라우저에서 지켜보면서, 동시에 직접 편집할 수도 있습니다. Claude Code에서는 `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`. [MCP 안내](docs/user-guide/cli.md#313-mcp)를 보세요.
@@ -220,7 +220,7 @@ rust-motion scene3d render --preset jelly --tier final -o jelly.png
 rust-motion scene3d inspect examples/3d/hearts.json   # 노출, 구도, 초점을 수치로
 ```
 
-컴포지션 안에서는 `Scene3D` 뷰포트가 glTF 모델을 포함한 3D 메시를 2D 프레임 안에 그립니다. 안정(stable) 씬 타입의 일부이며 CPU와 GPU 백엔드가 모두 그립니다. [3D 씬 렌더링](docs/user-guide/scene3d-rendering.md)을 보세요.
+컴포지션 안에서는 `Scene3D` 뷰포트가 3D 지오메트리(기본 도형, 돌출한 SVG 경로, glTF에서 디코드한 것을 포함한 메시)를 2D 프레임 안에 그립니다. 안정(stable) 씬 타입의 일부이며 CPU와 GPU 백엔드가 모두 그립니다. [3D 씬 렌더링](docs/user-guide/scene3d-rendering.md)을 보세요.
 
 ---
 

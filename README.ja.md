@@ -153,7 +153,7 @@ rust_motion.render_script("hello.rhai", "output.mp4",
 ```bash
 rust-motion skill install                 # コーディングエージェントに作業手順を教えます
 rust-motion validate --script video.rhai  # レンダリング前にエラーを見つけます
-rust-motion --json doctor                 # どのコマンドでも機械可読な出力
+rust-motion --json doctor                 # 機械可読な出力
 ```
 
 - **MCP によるライブ編集。** `rust-motion mcp --project video.rust_motion.json` を使うと、エージェントがプロジェクトを編集する様子をブラウザで見ながら、同時に自分でも編集できます。Claude Code では `claude mcp add rust-motion -- rust-motion mcp --project /absolute/path/video.rust_motion.json --open`。[MCP ガイド](docs/user-guide/cli.md#313-mcp)を参照してください。
@@ -220,7 +220,7 @@ rust-motion scene3d render --preset jelly --tier final -o jelly.png
 rust-motion scene3d inspect examples/3d/hearts.json   # 露出、構図、ピントを数値で
 ```
 
-コンポジションでは、`Scene3D` ビューポートが glTF モデルを含む 3D メッシュを 2D フレームの中に描きます。安定版のシーン型の一部で、CPU と GPU の両方のバックエンドが描画します。[3D シーンレンダリング](docs/user-guide/scene3d-rendering.md)を参照してください。
+コンポジションでは、`Scene3D` ビューポートが 3D ジオメトリ (基本図形、押し出した SVG パス、glTF からデコードしたものを含むメッシュ) を 2D フレームの中に描きます。安定版のシーン型の一部で、CPU と GPU の両方のバックエンドが描画します。[3D シーンレンダリング](docs/user-guide/scene3d-rendering.md)を参照してください。
 
 ---
 
