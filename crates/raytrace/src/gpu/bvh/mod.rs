@@ -9,6 +9,7 @@
 //! Per ADR 0014, the CPU path tracer remains the reference oracle.
 
 use crate::gpu::{GpuError, GpuRendered};
+use crate::material_graph::WrapMode;
 use crate::math::{v3, PI, V3};
 use crate::post::{develop, Grade};
 use crate::render::{Camera, Settings};
@@ -66,6 +67,11 @@ struct GpuTri {
     n0_pad: [f32; 4],
     n1_pad: [f32; 4],
     n2_pad: [f32; 4],
+    uv0_uv1: [f32; 4],
+    uv2_pad: [f32; 4],
+    t0: [f32; 4],
+    t1: [f32; 4],
+    t2: [f32; 4],
 }
 
 #[repr(C)]
@@ -81,8 +87,55 @@ struct GpuInstance {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuMaterial {
-    base_rough: [f32; 4], // base.rgb, roughness
-    props: [f32; 4],      // f0, glow, grain, sheen
+    base_rough: [f32; 4],     // base.rgb, roughness
+    props: [f32; 4],          // f0, glow, grain, sheen
+    emission_metal: [f32; 4], // emission.rgb, metallic
+    tex_ids: [i32; 4],        // base_color, metallic_roughness, normal, emissive (-1 = none)
+    tex_params: [f32; 4],     // normal_scale, 0, 0, 0
+}
+
+fn wrap_code(w: WrapMode) -> u32 {
+    match w {
+        WrapMode::Repeat => 0,
+        WrapMode::ClampToEdge => 1,
+        WrapMode::MirroredRepeat => 2,
+    }
+}
+
+/// Shared texture atlas packer used by both `gpu-bvh` (WGSL) and `metal-rt` (MSL).
+pub(crate) fn pack_texture_atlas(scene: &Scene) -> (Vec<[f32; 4]>, Vec<[u32; 4]>) {
+    let mut atlas: Vec<[f32; 4]> = Vec::new();
+    let mut table: Vec<[u32; 4]> = Vec::with_capacity(scene.textures.len());
+    for tex in &scene.textures {
+        let offset = atlas.len() as u32;
+        atlas.extend_from_slice(&tex.data);
+        let wrap = wrap_code(tex.wrap_u) | (wrap_code(tex.wrap_v) << 8);
+        table.push([offset, tex.width as u32, tex.height as u32, wrap]);
+    }
+    if atlas.is_empty() {
+        atlas.push([1.0, 1.0, 1.0, 1.0]);
+    }
+    if table.is_empty() {
+        table.push([0, 1, 1, 0]);
+    }
+    (atlas, table)
+}
+
+/// Packs texture descriptors and texels into a single storage buffer (`[descriptors..., texels...]`)
+/// so `gpu-bvh` stays strictly within WebGPU's default 8-storage-buffer-per-stage limit.
+fn pack_combined_tex_buffer(atlas: &[[f32; 4]], table: &[[u32; 4]]) -> Vec<[f32; 4]> {
+    let header_len = table.len() as u32;
+    let mut buf = Vec::with_capacity(table.len() + atlas.len());
+    for &[off, w, h, wrap] in table {
+        buf.push([
+            f32::from_bits(off + header_len),
+            f32::from_bits(w),
+            f32::from_bits(h),
+            f32::from_bits(wrap),
+        ]);
+    }
+    buf.extend_from_slice(atlas);
+    buf
 }
 
 #[repr(C)]
@@ -130,6 +183,7 @@ pub struct FlattenedScene {
     tris: Vec<GpuTri>,
     instances: Vec<GpuInstance>,
     materials: Vec<GpuMaterial>,
+    tex_combined: Vec<[f32; 4]>,
     boxes: [GpuSoftbox; MAX_SOFTBOXES],
     box_count: u32,
     has_instances: bool,
@@ -193,9 +247,30 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
         }
         for tri in &mesh.tris {
             let (idx, slot) = mesh.data.tris[tri.source as usize];
-            let n0 = mesh.data.nrm[idx[0] as usize];
-            let n1 = mesh.data.nrm[idx[1] as usize];
-            let n2 = mesh.data.nrm[idx[2] as usize];
+            let (i0, i1, i2) = (idx[0] as usize, idx[1] as usize, idx[2] as usize);
+            let n0 = mesh.data.nrm[i0];
+            let n1 = mesh.data.nrm[i1];
+            let n2 = mesh.data.nrm[i2];
+            let has_uv = mesh.data.uv.len() == mesh.data.pos.len();
+            let uv0 = if has_uv { mesh.data.uv[i0] } else { [0.0, 0.0] };
+            let uv1 = if has_uv { mesh.data.uv[i1] } else { [0.0, 0.0] };
+            let uv2 = if has_uv { mesh.data.uv[i2] } else { [0.0, 0.0] };
+            let has_tan = mesh.data.tangent.len() == mesh.data.pos.len();
+            let t0 = if has_tan {
+                mesh.data.tangent[i0]
+            } else {
+                [1.0, 0.0, 0.0, 1.0]
+            };
+            let t1 = if has_tan {
+                mesh.data.tangent[i1]
+            } else {
+                [1.0, 0.0, 0.0, 1.0]
+            };
+            let t2 = if has_tan {
+                mesh.data.tangent[i2]
+            } else {
+                [1.0, 0.0, 0.0, 1.0]
+            };
             tris.push(GpuTri {
                 v0_mat: [tri.v0.x, tri.v0.y, tri.v0.z, slot as f32],
                 e1_pad: [tri.e1.x, tri.e1.y, tri.e1.z, 0.0],
@@ -203,6 +278,16 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
                 n0_pad: [n0.x, n0.y, n0.z, 0.0],
                 n1_pad: [n1.x, n1.y, n1.z, 0.0],
                 n2_pad: [n2.x, n2.y, n2.z, 0.0],
+                uv0_uv1: [uv0[0], uv0[1], uv1[0], uv1[1]],
+                uv2_pad: [
+                    uv2[0],
+                    uv2[1],
+                    f32::from(has_uv as u8),
+                    f32::from(has_tan as u8),
+                ],
+                t0,
+                t1,
+                t2,
             });
         }
     }
@@ -211,11 +296,34 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
     for &inst_id in &scene.tlas.order {
         let inst = &scene.instances[inst_id as usize];
         let mat_off = materials.len() as u32;
-        for m in &inst.materials {
-            materials.push(GpuMaterial {
-                base_rough: [m.base.x, m.base.y, m.base.z, m.roughness],
-                props: [m.f0, m.glow, m.grain, m.sheen],
-            });
+        for (slot, m) in inst.materials.iter().enumerate() {
+            if let Some(lm) = scene.lowered_material_for(inst, slot) {
+                materials.push(GpuMaterial {
+                    base_rough: [
+                        lm.base_color.x,
+                        lm.base_color.y,
+                        lm.base_color.z,
+                        lm.roughness,
+                    ],
+                    props: [lm.f0, 0.0, 0.0, lm.sheen],
+                    emission_metal: [lm.emission.x, lm.emission.y, lm.emission.z, lm.metallic],
+                    tex_ids: [
+                        lm.base_color_tex.map_or(-1, |i| i as i32),
+                        lm.metallic_roughness_tex.map_or(-1, |i| i as i32),
+                        lm.normal_tex.map_or(-1, |i| i as i32),
+                        lm.emissive_tex.map_or(-1, |i| i as i32),
+                    ],
+                    tex_params: [lm.normal_scale, 0.0, 0.0, 0.0],
+                });
+            } else {
+                materials.push(GpuMaterial {
+                    base_rough: [m.base.x, m.base.y, m.base.z, m.roughness],
+                    props: [m.f0, m.glow, m.grain, m.sheen],
+                    emission_metal: [0.0; 4],
+                    tex_ids: [-1; 4],
+                    tex_params: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
         }
         let o = &inst.to_object;
         instances.push(GpuInstance {
@@ -252,6 +360,11 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
             n0_pad: [0.0; 4],
             n1_pad: [0.0; 4],
             n2_pad: [0.0; 4],
+            uv0_uv1: [0.0; 4],
+            uv2_pad: [0.0; 4],
+            t0: [1.0, 0.0, 0.0, 1.0],
+            t1: [1.0, 0.0, 0.0, 1.0],
+            t2: [1.0, 0.0, 0.0, 1.0],
         });
     }
     if instances.is_empty() {
@@ -267,8 +380,13 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
         materials.push(GpuMaterial {
             base_rough: [0.5, 0.5, 0.5, 0.5],
             props: [0.04, 0.0, 0.0, 0.0],
+            emission_metal: [0.0; 4],
+            tex_ids: [-1; 4],
+            tex_params: [1.0, 0.0, 0.0, 0.0],
         });
     }
+    let (tex_atlas, tex_table) = pack_texture_atlas(scene);
+    let tex_combined = pack_combined_tex_buffer(&tex_atlas, &tex_table);
 
     let mut boxes = [GpuSoftbox::default(); MAX_SOFTBOXES];
     let box_count = scene.env.boxes.len().min(MAX_SOFTBOXES);
@@ -298,6 +416,7 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
         tris,
         instances,
         materials,
+        tex_combined,
         boxes,
         box_count: box_count as u32,
         has_instances,
@@ -375,7 +494,7 @@ impl GpuBvhSession {
     }
 
     /// Traces a CPU [`Scene`] on the GPU BVH path tracer, returning an explicit error when the
-    /// scene uses [`crate::MaterialGraph`] shading not yet lowered to WGSL (ADR 0014).
+    /// scene uses custom [`crate::MaterialGraph`] topologies not lowerable to WGSL (ADR 0014).
     pub fn try_render_scene(
         &self,
         scene: &Scene,
@@ -384,16 +503,16 @@ impl GpuBvhSession {
         grade: &Grade,
         denoise: bool,
     ) -> Result<GpuRendered, &'static str> {
-        if scene.has_material_graphs() {
+        if scene.has_unsupported_gpu_materials() {
             return Err(
-                "gpu-bvh backend does not yet support MaterialGraph shading; use --backend cpu",
+                "gpu-bvh backend does not support this custom MaterialGraph topology; use --backend cpu",
             );
         }
         #[allow(deprecated)]
         Ok(self.render_scene(scene, cam, set, grade, denoise))
     }
 
-    /// Traces a pre-flattened scene, failing explicitly when `scene` uses [`crate::MaterialGraph`].
+    /// Traces a pre-flattened scene, failing explicitly on unsupported custom [`crate::MaterialGraph`].
     pub fn try_render_flattened(
         &self,
         scene: &Scene,
@@ -403,9 +522,9 @@ impl GpuBvhSession {
         grade: &Grade,
         denoise: bool,
     ) -> Result<GpuRendered, &'static str> {
-        if scene.has_material_graphs() {
+        if scene.has_unsupported_gpu_materials() {
             return Err(
-                "gpu-bvh backend does not yet support MaterialGraph shading; use --backend cpu",
+                "gpu-bvh backend does not support this custom MaterialGraph topology; use --backend cpu",
             );
         }
         #[allow(deprecated)]
@@ -415,7 +534,7 @@ impl GpuBvhSession {
     /// Traces a CPU [`Scene`] on the GPU BVH path tracer and applies the exact same CPU
     /// [`develop`] post pipeline (plus optional guiding-pass denoising via [`crate::denoise`]).
     #[deprecated(
-        note = "use try_render_scene to fail explicitly on MaterialGraph scenes instead of panicking"
+        note = "use try_render_scene to fail explicitly on unsupported MaterialGraph scenes"
     )]
     pub fn render_scene(
         &self,
@@ -426,8 +545,8 @@ impl GpuBvhSession {
         denoise: bool,
     ) -> GpuRendered {
         assert!(
-            !scene.has_material_graphs(),
-            "gpu-bvh backend does not yet support MaterialGraph shading; call try_render_scene or use --backend cpu"
+            !scene.has_unsupported_gpu_materials(),
+            "gpu-bvh backend does not support this custom MaterialGraph topology; call try_render_scene or use --backend cpu"
         );
         let flat = flatten_scene(scene);
         #[allow(deprecated)]
@@ -436,7 +555,7 @@ impl GpuBvhSession {
 
     /// Traces a pre-flattened scene (avoids re-uploading static geometry across camera frames).
     #[deprecated(
-        note = "use try_render_flattened to fail explicitly on MaterialGraph scenes instead of panicking"
+        note = "use try_render_flattened to fail explicitly on unsupported MaterialGraph scenes"
     )]
     pub fn render_flattened(
         &self,
@@ -448,8 +567,8 @@ impl GpuBvhSession {
         denoise: bool,
     ) -> GpuRendered {
         assert!(
-            !scene.has_material_graphs(),
-            "gpu-bvh backend does not yet support MaterialGraph shading; call try_render_flattened or use --backend cpu"
+            !scene.has_unsupported_gpu_materials(),
+            "gpu-bvh backend does not support this custom MaterialGraph topology; call try_render_flattened or use --backend cpu"
         );
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
@@ -535,6 +654,11 @@ impl GpuBvhSession {
             contents: bytemuck::cast_slice(&flat.materials),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let tex_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("bvh_textures"),
+            contents: bytemuck::cast_slice(&flat.tex_combined),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
 
         let out_size = u64::from(width) * u64::from(height) * 16;
         let accum = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -597,6 +721,10 @@ impl GpuBvhSession {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: guide_n_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: tex_buf.as_entire_binding(),
                 },
             ],
         });

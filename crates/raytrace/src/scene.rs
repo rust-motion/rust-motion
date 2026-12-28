@@ -1,6 +1,8 @@
 //! Instanced triangle meshes over a ground plane, lit by softboxes and a gradient sky.
 
 use crate::bvh::{Aabb, Bvh};
+#[cfg(feature = "gpu")]
+use crate::material_graph::LoweredMaterial;
 use crate::material_graph::{MaterialGraph, TextureImage};
 use crate::math::{v3, Affine, V3};
 use crate::rng::hash2;
@@ -90,6 +92,8 @@ pub struct MeshData {
     pub nrm: Vec<V3>,
     /// Optional per-vertex UV coordinates (`TEXCOORD_0`). Empty for legacy procedural meshes.
     pub uv: Vec<[f32; 2]>,
+    /// Optional secondary UV coordinates (`TEXCOORD_1`). Empty for legacy procedural meshes.
+    pub uv1: Vec<[f32; 2]>,
     /// Optional per-vertex tangent vector `(tx, ty, tz, handedness)`.
     pub tangent: Vec<[f32; 4]>,
     /// Vertex indices and a material slot per triangle.
@@ -561,12 +565,36 @@ impl Scene {
     }
 
     /// Returns `true` if any instance slot in this scene evaluates a [`MaterialGraph`].
-    /// GPU backends that do not yet lower `MaterialGraph` shaders use this to fail explicitly
-    /// instead of silently downgrading to flat materials (ADR 0014).
     pub fn has_material_graphs(&self) -> bool {
         self.instances
             .iter()
             .any(|inst| inst.material_graphs.iter().any(Option::is_some))
+    }
+
+    /// Returns `true` if any active [`MaterialGraph`] in this scene cannot be lowered to a GPU
+    /// [`LoweredMaterial`] descriptor for WGSL/MSL (`gpu-bvh` / `metal-rt`).
+    pub fn has_unsupported_gpu_materials(&self) -> bool {
+        for inst in &self.instances {
+            for gid in inst.material_graphs.iter().flatten() {
+                let Some(graph) = self.material_graphs.get(*gid) else {
+                    return true;
+                };
+                if graph.lower_principled().is_none() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn lowered_material_for(
+        &self,
+        inst: &Instance,
+        slot: usize,
+    ) -> Option<LoweredMaterial> {
+        let gid = inst.material_graphs.get(slot).copied().flatten()?;
+        self.material_graphs.get(gid)?.lower_principled()
     }
 
     /// Returns the stable name of each instance in order.

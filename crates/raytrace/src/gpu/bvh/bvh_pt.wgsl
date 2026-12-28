@@ -24,6 +24,11 @@ struct Tri {
     n0_pad: vec4<f32>, // n0.xyz, 0
     n1_pad: vec4<f32>, // n1.xyz, 0
     n2_pad: vec4<f32>, // n2.xyz, 0
+    uv0_uv1: vec4<f32>,
+    uv2_pad: vec4<f32>, // uv2.xy, has_uv, has_tan
+    t0: vec4<f32>,
+    t1: vec4<f32>,
+    t2: vec4<f32>,
 }
 
 struct Instance {
@@ -37,8 +42,11 @@ struct Instance {
 }
 
 struct Material {
-    base_rough: vec4<f32>, // base.rgb, roughness
-    props: vec4<f32>,      // f0, glow, grain, sheen
+    base_rough: vec4<f32>,     // base.rgb, roughness
+    props: vec4<f32>,          // f0, glow, grain, sheen
+    emission_metal: vec4<f32>, // emission.rgb, metallic
+    tex_ids: vec4<i32>,        // base_color, metallic_roughness, normal, emissive
+    tex_params: vec4<f32>,     // normal_scale, 0, 0, 0
 }
 
 struct Softbox {
@@ -73,6 +81,57 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> accum: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> guide_a: array<vec4<f32>>; // albedo.rgb, depth
 @group(0) @binding(7) var<storage, read_write> guide_n: array<vec4<f32>>; // normal.rgb, luma_sq
+@group(0) @binding(8) var<storage, read> tex_data: array<vec4<f32>>; // [descriptors..., texels...]
+
+fn wrap_coord(t: f32, mode: u32) -> f32 {
+    if (mode == 1u) {
+        return clamp(t, 0.0, 1.0);
+    }
+    if (mode == 2u) {
+        let p = t - 2.0 * floor(t * 0.5);
+        return select(p, 2.0 - p, p > 1.0);
+    }
+    return t - floor(t);
+}
+
+fn sample_tex(tex_id: i32, uv: vec2<f32>) -> vec4<f32> {
+    let raw_desc = tex_data[u32(tex_id)];
+    let off = bitcast<u32>(raw_desc.x);
+    let w = max(bitcast<u32>(raw_desc.y), 1u);
+    let h = max(bitcast<u32>(raw_desc.z), 1u);
+    let wrap_bits = bitcast<u32>(raw_desc.w);
+    let wu = wrap_coord(uv.x, wrap_bits & 0xFFu);
+    let wv = wrap_coord(uv.y, (wrap_bits >> 8u) & 0xFFu);
+    let fx = wu * f32(w - 1u);
+    let fy = wv * f32(h - 1u);
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let p00 = tex_data[off + y0 * w + x0];
+    let p10 = tex_data[off + y0 * w + x1];
+    let p01 = tex_data[off + y1 * w + x0];
+    let p11 = tex_data[off + y1 * w + x1];
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn inst_world_tan(inst: Instance, v: vec3<f32>) -> vec3<f32> {
+    // Inverse of `to_object` linear columns gives `to_world` vector transform.
+    let r0 = cross(inst.c1.xyz, inst.c2.xyz);
+    let r1 = cross(inst.c2.xyz, inst.c0.xyz);
+    let r2 = cross(inst.c0.xyz, inst.c1.xyz);
+    let det = dot(inst.c0.xyz, r0);
+    if (abs(det) < 1.0e-12) {
+        return safe_norm(v);
+    }
+    let inv = 1.0 / det;
+    let c0 = vec3<f32>(r0.x, r1.x, r2.x) * inv;
+    let c1 = vec3<f32>(r0.y, r1.y, r2.y) * inv;
+    let c2 = vec3<f32>(r0.z, r1.z, r2.z) * inv;
+    return safe_norm(c0 * v.x + c1 * v.y + c2 * v.z);
+}
 
 var<private> rng_state: u32;
 
@@ -165,6 +224,7 @@ struct Hit {
     ng: vec3<f32>,
     ns: vec3<f32>,
     base: vec3<f32>,
+    emission: vec3<f32>,
     roughness: f32,
     f0: f32,
     glow: f32,
@@ -354,15 +414,48 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         let inst = instances[best_inst];
         let tri = tris[best_tri];
         let hp = ro + rd * best_t;
-        let local_n = tri.n0_pad.xyz * (1.0 - best_u - best_v) + tri.n1_pad.xyz * best_u + tri.n2_pad.xyz * best_v;
+        let w0 = 1.0 - best_u - best_v;
+        let local_n = tri.n0_pad.xyz * w0 + tri.n1_pad.xyz * best_u + tri.n2_pad.xyz * best_v;
         var ng = safe_norm(inst_transpose_vec(inst, cross(tri.e1_pad.xyz, tri.e2_pad.xyz)));
         var ns = safe_norm(inst_transpose_vec(inst, local_n));
         if (dot(ng, rd) > 0.0) { ng = -ng; }
         if (dot(ns, ng) < 0.0) { ns = -ns; }
         let mat_idx = inst.offsets.z + u32(tri.v0_mat.w + 0.5);
         let m = materials[mat_idx];
-        let base = apply_grain(m.base_rough.xyz, m.props.z, hp);
-        return Hit(best_t, hp, ng, ns, base, m.base_rough.w, m.props.x, m.props.y, m.props.z, m.props.w, true);
+        var base = apply_grain(m.base_rough.xyz, m.props.z, hp);
+        var rough = m.base_rough.w;
+        var metal = m.emission_metal.w;
+        var emission = m.emission_metal.xyz;
+        var f0 = m.props.x;
+        let uv = tri.uv0_uv1.xy * w0 + tri.uv0_uv1.zw * best_u + tri.uv2_pad.xy * best_v;
+        if (m.tex_ids.x >= 0) {
+            base = base * sample_tex(m.tex_ids.x, uv).xyz;
+        }
+        if (m.tex_ids.y >= 0) {
+            let mr = sample_tex(m.tex_ids.y, uv);
+            rough = clamp(mr.y, 0.02, 1.0);
+            metal = clamp(mr.z, 0.0, 1.0);
+            let lum = 0.2126 * base.x + 0.7152 * base.y + 0.0722 * base.z;
+            f0 = 0.04 * (1.0 - metal) + clamp(lum, 0.04, 1.0) * metal;
+        }
+        if (m.tex_ids.w >= 0) {
+            emission = emission * sample_tex(m.tex_ids.w, uv).xyz;
+        }
+        if (m.tex_ids.z >= 0) {
+            let lt = tri.t0.xyz * w0 + tri.t1.xyz * best_u + tri.t2.xyz * best_v;
+            let tw = inst_world_tan(inst, lt);
+            let det = dot(inst.c0.xyz, cross(inst.c1.xyz, inst.c2.xyz));
+            let sign_w = select(tri.t0.w, -tri.t0.w, det < 0.0);
+            let t_ortho = safe_norm(tw - ns * dot(ns, tw));
+            let b_vec = cross(ns, t_ortho) * sign_w;
+            let nm = sample_tex(m.tex_ids.z, uv).xyz;
+            let strength = m.tex_params.x;
+            let ts = vec3<f32>((nm.x * 2.0 - 1.0) * strength, (nm.y * 2.0 - 1.0) * strength, max(nm.z * 2.0 - 1.0, 0.05));
+            var pert = safe_norm(t_ortho * ts.x + b_vec * ts.y + ns * ts.z);
+            if (dot(pert, ng) < 0.0) { pert = -pert; }
+            ns = pert;
+        }
+        return Hit(best_t, hp, ng, ns, base, emission, rough, f0, m.props.y, m.props.z, m.props.w, true);
     }
 
     if (best_t < 1.0e29) {
@@ -371,10 +464,10 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         let ks = k * k * (3.0 - 2.0 * k);
         let base = apply_grain(mix(p.ground_base.xyz, p.ground_other.xyz, ks), p.ground_props.z, hp);
         let n = vec3<f32>(0.0, 0.0, 1.0);
-        return Hit(best_t, hp, n, n, base, p.ground_base.w, p.ground_props.x, p.ground_props.y, p.ground_props.z, p.ground_props.w, true);
+        return Hit(best_t, hp, n, n, base, vec3<f32>(0.0), p.ground_base.w, p.ground_props.x, p.ground_props.y, p.ground_props.z, p.ground_props.w, true);
     }
 
-    return Hit(best_t, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.5, 0.04, 0.0, 0.0, 0.0, false);
+    return Hit(best_t, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.5, 0.04, 0.0, 0.0, 0.0, false);
 }
 
 fn occluded_scene(ro: vec3<f32>, rd: vec3<f32>) -> bool {
@@ -642,6 +735,9 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         if (v.z < 1.0e-4) {
             v.z = 1.0e-4;
             v = safe_norm(v);
+        }
+        if (max(max(h.emission.x, h.emission.y), h.emission.z) > 0.0) {
+            out_c += through * h.emission;
         }
         if (h.glow > 0.0) {
             let rim = 1.0 - v.z;

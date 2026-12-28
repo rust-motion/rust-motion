@@ -27,9 +27,48 @@ struct RtInstance {
 };
 
 struct RtMaterial {
-    float4 base_rough; // base.rgb, roughness
-    float4 props;      // f0, glow, grain, sheen
+    float4 base_rough;     // base.rgb, roughness
+    float4 props;          // f0, glow, grain, sheen
+    float4 emission_metal; // emission.rgb, metallic
+    int4   tex_ids;        // base_color, metallic_roughness, normal, emissive
+    float4 tex_params;     // normal_scale, 0, 0, 0
 };
+
+static inline float wrap_coord(float t, uint mode) {
+    if (mode == 1u) return clamp(t, 0.0f, 1.0f);
+    if (mode == 2u) {
+        float p = t - 2.0f * floor(t * 0.5f);
+        return (p > 1.0f) ? (2.0f - p) : p;
+    }
+    return t - floor(t);
+}
+
+static inline float4 sample_tex(
+    device const float4* atlas,
+    device const uint4* table,
+    int tex_id,
+    float2 uv
+) {
+    uint4 desc = table[uint(tex_id)];
+    uint off = desc.x;
+    uint w = max(desc.y, 1u);
+    uint h = max(desc.z, 1u);
+    float wu = wrap_coord(uv.x, desc.w & 0xFFu);
+    float wv = wrap_coord(uv.y, (desc.w >> 8u) & 0xFFu);
+    float fx = wu * float(w - 1u);
+    float fy = wv * float(h - 1u);
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(x0 + 1u, w - 1u);
+    uint y1 = min(y0 + 1u, h - 1u);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    float4 p00 = atlas[off + y0 * w + x0];
+    float4 p10 = atlas[off + y0 * w + x1];
+    float4 p01 = atlas[off + y1 * w + x0];
+    float4 p11 = atlas[off + y1 * w + x1];
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
 
 struct RtSoftbox {
     float4 dir_hu;
@@ -104,6 +143,19 @@ static inline float3 safe_norm(float3 v) {
     return (l > 0.0f) ? (v / l) : float3(0.0f, 0.0f, 1.0f);
 }
 
+static inline float3 inst_world_tan(thread const RtInstance& inst, float3 v) {
+    float3 r0 = cross(inst.c1.xyz, inst.c2.xyz);
+    float3 r1 = cross(inst.c2.xyz, inst.c0.xyz);
+    float3 r2 = cross(inst.c0.xyz, inst.c1.xyz);
+    float det = dot(inst.c0.xyz, r0);
+    if (fabs(det) < 1.0e-12f) return safe_norm(v);
+    float inv = 1.0f / det;
+    float3 c0 = float3(r0.x, r1.x, r2.x) * inv;
+    float3 c1 = float3(r0.y, r1.y, r2.y) * inv;
+    float3 c2 = float3(r0.z, r1.z, r2.z) * inv;
+    return safe_norm(c0 * v.x + c1 * v.y + c2 * v.z);
+}
+
 static inline float3 basis_t(float3 n) {
     float3 helper = (fabs(n.x) < 0.5f) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
     return safe_norm(helper - n * dot(n, helper));
@@ -175,6 +227,7 @@ struct Hit {
     float3 ng;
     float3 ns;
     float3 base;
+    float3 emission;
     float  roughness;
     float  f0;
     float  glow;
@@ -254,7 +307,11 @@ kernel void metal_rt_main(
     device const RtMaterial* materials [[buffer(7)]],
     device float4* accum [[buffer(8)]],
     device float4* guide_a [[buffer(9)]],
-    device float4* guide_n [[buffer(10)]]
+    device float4* guide_n [[buffer(10)]],
+    device const float2* uvs [[buffer(11)]],
+    device const float4* tangents [[buffer(12)]],
+    device const float4* tex_atlas [[buffer(13)]],
+    device const uint4* tex_table [[buffer(14)]]
 ) {
     uint px = gid.x;
     uint py = gid.y;
@@ -366,12 +423,50 @@ kernel void metal_rt_main(
                 uint slot = tri_mats[inst.offsets.z + best_prim];
                 RtMaterial m = materials[inst.offsets.w + slot];
                 float3 hp = ro + rd * hit.t;
+                float w0 = 1.0f - u - v;
+                float2 uv = uvs[i0] * w0 + uvs[i1] * u + uvs[i2] * v;
+                float3 base = apply_grain(m.base_rough.xyz, m.props.z, hp);
+                float rough = m.base_rough.w;
+                float metal = m.emission_metal.w;
+                float3 emission = m.emission_metal.xyz;
+                float f0 = m.props.x;
+                if (m.tex_ids.x >= 0) {
+                    base *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, uv).xyz;
+                }
+                if (m.tex_ids.y >= 0) {
+                    float4 mr = sample_tex(tex_atlas, tex_table, m.tex_ids.y, uv);
+                    rough = clamp(mr.y, 0.02f, 1.0f);
+                    metal = clamp(mr.z, 0.0f, 1.0f);
+                    float lum = 0.2126f * base.x + 0.7152f * base.y + 0.0722f * base.z;
+                    f0 = 0.04f * (1.0f - metal) + clamp(lum, 0.04f, 1.0f) * metal;
+                }
+                if (m.tex_ids.w >= 0) {
+                    emission *= sample_tex(tex_atlas, tex_table, m.tex_ids.w, uv).xyz;
+                }
+                if (m.tex_ids.z >= 0) {
+                    float4 t0 = tangents[i0];
+                    float4 t1 = tangents[i1];
+                    float4 t2 = tangents[i2];
+                    float3 lt = t0.xyz * w0 + t1.xyz * u + t2.xyz * v;
+                    float3 tw = inst_world_tan(inst, lt);
+                    float det = dot(inst.c0.xyz, cross(inst.c1.xyz, inst.c2.xyz));
+                    float sign_w = (det < 0.0f) ? -t0.w : t0.w;
+                    float3 t_ortho = safe_norm(tw - ns * dot(ns, tw));
+                    float3 b_vec = cross(ns, t_ortho) * sign_w;
+                    float3 nm = sample_tex(tex_atlas, tex_table, m.tex_ids.z, uv).xyz;
+                    float strength = m.tex_params.x;
+                    float3 ts = float3((nm.x * 2.0f - 1.0f) * strength, (nm.y * 2.0f - 1.0f) * strength, max(nm.z * 2.0f - 1.0f, 0.05f));
+                    float3 pert = safe_norm(t_ortho * ts.x + b_vec * ts.y + ns * ts.z);
+                    if (dot(pert, ng) < 0.0f) pert = -pert;
+                    ns = pert;
+                }
                 hit.p = hp;
                 hit.ng = ng;
                 hit.ns = ns;
-                hit.base = apply_grain(m.base_rough.xyz, m.props.z, hp);
-                hit.roughness = m.base_rough.w;
-                hit.f0 = m.props.x;
+                hit.base = base;
+                hit.emission = emission;
+                hit.roughness = rough;
+                hit.f0 = f0;
                 hit.glow = m.props.y;
                 hit.sheen = m.props.w;
                 hit.hit = true;
@@ -383,6 +478,7 @@ kernel void metal_rt_main(
                 hit.ng = float3(0.0f, 0.0f, 1.0f);
                 hit.ns = float3(0.0f, 0.0f, 1.0f);
                 hit.base = apply_grain(mix(p.ground_base.xyz, p.ground_other.xyz, ks), p.ground_props.z, hp);
+                hit.emission = float3(0.0f);
                 hit.roughness = p.ground_base.w;
                 hit.f0 = p.ground_props.x;
                 hit.glow = p.ground_props.y;
@@ -425,6 +521,9 @@ kernel void metal_rt_main(
             if (v.z < 1.0e-4f) {
                 v.z = 1.0e-4f;
                 v = safe_norm(v);
+            }
+            if (max(max(hit.emission.x, hit.emission.y), hit.emission.z) > 0.0f) {
+                out_c += through * hit.emission;
             }
             if (hit.glow > 0.0f) {
                 float rim = 1.0f - v.z;

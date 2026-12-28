@@ -197,6 +197,46 @@ impl SocketValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeRef(pub usize);
 
+/// Alpha transparency mode matching glTF 2.0 `alphaMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask {
+        cutoff: f32,
+    },
+    Blend,
+}
+
+/// Color channel selector for packed PBR maps (e.g. glTF metallicRoughness: G=rough, B=metal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorChannel {
+    R,
+    G,
+    B,
+    A,
+}
+
+/// Backend-neutral flat PBR descriptor lowered from a compatible [`MaterialGraph`] for GPU
+/// WGSL/MSL shaders (`gpu-bvh` and `metal-rt`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoweredMaterial {
+    pub base_color: V3,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub f0: f32,
+    pub emission: V3,
+    pub base_color_tex: Option<usize>,
+    pub metallic_roughness_tex: Option<usize>,
+    pub normal_tex: Option<usize>,
+    pub normal_scale: f32,
+    pub emissive_tex: Option<usize>,
+    pub alpha_mode: AlphaMode,
+    pub sheen: f32,
+    pub sss: f32,
+    pub sss_radius: f32,
+}
+
 /// Typed nodes supported by the Material Graph IR.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MaterialNode {
@@ -205,6 +245,11 @@ pub enum MaterialNode {
     TexCoord,
     ImageTexture {
         texture: usize,
+        uv: Option<NodeRef>,
+    },
+    ChannelSelect {
+        texture: usize,
+        channel: ColorChannel,
         uv: Option<NodeRef>,
     },
     NormalMap {
@@ -410,6 +455,22 @@ impl MaterialGraph {
                 }
                 SocketType::Vec3
             }
+            MaterialNode::ChannelSelect { texture, uv, .. } => {
+                if *texture >= texture_count {
+                    return Err(MaterialError::MissingTexture(*texture));
+                }
+                if let Some(u) = uv {
+                    let u_ty = self.visit_check(u.0, texture_count, state, types)?;
+                    if u_ty != SocketType::Vec2 {
+                        return Err(MaterialError::TypeMismatch {
+                            node: u.0,
+                            expected: SocketType::Vec2,
+                            actual: u_ty,
+                        });
+                    }
+                }
+                SocketType::Float
+            }
             MaterialNode::MixColor { a, b, factor } => {
                 let ta = self.visit_check(a.0, texture_count, state, types)?;
                 Self::expect_color_like(a.0, ta)?;
@@ -462,6 +523,122 @@ impl MaterialGraph {
         state[id] = 2;
         types[id] = Some(ty);
         Ok(ty)
+    }
+
+    /// Attempts to lower this graph to a GPU-compatible [`LoweredMaterial`] descriptor.
+    /// Returns `None` for custom DAG topologies (e.g. `MixColor`/`Fresnel`) not yet lowered to
+    /// WGSL/MSL so GPU backends fail explicitly instead of silently simplifying them.
+    pub fn lower_principled(&self) -> Option<LoweredMaterial> {
+        let out = self.output?;
+        let MaterialNode::PrincipledBsdf {
+            base_color,
+            roughness,
+            metallic,
+            emission,
+            normal,
+            sheen,
+            sss,
+            sss_radius,
+            transmission,
+            ior,
+        } = self.nodes.get(out.0)?
+        else {
+            return None;
+        };
+        if *transmission > 0.0 {
+            return None;
+        }
+        let (base_col, base_color_tex) = self.match_color_or_tex(*base_color)?;
+        let (rough_val, rough_mr_tex) = self.match_float_or_channel(*roughness, ColorChannel::G)?;
+        let (metal_val, metal_mr_tex) = match metallic {
+            Some(m) => self.match_float_or_channel(*m, ColorChannel::B)?,
+            None => (0.0, None),
+        };
+        let metallic_roughness_tex = match (rough_mr_tex, metal_mr_tex) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let (emit_col, emissive_tex) = match emission {
+            Some(e) => self.match_color_or_tex(*e)?,
+            None => (V3::ZERO, None),
+        };
+        let (normal_tex, normal_scale) = match normal {
+            Some(n) => match self.nodes.get(n.0)? {
+                MaterialNode::NormalMap {
+                    texture,
+                    strength,
+                    uv,
+                } if self.is_uv0(uv) => (Some(*texture), *strength),
+                _ => return None,
+            },
+            None => (None, 1.0),
+        };
+        let dielectric_f0 = ((*ior - 1.0) / (*ior + 1.0)).powi(2).clamp(0.01, 0.25);
+        let f0 = dielectric_f0 * (1.0 - metal_val) + base_col.lum().clamp(0.04, 1.0) * metal_val;
+        Some(LoweredMaterial {
+            base_color: base_col,
+            roughness: rough_val.clamp(0.02, 1.0),
+            metallic: metal_val.clamp(0.0, 1.0),
+            f0,
+            emission: emit_col,
+            base_color_tex,
+            metallic_roughness_tex,
+            normal_tex,
+            normal_scale,
+            emissive_tex,
+            alpha_mode: AlphaMode::Opaque,
+            sheen: sheen.clamp(0.0, 1.0),
+            sss: sss.clamp(0.0, 1.0),
+            sss_radius: sss_radius.max(0.0),
+        })
+    }
+
+    fn is_uv0(&self, uv: &Option<NodeRef>) -> bool {
+        uv.is_none_or(|r| matches!(self.nodes.get(r.0), Some(MaterialNode::TexCoord)))
+    }
+
+    fn match_color_or_tex(&self, r: NodeRef) -> Option<(V3, Option<usize>)> {
+        match self.nodes.get(r.0)? {
+            MaterialNode::ConstantColor(c) => Some((*c, None)),
+            MaterialNode::ImageTexture { texture, uv } if self.is_uv0(uv) => {
+                Some((V3::splat(1.0), Some(*texture)))
+            }
+            MaterialNode::MultiplyColor { a, b } => {
+                match (self.nodes.get(a.0)?, self.nodes.get(b.0)?) {
+                    (
+                        MaterialNode::ImageTexture { texture, uv },
+                        MaterialNode::ConstantColor(c),
+                    )
+                    | (
+                        MaterialNode::ConstantColor(c),
+                        MaterialNode::ImageTexture { texture, uv },
+                    ) if self.is_uv0(uv) => Some((*c, Some(*texture))),
+                    (MaterialNode::ConstantColor(ca), MaterialNode::ConstantColor(cb)) => {
+                        Some((*ca * *cb, None))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn match_float_or_channel(
+        &self,
+        r: NodeRef,
+        expected: ColorChannel,
+    ) -> Option<(f32, Option<usize>)> {
+        match self.nodes.get(r.0)? {
+            MaterialNode::ConstantFloat(f) => Some((*f, None)),
+            MaterialNode::ChannelSelect {
+                texture,
+                channel,
+                uv,
+            } if *channel == expected && self.is_uv0(uv) => Some((1.0, Some(*texture))),
+            _ => None,
+        }
     }
 
     /// Evaluates an already-validated graph using [`Arc`]-shared textures (zero-copy hot path).
@@ -618,6 +795,37 @@ impl MaterialGraph {
                     .ok_or(MaterialError::MissingTexture(*texture))?;
                 let s = tex.sample(coords[0], coords[1]);
                 Ok(SocketValue::Color(v3(s[0], s[1], s[2])))
+            }
+            MaterialNode::ChannelSelect {
+                texture,
+                channel,
+                uv: uv_in,
+            } => {
+                let coords = match uv_in {
+                    Some(r) => match self.eval_node(r.0, uv, normal, tangent, ndv, textures)? {
+                        SocketValue::Vec2(u) => u,
+                        other => {
+                            return Err(MaterialError::TypeMismatch {
+                                node: r.0,
+                                expected: SocketType::Vec2,
+                                actual: other.ty(),
+                            })
+                        }
+                    },
+                    None => uv,
+                };
+                let tex = textures
+                    .get(*texture)
+                    .map(AsTexture::as_texture)
+                    .ok_or(MaterialError::MissingTexture(*texture))?;
+                let s = tex.sample(coords[0], coords[1]);
+                let v = match channel {
+                    ColorChannel::R => s[0],
+                    ColorChannel::G => s[1],
+                    ColorChannel::B => s[2],
+                    ColorChannel::A => s[3],
+                };
+                Ok(SocketValue::Float(v))
             }
             MaterialNode::NormalMap {
                 texture,
