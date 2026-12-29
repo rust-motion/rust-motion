@@ -23,7 +23,7 @@ rust-motion-media       = { workspace = true }
 rust-motion-media-hwaccel = { workspace = true }
 rust-motion-mcp         = { workspace = true }
 rust-motion-paths       = { workspace = true }
-rust-motion-raytrace    = { workspace = true }
+rust-motion-raytrace    = { workspace = true, features = ["scene-document"] }
 rust-motion-rasterizer  = { workspace = true }
 rust-motion-shapes      = { workspace = true }
 rust-motion-charts      = { workspace = true }

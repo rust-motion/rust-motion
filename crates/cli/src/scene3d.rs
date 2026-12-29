@@ -9,7 +9,7 @@
 
 use crate::args::{
     Scene3dBackend, Scene3dCameraMove, Scene3dCommands, Scene3dPreset, Scene3dRenderArgs,
-    Scene3dTier, Scene3dToneMap, EXIT_GENERAL_ERROR, EXIT_VALIDATION_ERROR,
+    Scene3dRenderer, Scene3dTier, Scene3dToneMap, EXIT_GENERAL_ERROR, EXIT_VALIDATION_ERROR,
 };
 use crate::scene_document;
 use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
@@ -1268,9 +1268,22 @@ fn encode_sequence_to_mp4(
         .map_err(|e| Scene3dFailure::io(format!("MP4 finalize failed: {e}")))
 }
 
+/// Version 2 documents and presets have no preview renderer.
+fn refuse_preview_renderer(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> {
+    if args.renderer == Some(Scene3dRenderer::Preview) {
+        return Err(Scene3dFailure::validation(
+            "--renderer preview draws version 1 scene documents; version 2 documents and presets \
+             are path traced",
+            "invalid_value",
+        ));
+    }
+    Ok(())
+}
+
 fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFailure> {
     validate_render_args(args)?;
     if let Some(preset) = args.preset {
+        refuse_preview_renderer(args)?;
         if is_gpu_preset(preset) {
             return run_gpu_preset_render(args, preset, json_mode);
         }
@@ -1282,8 +1295,12 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
     let text = fs::read_to_string(path)
         .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
     if !scene_document::is_path_tracer_document(&text) {
-        return run_still_render(args, path, &text, json_mode);
+        return match args.renderer {
+            Some(Scene3dRenderer::Path) => run_scene_path_render(args, path, &text, json_mode),
+            _ => run_still_render(args, path, &text, json_mode),
+        };
     }
+    refuse_preview_renderer(args)?;
     let (raw_text, parsed) = read_document(path)?;
     let name = path
         .file_stem()
@@ -1309,6 +1326,7 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
                 &raw_text,
                 timeline,
                 build_elapsed,
+                WorldUp::Camera,
                 json_mode,
             )
         }
@@ -1349,6 +1367,50 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
     }
 }
 
+/// Path traces a version 1 scene document: a still, a frame sequence or a video.
+fn run_scene_path_render(
+    args: &Scene3dRenderArgs,
+    path: &Path,
+    text: &str,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    if args.aperture != 1.0 {
+        return Err(Scene3dFailure::validation(
+            "--aperture has no effect on a version 1 scene document, whose camera has no lens",
+            "invalid_value",
+        ));
+    }
+    if args.denoise && args.backend == Scene3dBackend::Cpu {
+        return Err(Scene3dFailure::validation(
+            "--denoise needs --backend gpu-bvh or metal-rt",
+            "invalid_value",
+        ));
+    }
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
+    let build_start = Instant::now();
+    let scene = scene_document::path_scene(text, scene_document::scene_folder(path))
+        .map_err(scene_failure)?;
+    let timeline = build_effective_timeline(None, args);
+    run_cpu_render_inner(
+        args,
+        scene.artwork,
+        name.to_string(),
+        &scene.source_tag,
+        timeline,
+        build_start.elapsed(),
+        WorldUp::Z,
+        json_mode,
+    )
+}
+
+fn scene_failure(failure: scene_document::DrawError) -> Scene3dFailure {
+    Scene3dFailure {
+        exit_code: EXIT_VALIDATION_ERROR,
+        message: failure.message,
+        code: failure.code,
+    }
+}
+
 /// Draws a version 1 scene document to one PNG with the CPU rasterizer.
 fn run_still_render(
     args: &Scene3dRenderArgs,
@@ -1357,10 +1419,12 @@ fn run_still_render(
     json_mode: bool,
 ) -> Result<(), Scene3dFailure> {
     // Every other option belongs to the path tracer, so none may differ from its default.
-    if *args != Scene3dRenderArgs::plain(args.document.clone(), args.out.clone()) {
+    let mut plain = Scene3dRenderArgs::plain(args.document.clone(), args.out.clone());
+    plain.renderer = args.renderer;
+    if *args != plain {
         return Err(Scene3dFailure::validation(
-            "a version 1 scene document takes only --out; the other render options are for \
-             version 2 documents and presets",
+            "the preview of a version 1 scene document takes only --out; the other render \
+             options need --renderer path",
             "invalid_value",
         ));
     }
@@ -1382,13 +1446,8 @@ fn run_still_render(
             "invalid_value",
         ));
     }
-    let picture = scene_document::draw(text, scene_document::scene_folder(path), None).map_err(
-        |failure| Scene3dFailure {
-            exit_code: EXIT_VALIDATION_ERROR,
-            message: failure.message,
-            code: failure.code,
-        },
-    )?;
+    let picture = scene_document::draw(text, scene_document::scene_folder(path), None)
+        .map_err(scene_failure)?;
     // Drawn before anything is written, so a refused scene leaves an existing file as it was.
     ensure_parent_dir(&out)?;
     fs::write(&out, &picture.png)
@@ -1750,8 +1809,18 @@ fn run_cpu_preset_render(
         &format!("preset:{name}"),
         timeline,
         build_elapsed,
+        WorldUp::Camera,
         json_mode,
     )
+}
+
+/// Which way is up in the world of an artwork, for camera moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorldUp {
+    /// Camera moves apply to the camera as it is (version 2 documents and presets).
+    Camera,
+    /// +Z, the world of a version 1 scene document.
+    Z,
 }
 
 fn run_cpu_render_inner(
@@ -1761,6 +1830,7 @@ fn run_cpu_render_inner(
     source_tag: &str,
     timeline: Option<Timeline>,
     build_elapsed: std::time::Duration,
+    world_up: WorldUp,
     json_mode: bool,
 ) -> Result<(), Scene3dFailure> {
     let started = Instant::now();
@@ -1965,7 +2035,10 @@ fn run_cpu_render_inner(
     // Build reusable backend session (and pre-flattened BVH for gpu-bvh) ONCE per animation.
     let mut anim_session = AnimBackendSession::new(args.backend, &artwork, use_denoise)?;
 
-    let base_cam = artwork.camera;
+    let base_cam = match world_up {
+        WorldUp::Camera => artwork.camera,
+        WorldUp::Z => rust_motion_raytrace::scene_document::to_timeline_camera(artwork.camera),
+    };
     let mut rendered_count = 0u32;
     let mut skipped_count = 0u32;
     let render_start = Instant::now();
@@ -1987,7 +2060,11 @@ fn run_cpu_render_inner(
         let evaluated =
             rust_motion_raytrace::compile_timeline_frame(&tl, frame, base_cam, &node_names)
                 .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
-        artwork.camera = evaluated.camera.into();
+        let camera = evaluated.camera.into();
+        artwork.camera = match world_up {
+            WorldUp::Camera => camera,
+            WorldUp::Z => rust_motion_raytrace::scene_document::from_timeline_camera(camera),
+        };
         let moved = rust_motion_raytrace::apply_evaluated_nodes(
             &mut artwork.scene,
             &base_transforms,

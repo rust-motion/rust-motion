@@ -6,7 +6,9 @@ use rust_motion_rasterizer::scene3d::document::{
     render_png, resolve, DocumentError, ModelCache, Picture, Scene3DDocument,
 };
 use rust_motion_rasterizer::security::{MediaRoot, MediaRootError};
+use rust_motion_raytrace::Artwork;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -76,6 +78,38 @@ pub(crate) fn draw(text: &str, folder: &Path, max_side: Option<u32>) -> Result<P
     render_png(&resolved, max_side).map_err(|message| DrawError {
         code: None,
         message,
+    })
+}
+
+/// A version 1 scene document ready for the path tracer.
+pub(crate) struct PathScene {
+    pub(crate) artwork: Artwork,
+    /// What the picture was made of: the text and every model it names, so that a resumed
+    /// animation does not mix frames of different scenes.
+    pub(crate) source_tag: String,
+}
+
+/// The version 1 scene document `text` for the path tracer. glTF files are read from inside
+/// `folder`.
+pub(crate) fn path_scene(text: &str, folder: &Path) -> Result<PathScene, DrawError> {
+    let document = Scene3DDocument::from_json(text)?;
+    let mut models = ModelCache::default();
+    let mut source_tag = format!("document:{text}");
+    let resolved = resolve(&document, &mut |path: &str| {
+        let file = model_file(folder, path)?;
+        let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        source_tag.push_str(&format!("\nmodel:{path}:{digest}"));
+        models.read(&file)
+    })?;
+    let artwork = rust_motion_raytrace::scene_document::artwork(&resolved)
+        .map_err(|error| DrawError::coded("unsupported", error))?;
+    Ok(PathScene {
+        artwork,
+        source_tag,
     })
 }
 

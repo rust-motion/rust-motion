@@ -781,6 +781,15 @@ pub enum Scene3dToneMap {
     AgxPunchy,
 }
 
+/// Which renderer draws a version 1 scene document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Scene3dRenderer {
+    /// The CPU rasterizer that the studio and the MCP server show.
+    Preview,
+    /// The path tracer.
+    Path,
+}
+
 /// Path-tracing backend selection for CPU-oracle scenes (`hearts`, `quill`, v2 CPU documents).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum Scene3dBackend {
@@ -909,6 +918,12 @@ pub struct Scene3dRenderArgs {
     #[arg(long, requires = "env_map", allow_negative_numbers = true)]
     pub env_rotation: Option<f32>,
 
+    /// Renderer of a version 1 scene document: preview (default, the CPU rasterizer of the studio)
+    /// or path (the path tracer, which takes the options of this command). Version 2 documents and
+    /// presets are always path traced.
+    #[arg(long, value_enum)]
+    pub renderer: Option<Scene3dRenderer>,
+
     /// Path-tracing backend for CPU-oracle scenes: cpu (default), gpu-bvh (wgpu compute BVH)
     /// or metal-rt (Apple ray-tracing hardware).
     #[arg(long, value_enum, default_value_t = Scene3dBackend::Cpu)]
@@ -950,6 +965,7 @@ impl Scene3dRenderArgs {
             env_map: None,
             env_intensity: None,
             env_rotation: None,
+            renderer: None,
             backend: Scene3dBackend::Cpu,
             out,
         }
