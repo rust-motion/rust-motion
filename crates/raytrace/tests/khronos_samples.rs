@@ -9,7 +9,8 @@
 //! `KHRONOS_SAMPLES_DIR` names another directory.
 
 use rust_motion_raytrace::material_graph::{LoweredMaterial, UvTransform};
-use rust_motion_raytrace::{load_glb, load_gltf_json, render, GltfAsset, Settings};
+use rust_motion_raytrace::{load_glb, load_gltf_json, render, GltfAsset, Ground, Scene};
+use rust_motion_raytrace::{Camera, Settings};
 use std::path::{Path, PathBuf};
 
 const SAMPLES: [&str; 11] = [
@@ -55,9 +56,27 @@ fn lowered(asset: &GltfAsset) -> Vec<LoweredMaterial> {
         .collect()
 }
 
+/// How many rays of a coarse grid across the default view meet the model.
+fn rays_on_the_model(mut scene: Scene, camera: &Camera) -> usize {
+    scene.ground = Ground::none();
+    let forward = (camera.target - camera.eye).norm();
+    let right = forward.cross(camera.up).norm();
+    let up = right.cross(forward);
+    let half = (camera.fov.to_radians() * 0.5).tan();
+    let steps = (0..32).map(|i| (i as f32 + 0.5) / 16.0 - 1.0);
+    let mut hits = 0;
+    for y in steps.clone() {
+        for x in steps.clone() {
+            let ray = (forward + right * (x * half) + up * (y * half)).norm();
+            hits += usize::from(scene.intersect(camera.eye, ray).is_some());
+        }
+    }
+    hits
+}
+
 #[test]
 #[ignore = "needs the Khronos sample models"]
-fn every_sample_is_drawn_and_every_backend_can_draw_it() {
+fn every_sample_is_in_view_draws_on_the_cpu_and_is_taken_by_the_gpu_backends() {
     let settings = Settings {
         width: 64,
         height: 48,
@@ -73,7 +92,6 @@ fn every_sample_is_drawn_and_every_backend_can_draw_it() {
         let scene = asset
             .build_scene(None, 0.0)
             .unwrap_or_else(|e| panic!("{file}: {e}"));
-        assert!(scene.instance_count() > 0, "{file}: nothing to draw");
         assert!(!scene.has_unsupported_gpu_materials(), "{file}");
         let (image, _) = render(&scene, &asset.default_camera(), &settings);
         assert!(
@@ -82,6 +100,9 @@ fn every_sample_is_drawn_and_every_backend_can_draw_it() {
                 .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()),
             "{file}: a pixel is not finite"
         );
+        // A thirtieth of the square view at the least.
+        let hits = rays_on_the_model(scene, &asset.default_camera());
+        assert!(hits > 32, "{file}: only {hits} of 1024 rays meet the model");
     }
 }
 

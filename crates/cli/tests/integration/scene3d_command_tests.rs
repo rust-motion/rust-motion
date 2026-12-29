@@ -319,12 +319,34 @@ fn a_version_2_document_without_its_version_is_told_so() {
 /// A self-contained `.gltf`: a red square facing the default camera. With `moving`, it slides
 /// along x over one second.
 fn square_gltf(moving: bool) -> String {
+    sliding_square_gltf(moving, 1.0, 0.0)
+}
+
+/// [`square_gltf`] with a clip that lasts `seconds` and starts the square at `start_x`.
+fn sliding_square_gltf(moving: bool, seconds: f32, start_x: f32) -> String {
     use base64::Engine as _;
     let mut bin = Vec::new();
     for f in [
-        -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0, // positions
-        0.0, 1.0, // times
-        0.0, 0.0, 0.0, 3.0, 0.0, 0.0, // translations
+        -1.0_f32,
+        -1.0,
+        0.0,
+        1.0,
+        -1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        -1.0,
+        1.0,
+        0.0, // positions
+        0.0,
+        seconds, // times
+        start_x,
+        0.0,
+        0.0,
+        start_x + 3.0,
+        0.0,
+        0.0, // translations
     ] {
         bin.extend_from_slice(&f.to_le_bytes());
     }
@@ -439,4 +461,79 @@ fn a_gltf_model_has_no_rasterizer_preview_and_a_missing_clip_is_refused() {
         assert!(stderr(&output).contains(word), "{}", stderr(&output));
         assert!(!dir.path().join("out.png").exists());
     }
+}
+
+#[test]
+fn a_clip_longer_than_a_render_may_last_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // One second over what --duration accepts, at a frame rate that keeps the frames few.
+    let output = render_model(
+        dir.path(),
+        &sliding_square_gltf(true, 601.0, 0.0),
+        &[
+            "--width", "64", "--height", "48", "--spp", "1", "--fps", "0.01", "-o", "frames",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--duration"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!dir.path().join("frames").exists());
+}
+
+#[test]
+fn a_frame_pattern_gets_the_frames_of_the_clip() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = render_model(
+        dir.path(),
+        &square_gltf(true),
+        &[
+            "--width",
+            "64",
+            "--height",
+            "48",
+            "--spp",
+            "1",
+            "--fps",
+            "2",
+            "-o",
+            "out/shot_%04d.png",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(dir.path().join("out/shot_0001.png").exists());
+    assert!(!dir.path().join("out/shot_%04d.png").exists());
+}
+
+#[test]
+fn the_view_frames_the_model_where_its_clip_puts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = render_model(
+        dir.path(),
+        &sliding_square_gltf(true, 1.0, 40.0),
+        &[
+            "--width", "64", "--height", "48", "--spp", "8", "-o", "out.png",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let picture = image::open(dir.path().join("out.png")).unwrap().to_rgb8();
+    let centre = picture.get_pixel(32, 24).0;
+    assert!(centre[0] > centre[1].saturating_add(40), "{centre:?}");
+}
+
+#[test]
+fn a_clip_is_only_for_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-motion"))
+        .args(["scene3d", "render", "--preset", "hearts", "--clip", "3"])
+        .args([
+            "--width", "32", "--height", "32", "--spp", "1", "-o", "out.png",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--clip"), "{}", stderr(&output));
 }

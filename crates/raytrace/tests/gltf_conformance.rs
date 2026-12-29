@@ -1358,13 +1358,50 @@ fn ground_base(scale: f32, x: f32, y: f32) -> V3 {
 #[test]
 fn the_ground_looks_the_same_under_a_model_of_any_size() {
     for (x, y) in [(-2.0, -1.0), (0.5, -1.5), (2.0, 2.0)] {
-        let small = ground_base(1.0, x, y);
-        let large = ground_base(100.0, x, y);
-        assert!(
-            (small - large).len() < 1e-4,
-            "at ({x}, {y}): {small:?} against {large:?}"
-        );
+        let one = ground_base(1.0, x, y);
+        for scale in [0.01, 100.0] {
+            let other = ground_base(scale, x, y);
+            assert!(
+                (one - other).len() < 1e-4,
+                "at ({x}, {y}), scale {scale}: {one:?} against {other:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn the_default_view_is_as_close_to_a_small_model_as_to_a_large_one() {
+    // A square 2 cm across.
+    let camera = |scale: f32| {
+        let nodes = format!(r#"[{{"mesh": 0, "scale": [{scale}, {scale}, {scale}]}}]"#);
+        let json = textured_square_with_nodes(r#""materials": [{}]"#, "", &nodes);
+        load_gltf_json(&json).expect("loads").default_camera()
+    };
+    let (one, small) = (camera(1.0), camera(0.01));
+    let (from_one, from_small) = (one.eye - one.target, small.eye - small.target);
+    assert!(
+        (from_one * 0.01 - from_small).len() < 1e-5,
+        "{from_small:?} against {from_one:?}"
+    );
+}
+
+#[test]
+fn a_spot_light_may_have_a_hard_edge() {
+    let json = lit_nodes(
+        r#"[{"type": "spot", "spot": {"innerConeAngle": 0.5, "outerConeAngle": 0.5}}]"#,
+        r#"[{"extensions": {"KHR_lights_punctual": {"light": 0}}}]"#,
+    );
+    assert_eq!(lights_of(&json).len(), 1);
+}
+
+#[test]
+fn a_skin_cannot_list_more_joints_than_there_can_be_nodes() {
+    let joints = vec!["0"; 16_385].join(",");
+    let json = format!(
+        r#"{{"asset": {{"version": "2.0"}}, "nodes": [{{}}], "skins": [{{"joints": [{joints}]}}]}}"#
+    );
+    let error = load_gltf_json(&json).expect_err("too many joints");
+    assert!(error.to_string().contains("joint"), "{error}");
 }
 
 /// A 2x2 square, standing up, that rises 3 units in one second.

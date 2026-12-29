@@ -641,7 +641,7 @@ fn validate_render_args(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> 
         ));
     }
     if let Some(d) = args.duration {
-        if !d.is_finite() || d <= 0.0 || d > 600.0 {
+        if !d.is_finite() || d <= 0.0 || d > MAX_DURATION_S {
             return Err(Scene3dFailure::validation(
                 "--duration must be in (0, 600] seconds",
                 "invalid_value",
@@ -785,6 +785,15 @@ fn is_video_ext(path: &Path) -> bool {
     })
 }
 
+/// The longest animation one command renders.
+const MAX_DURATION_S: f64 = 600.0;
+
+/// Whether `--out` names a frame sequence, as `frame_%04d.png` does.
+fn is_frame_pattern(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    name.contains("%d") || name.contains("%0")
+}
+
 fn is_png_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
@@ -797,7 +806,6 @@ fn resolve_output_target(
 ) -> Result<OutputTarget, Scene3dFailure> {
     let default_path = Path::new("out").join(format!("{name}.mp4"));
     let out = args.out.clone().unwrap_or(default_path);
-    let out_str = out.to_string_lossy();
 
     if is_video_ext(&out) {
         ensure_parent_dir(&out)?;
@@ -830,7 +838,7 @@ fn resolve_output_target(
         });
     }
 
-    if out_str.contains("%d") || out_str.contains("%0") {
+    if is_frame_pattern(&out) {
         let parent = out
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1288,6 +1296,13 @@ fn refuse_preview_renderer(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailur
 
 fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFailure> {
     validate_render_args(args)?;
+    let model = args.preset.is_none() && args.document.as_deref().is_some_and(is_model_file);
+    if args.clip.is_some() && !model {
+        return Err(Scene3dFailure::validation(
+            "--clip applies to a .glb or .gltf model",
+            "invalid_value",
+        ));
+    }
     if let Some(preset) = args.preset {
         refuse_preview_renderer(args)?;
         if is_gpu_preset(preset) {
@@ -1300,12 +1315,6 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
     })?;
     if is_model_file(path) {
         return run_model_render(args, path, json_mode);
-    }
-    if args.clip.is_some() {
-        return Err(Scene3dFailure::validation(
-            "--clip applies to a .glb or .gltf model",
-            "invalid_value",
-        ));
     }
     let text = fs::read_to_string(path)
         .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
@@ -1498,7 +1507,7 @@ fn run_model_render(
     };
     let artwork = Artwork {
         scene: posed(0.0)?,
-        camera: asset.default_camera(),
+        camera: asset.framing_camera(clip),
         grade: Grade {
             exposure: 1.0,
             bloom: 0.0,
@@ -1511,10 +1520,25 @@ fn run_model_render(
         seed: 0,
     };
 
-    // Writing a video or frames of an animated model plays one pass of its clip.
+    // Writing a video or frames of an animated model plays one pass of its clip. The length
+    // comes from the file, so it is held to what --duration accepts.
     let mut args = args.clone();
-    if args.duration.is_none() && args.out.as_deref().is_some_and(|out| !is_png_ext(out)) {
-        args.duration = clip.map(|clip| f64::from(asset.animations[clip].duration));
+    let moving = args
+        .out
+        .as_deref()
+        .is_some_and(|out| !is_png_ext(out) || is_frame_pattern(out));
+    if let (Some(clip), None, true) = (clip, args.duration, moving) {
+        let seconds = f64::from(asset.animations[clip].duration);
+        if seconds > MAX_DURATION_S {
+            return Err(Scene3dFailure::validation(
+                format!(
+                    "clip {clip} lasts {seconds} s, more than a render may; choose up to \
+                     {MAX_DURATION_S} s with --duration"
+                ),
+                "invalid_value",
+            ));
+        }
+        args.duration = (seconds > 0.0).then_some(seconds);
     }
     let mut timeline = build_effective_timeline(None, &args);
     // The clip is the motion; the camera only moves when asked to.

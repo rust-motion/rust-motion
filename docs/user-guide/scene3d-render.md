@@ -123,11 +123,31 @@ GPU backends with the CPU reference.
 Version 2 documents do not have words for glass, cutouts or local lights yet. They come from glTF
 files and the Rust API.
 
+Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
+taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced. A glTF
+material with a `transmissionTexture` stays opaque, and a file that requires
+`KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
+on the software adapter (WARP), which cannot compile glass, environment maps or cutouts; use
+`--backend cpu` there.
+
+`--env-map` takes an equirectangular image for `hearts`, `quill`, version 2 CPU documents and
+glTF models, up to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG
+or JPEG is decoded from sRGB. +Z is up, the top row is the zenith and the middle column looks
+along +Y.
+`--env-intensity` multiplies the map and `--env-rotation` turns it about the up axis, in degrees.
+The softboxes of the look stay in the scene.
+
+```bash
+cargo run --release -p rust-motion-cli -- scene3d render --preset hearts \
+  --env-map sky.hdr --env-intensity 0.6 --env-rotation 90 -o out/hearts-sky.png
+```
+
 ## glTF models
 
 `scene3d render` path traces a `.glb` file, or a `.gltf` file whose buffers and images are
 embedded as `data:` URIs, from a view that frames it, with its materials and lights in a studio
-environment. The size is 1280×720 unless `--width`, `--height` or `--scale` say otherwise.
+environment. The size is 1280×720 unless `--width`, `--height`, `--scale` or `--tier` say
+otherwise.
 
 ```bash
 # A still; an animated model is posed at the start of its clip
@@ -138,7 +158,8 @@ rust-motion scene3d render model.glb --clip 0 --backend metal-rt -o out/model.mp
 ```
 
 A video or a frame sequence of a model plays one pass of its animation clip (`--clip`, 0 by
-default) unless `--duration` says otherwise; the camera only moves when `--camera-move` asks. A
+default) unless `--duration` says otherwise; a clip over 600 s needs `--duration`. The view
+frames the model as the clip starts, and the camera only moves when `--camera-move` asks. A
 model without animation turns under `--duration`, as the presets do. The ground lies where the
 model stands at the start of the clip and stays there while the model moves; its shading is
 sized to the model.
@@ -158,24 +179,6 @@ cargo run --release -p rust-motion-cli -- scene3d render \
 
 Each model keeps its own license, which the script prints; DamagedHelmet includes CC-BY-NC-4.0
 work, which may not be used commercially.
-
-`--env-map` takes an equirectangular image for `hearts`, `quill` and version 2 CPU documents, up
-to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG or JPEG is decoded
-from sRGB. +Z is up, the top row is the zenith and the middle column looks along +Y.
-`--env-intensity` multiplies the map and `--env-rotation` turns it about the up axis, in degrees.
-The softboxes of the look stay in the scene.
-
-```bash
-cargo run --release -p rust-motion-cli -- scene3d render --preset hearts \
-  --env-map sky.hdr --env-intensity 0.6 --env-rotation 90 -o out/hearts-sky.png
-```
-
-Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
-taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced. A glTF
-material with a `transmissionTexture` stays opaque, and a file that requires
-`KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
-on the software adapter (WARP), which cannot compile glass, environment maps or cutouts; use
-`--backend cpu` there.
 
 ## Quick start
 
