@@ -1,9 +1,10 @@
 //! The `gpu-bvh` shader, compiled with only the parts a scene uses.
 //!
 //! `bvh_pt.wgsl` marks its optional parts with `//#if NAME`, `//#else` and `//#endif` lines.
-//! A plain scene is compiled without glass, environment maps, local lights and cutouts, so it
-//! costs no more than before those existed. It also keeps the shader small enough for the
-//! Windows software adapter (WARP), whose compiler crashes on the whole of it.
+//! A plain scene is compiled without glass, environment maps, local lights, cutouts and the
+//! statistics of adaptive sampling, so it costs no more than before those existed. It also keeps
+//! the shader small enough for the Windows software adapter (WARP), whose compiler crashes on
+//! the whole of it.
 
 use super::GpuSceneTables;
 
@@ -18,17 +19,20 @@ pub(super) struct Features {
     /// Cutouts and blended surfaces.
     pub cutouts: bool,
     pub blend: bool,
+    pub adaptive: bool,
 }
 
 impl Features {
-    /// What the scene behind these tables needs.
-    pub(super) fn of(tables: &GpuSceneTables) -> Self {
+    /// What the scene behind these tables needs, and with `adaptive` a render that stops
+    /// sampling a pixel once its noise is low enough.
+    pub(super) fn of(tables: &GpuSceneTables, adaptive: bool) -> Self {
         Self {
             glass: tables.scene[2] != 0,
             env_map: tables.env_size[2] != 0,
             lights: tables.scene[1] != 0,
             cutouts: tables.scene[3] != 0,
             blend: tables.scene[3] & 2 != 0,
+            adaptive,
         }
     }
 
@@ -47,6 +51,7 @@ impl Features {
             "CUTOUT" => self.cutouts,
             // Shadow rays walk through what lets some light past.
             "WALK" => self.glass || self.blend,
+            "ADAPTIVE" => self.adaptive,
             _ => panic!("unknown shader feature {name}"),
         }
     }
@@ -85,12 +90,13 @@ mod tests {
     use super::*;
 
     fn every_combination() -> impl Iterator<Item = Features> {
-        (0..32).map(|bits| Features {
+        (0..64).map(|bits| Features {
             glass: bits & 1 != 0,
             env_map: bits & 2 != 0,
             lights: bits & 4 != 0,
             cutouts: bits & 8 != 0,
             blend: bits & 16 != 0,
+            adaptive: bits & 32 != 0,
         })
     }
 
@@ -131,11 +137,32 @@ mod tests {
         let taken: Vec<Features> = every_combination()
             .filter(|f| f.compiles_on_warp())
             .collect();
-        let lights = Features {
-            lights: true,
+        let with = |lights, adaptive| Features {
+            lights,
+            adaptive,
             ..Features::default()
         };
-        assert_eq!(taken, [Features::default(), lights]);
+        assert_eq!(
+            taken,
+            [
+                with(false, false),
+                with(true, false),
+                with(false, true),
+                with(true, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_sampling_statistics_are_compiled_only_with_a_noise_threshold() {
+        // With them in a shader that did not use them, FXC's optimizer made DirectX 12 render
+        // a washed-out picture.
+        assert!(!Features::default().source().contains("stats"));
+        let adaptive = Features {
+            adaptive: true,
+            ..Features::default()
+        };
+        assert!(adaptive.source().contains("stats_index"));
     }
 
     #[test]
