@@ -824,6 +824,24 @@ fn parse_raw_gltf(
     {
         return Err(GltfError::UnsupportedExtension(ext.clone()));
     }
+    // The extension is supported without its texture; a file that requires it cannot do
+    // without what the texture says.
+    let requires_transmission = raw
+        .extensions_required
+        .iter()
+        .any(|ext| ext == "KHR_materials_transmission");
+    if requires_transmission
+        && raw.materials.iter().any(|m| {
+            m.extensions
+                .transmission
+                .as_ref()
+                .is_some_and(|t| t.texture.is_some())
+        })
+    {
+        return Err(GltfError::UnsupportedExtension(
+            "KHR_materials_transmission with a transmissionTexture".to_string(),
+        ));
+    }
     if raw.nodes.len() > MAX_NODES {
         return Err(GltfError::LimitExceeded("node count exceeds limit"));
     }

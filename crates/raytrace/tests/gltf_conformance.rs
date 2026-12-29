@@ -607,6 +607,28 @@ fn transmission_ior_and_volume_extensions_make_glass() {
 }
 
 #[test]
+fn a_transmission_texture_is_refused_when_required_and_left_opaque_when_not() {
+    let materials = r#""materials": [{
+        "extensions": {
+          "KHR_materials_transmission": {
+            "transmissionFactor": 1.0,
+            "transmissionTexture": {"index": 0}
+          }
+        }
+      }]"#;
+    let required = textured_square(
+        materials,
+        r#""extensionsRequired": ["KHR_materials_transmission"],"#,
+    );
+    let error = load_gltf_json(&required).expect_err("the texture cannot be honoured");
+    assert!(error.to_string().contains("transmissionTexture"), "{error}");
+
+    let optional = textured_square(materials, "");
+    let asset = load_gltf_json(&optional).expect("an optional extension may be skipped");
+    assert_eq!(asset.materials[0].flat.transmission, 0.0);
+}
+
+#[test]
 fn an_unknown_required_extension_is_still_rejected() {
     let json = textured_square(
         r#""materials": [{}]"#,
