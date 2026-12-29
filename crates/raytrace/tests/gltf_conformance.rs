@@ -900,3 +900,20 @@ fn an_unlit_material_shows_its_base_colour_and_nothing_else() {
     assert!(approx(linear[0].x, 0.5, 1e-3), "{:?}", linear[0]);
     assert!(approx(linear[0].y, 0.5029, 3e-3), "{:?}", linear[0]);
 }
+
+/// glTF normal maps are +Y up: green above the middle tilts the normal toward the top of the
+/// image (v = 0), with the tangents of the file or with computed ones.
+#[test]
+fn a_computed_tangent_frame_keeps_the_green_channel_up() {
+    // A normal tilted 45 degrees toward the top of the image.
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"normalTexture": {{"index": 0}}}}]"#,
+            one_texel([128, 218, 218, 255])
+        ),
+        "",
+    );
+    let hit = hit_square(&json);
+    // The top of the square is +z in scene space.
+    assert!(approx(hit.ns.z, 0.707, 0.02), "{:?}", hit.ns);
+}

@@ -55,6 +55,7 @@
 
 - **Camera moves keep small and top-down scenes framed** in the path tracer: an animated camera closer than half a metre was pushed back out to it, and a view from above was tilted to 77 degrees. An orbit of such a view turns the picture.
 - **glTF metals render as coloured metal** in the 3D path tracer: they reflect their base colour and have no diffuse layer.
+- **Normal maps on glTF meshes without `TANGENT`** were upside down: the computed bitangent pointed down the image instead of up. `MeshData::compute_tangents` now follows the glTF `TANGENT` convention.
 - **glTF material factors**: `metallicFactor` and `roughnessFactor` were ignored when the material had a `metallicRoughnessTexture`, and a material without `baseColorFactor` was drawn grey (0.8) instead of white.
 - **The CPU path tracer overflowed its stack** on a scene without any instance.
 - **`metal-rt` read past the end of short buffers**, and bound a buffer too small for the shader in a scene without instances.

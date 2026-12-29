@@ -180,6 +180,9 @@ impl MeshData {
     }
     /// Computes deterministic per-vertex orthogonalized tangents from positions, normals and UVs.
     /// Does nothing when UV coordinates are absent.
+    ///
+    /// The tangent points along increasing u, and `cross(normal, tangent) * w` points up in the
+    /// image (toward decreasing v), as glTF's `TANGENT` does.
     pub fn compute_tangents(&mut self) {
         let n = self.pos.len();
         if n == 0 || self.uv.len() != n || self.nrm.len() != n {
@@ -221,9 +224,9 @@ impl MeshData {
             if ortho.len() > 1e-6 {
                 let u = ortho.norm();
                 let w = if nrm.cross(t).dot(tan2[i]) < 0.0 {
-                    -1.0
-                } else {
                     1.0
+                } else {
+                    -1.0
                 };
                 self.tangent.push([u.x, u.y, u.z, w]);
             } else {

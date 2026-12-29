@@ -51,7 +51,11 @@ fn mesh_compute_tangents_produces_orthonormal_basis() {
             "tangent not orthogonal to normal: {t:?}"
         );
         assert!(approx(tv.x, 1.0, 1e-4), "expected +X tangent, got {t:?}");
-        assert!(approx(t[3], 1.0, 1e-4), "expected +1 handedness, got {t:?}");
+        // v grows along +y here, so up in the image (decreasing v) is -y: cross(n, t) * w.
+        assert!(
+            approx(t[3], -1.0, 1e-4),
+            "expected -1 handedness, got {t:?}"
+        );
     }
 }
 
