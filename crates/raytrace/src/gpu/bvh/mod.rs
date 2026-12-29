@@ -165,8 +165,7 @@ pub(crate) fn append_scene_tables(buf: &mut Vec<[f32; 4]>, scene: &Scene) -> Gpu
         env_map: [1.0, 0.0, 0.0, 0.0],
     };
     for light in &scene.lights {
-        let words = light.words();
-        buf.extend(words.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]));
+        buf.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(light.words()));
     }
     if let Some(map) = &scene.env.map {
         let (texels, rows, columns) = map.tables();
