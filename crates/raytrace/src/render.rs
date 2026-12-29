@@ -583,8 +583,7 @@ fn trace(
                         continue;
                     }
                     let pass = match scene.shadow(start, sample.dir, sample.distance) {
-                        Some(Shadow::Clear) => V3::splat(1.0),
-                        Some(Shadow::Glass(pass)) => pass,
+                        Some(Shadow::Clear(pass) | Shadow::Glass(pass)) => pass,
                         None => continue,
                     };
                     let c = through * value * pass;
@@ -673,8 +672,9 @@ fn trace(
                     let value = ((diff + spec) * lit + spec * card) * term_w;
                     if lp > 0.0 && value.max_comp() > 1e-6 {
                         match scene.shadow(shadow_start, ld, f32::MAX) {
-                            Some(Shadow::Clear) => {
-                                out += limit(through * value * (power_heuristic(lp, bp) / lp));
+                            Some(Shadow::Clear(pass)) => {
+                                let weight = power_heuristic(lp, bp) / lp;
+                                out += limit(through * value * pass * weight);
                             }
                             // Straight through glass only the diffuse share is taken; the
                             // bounced ray, which bends, finds the specular one.
@@ -697,8 +697,9 @@ fn trace(
                     let value = (diff + spec) * map.radiance(ld) * term_w;
                     if value.max_comp() > 1e-6 {
                         match scene.shadow(shadow_start, ld, f32::MAX) {
-                            Some(Shadow::Clear) => {
-                                out += limit(through * value * (power_heuristic(lp, bp) / lp));
+                            Some(Shadow::Clear(pass)) => {
+                                let weight = power_heuristic(lp, bp) / lp;
+                                out += limit(through * value * pass * weight);
                             }
                             Some(Shadow::Glass(pass)) => {
                                 let value = diff * map.radiance(ld) * term_w;
@@ -730,9 +731,9 @@ fn trace(
                 continue;
             }
             match scene.shadow(shadow_start, sample.dir, sample.distance) {
-                Some(Shadow::Clear) => {
+                Some(Shadow::Clear(pass)) => {
                     let w = sample.pdf.map_or(1.0, |lp| power_heuristic(lp, bp));
-                    out += limit(through * value * w);
+                    out += limit(through * value * pass * w);
                 }
                 Some(Shadow::Glass(pass)) => {
                     // A light that bounced rays can hit leaves its specular share to them.

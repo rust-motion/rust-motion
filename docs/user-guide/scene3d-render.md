@@ -70,8 +70,9 @@ Scene evaluation foundation (`rust_motion_raytrace::depsgraph`, `rust_motion_ray
 
 Asset import, material graphs and character animation (pure Rust, `libm`-only determinism):
 - **glTF 2.0 / GLB (`rust_motion_raytrace::gltf`)**: `load_gltf_json` (embedded `data:` base64
-  buffers) and `load_glb` parse nodes, meshes (`POSITION`/`NORMAL`/`TEXCOORD_0`/`TANGENT`/
-  `JOINTS_0`/`WEIGHTS_0`/morph targets), PBR materials, skins and `STEP`/`LINEAR`/`CUBICSPLINE`
+  buffers) and `load_glb` parse nodes, meshes (`POSITION`/`NORMAL`/`TEXCOORD_0`/`TEXCOORD_1`/
+  `COLOR_0`/`TANGENT`/`JOINTS_0`/`WEIGHTS_0`/morph targets), PBR materials, skins and
+  `STEP`/`LINEAR`/`CUBICSPLINE`
   animation clips with explicit resource limits. `GltfAsset::build_scene(clip, time_s)` converts
   glTF `+Y`-up coordinates into the ray tracer's `+Z`-up frame with morph targets and skeletal
   linear-blend skinning applied.
@@ -114,6 +115,9 @@ GPU backends with the CPU reference.
 | Glass | Rough dielectric with refraction, total internal reflection, highlights from the lights and absorption inside a solid; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
 | Metal | Reflects its own colour, without a diffuse layer; opaque whatever its transmission | `Material::metallic`; glTF `metallicFactor` |
 | Cutout | Points whose alpha is below the cutoff are not there, for camera and shadow rays | `MaterialGraph::cutout`; glTF `alphaMode: MASK` |
+| Blend | A surface is there for a share of the rays equal to its alpha, and light reaches it through what it does not cover, without tint or bending | `MaterialGraph::cutout` with `cutoff: None`; glTF `alphaMode: BLEND` |
+| Vertex colours | Multiply the base colour, and the alpha of a cutout or blend | `MeshData::color`; glTF `COLOR_0` |
+| Second texture coordinates | Each texture, and the cutout, can be read from either of two coordinate sets | `MeshData::uv1`, `MaterialNode::TexCoord1`; glTF `texCoord: 1` |
 | Unlit | Shows the base colour as it is | `Material::unlit`; glTF `KHR_materials_unlit` |
 | Emission | Surfaces that glow, as bright as asked | glTF `emissiveFactor` with `KHR_materials_emissive_strength` |
 | Texture placement | Offsets, turns and scales each texture, and the cutout with it | glTF `KHR_texture_transform` |
@@ -124,11 +128,12 @@ Version 2 documents do not have words for glass, cutouts or local lights yet. Th
 files and the Rust API.
 
 Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
-taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced. A glTF
+taken to be closed and not nested in one another; and a shadow ray that crosses more than 16 glass
+or blended surfaces counts as blocked. A glTF
 material with a `transmissionTexture` stays opaque, and a file that requires
 `KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
-on the software adapter (WARP), which cannot compile glass, environment maps or cutouts; use
-`--backend cpu` there.
+on the software adapter (WARP), which cannot compile glass, environment maps, cutouts or blended
+surfaces; use `--backend cpu` there.
 
 `--env-map` takes an equirectangular image for `hearts`, `quill`, version 2 CPU documents and
 glTF models, up to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG
@@ -165,8 +170,9 @@ model stands at the start of the clip and stays there while the model moves; its
 sized to the model.
 
 `KHR_lights_punctual` intensities are divided by 683 (lumens per watt), as Blender's importer
-does, and the lights are added to the studio environment. Textures are read from `TEXCOORD_0`
-only. Vertex colours are not read.
+does, and the lights are added to the studio environment. Textures are read from `TEXCOORD_0` or
+`TEXCOORD_1`; a texture placed on a third set or higher is read from the first. `COLOR_0` colours
+are linear and multiply the base colour.
 
 Khronos' official [sample models](https://github.com/KhronosGroup/glTF-Sample-Assets) are not
 part of this repository. A script downloads a pinned set of them to try the importer with:

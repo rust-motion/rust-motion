@@ -25,6 +25,7 @@ fn art() -> Artwork {
         uv: Vec::new(),
         uv1: Vec::new(),
         tangent: Vec::new(),
+        color: Vec::new(),
         tris: vec![([0, 1, 2], 0), ([0, 2, 3], 0)],
     });
     let red = Material {

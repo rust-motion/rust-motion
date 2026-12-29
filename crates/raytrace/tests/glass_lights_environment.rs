@@ -353,10 +353,11 @@ fn cutout_scene() -> Scene {
     });
     graph.set_output(out);
     graph.cutout = Some(AlphaCutout {
-        cutoff: 0.5,
+        cutoff: Some(0.5),
         factor: 1.0,
         texture: Some(texture),
         transform: Default::default(),
+        uv_set: 0,
     });
     let graph = b.add_material_graph(graph);
     let still = Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO);
@@ -789,7 +790,6 @@ fn patch_map() -> EnvMap {
     EnvMap::new(w, h, texels).expect("map")
 }
 
-#[cfg(feature = "gpu")]
 fn still() -> Affine {
     Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO)
 }
@@ -892,6 +892,129 @@ fn lights_scene() -> Scene {
     b.finish(floor(-0.4, matte(0.6)), sky(0.02))
 }
 
+/// A material graph of `color` that covers a share `alpha` of the rays that meet it, times the
+/// alpha of an `image` (a texture and the set of coordinates it is read on).
+fn blend_graph(color: V3, alpha: f32, image: Option<(usize, u32)>) -> MaterialGraph {
+    let mut graph = MaterialGraph::new("blend");
+    let mut base = graph.push(MaterialNode::ConstantColor(color));
+    if let Some((texture, set)) = image {
+        let uv = graph.push(match set {
+            0 => MaterialNode::TexCoord,
+            _ => MaterialNode::TexCoord1,
+        });
+        let texel = graph.push(MaterialNode::ImageTexture {
+            texture,
+            uv: Some(uv),
+        });
+        base = graph.push(MaterialNode::MultiplyColor { a: texel, b: base });
+    }
+    let rough = graph.push(MaterialNode::ConstantFloat(1.0));
+    let out = graph.push(MaterialNode::PrincipledBsdf {
+        base_color: base,
+        roughness: rough,
+        metallic: None,
+        emission: None,
+        normal: None,
+        sheen: 0.0,
+        sss: 0.0,
+        sss_radius: 0.0,
+        transmission: 0.0,
+        ior: 1.5,
+    });
+    graph.set_output(out);
+    graph.cutout = Some(AlphaCutout {
+        cutoff: None,
+        factor: alpha,
+        texture: image.map(|(texture, _)| texture),
+        transform: Default::default(),
+        uv_set: image.map_or(0, |(_, set)| set),
+    });
+    graph
+}
+
+/// A [`blend_graph`] of a flat colour, added to the scene.
+fn blended(b: &mut SceneBuilder, color: V3, alpha: f32) -> usize {
+    b.add_material_graph(blend_graph(color, alpha, None))
+}
+
+/// An unlit [`blended`] sheet `center ± u ± v`.
+fn sheet(b: &mut SceneBuilder, center: V3, u: V3, v: V3, color: V3, alpha: f32) {
+    let graph = blended(b, color, alpha);
+    let mesh = b.mesh(quad(center, u, v));
+    let unlit = Material {
+        base: color,
+        unlit: true,
+        ..Material::default()
+    };
+    b.instance_with_graphs("sheet", mesh, still(), vec![unlit], vec![Some(graph)]);
+}
+
+#[test]
+fn a_blended_surface_shows_what_is_behind_it_by_its_alpha() {
+    let mut b = SceneBuilder::new();
+    let red = v3(1.0, 0.0, 0.0);
+    let (x, z) = (v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0));
+    sheet(&mut b, V3::ZERO, x, z, red, 0.25);
+    let scene = b.finish(Ground::none(), sky(0.5));
+    let seen = look(&scene, v3(0.0, -3.0, 0.0), V3::ZERO, 4096);
+    // A quarter the sheet, three quarters the sky.
+    assert_near(seen, v3(0.625, 0.375, 0.375), 0.01);
+}
+
+/// A floor lit by `lights` and `env`, with a black sheet of `alpha` over it when given.
+fn under_a_sheet(alpha: Option<f32>, material: Material, lights: &[Light], env: Environment) -> V3 {
+    let mut b = SceneBuilder::new();
+    if let Some(alpha) = alpha {
+        let (x, y) = (v3(1000.0, 0.0, 0.0), v3(0.0, 1000.0, 0.0));
+        sheet(&mut b, v3(0.0, 0.0, 0.6), x, y, V3::ZERO, alpha);
+    }
+    for &light in lights {
+        b.light(light);
+    }
+    let scene = b.finish(floor(0.0, material), env);
+    look(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, 4096)
+}
+
+#[test]
+fn a_blended_surface_dims_shadow_rays_by_what_it_covers() {
+    let sun = Light::Directional {
+        toward: v3(0.0, 0.0, 1.0),
+        irradiance: V3::splat(2.0),
+        angle: 0.0,
+    };
+    let open = under_a_sheet(None, matte(0.5), &[sun], sky(0.0));
+    assert!(open.max_comp() > 0.1, "{open:?}");
+    let covered = under_a_sheet(Some(0.4), matte(0.5), &[sun], sky(0.0));
+    assert_near(covered, open * 0.6, 0.01);
+}
+
+/// Sampled lights and bounced rays cross the sheet by the same share, so their weights still
+/// add up to one.
+#[test]
+fn a_blended_surface_dims_every_way_of_finding_a_light() {
+    let mirror = Material {
+        base: V3::splat(0.8),
+        metallic: 1.0,
+        roughness: 0.15,
+        ..Material::default()
+    };
+    let area = Light::facing(v3(0.0, 1.2, 1.2), V3::ZERO, 1.0, 1.0, V3::splat(4.0));
+    type Case = (&'static str, Vec<Light>, fn() -> Environment);
+    let cases: [Case; 3] = [
+        ("area light", vec![area], || sky(0.0)),
+        ("softbox", Vec::new(), || card(false)),
+        ("environment map", Vec::new(), || {
+            sky(0.0).with_map(flat_map(V3::splat(0.7)))
+        }),
+    ];
+    for (name, lights, env) in cases {
+        let open = under_a_sheet(None, mirror, &lights, env());
+        assert!(open.max_comp() > 0.05, "{name}: {open:?}");
+        let covered = under_a_sheet(Some(0.4), mirror, &lights, env());
+        assert_near(covered, open * 0.6, 0.03);
+    }
+}
+
 /// A material graph of `color`, cut out where the alpha of `texture` is below one half.
 #[cfg(feature = "gpu")]
 fn cutout_graph(b: &mut SceneBuilder, texture: usize, color: V3) -> usize {
@@ -921,10 +1044,11 @@ fn cutout_graph(b: &mut SceneBuilder, texture: usize, color: V3) -> usize {
     });
     graph.set_output(out);
     graph.cutout = Some(AlphaCutout {
-        cutoff: 0.5,
+        cutoff: Some(0.5),
         factor: 1.0,
         texture: Some(texture),
         transform: Default::default(),
+        uv_set: 0,
     });
     b.add_material_graph(graph)
 }
@@ -973,6 +1097,61 @@ fn cutout_shadow_scene() -> Scene {
         angle: 0.0,
     });
     b.finish(floor(0.0, matte(0.7)), sky(0.15))
+}
+
+/// Blended sheets over a floor: one fading by its texture on the second set of coordinates and
+/// its vertex colours, and one that is lit, under a sun and an area light.
+#[cfg(feature = "gpu")]
+fn veil_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let ramp: Vec<[f32; 4]> = (0..64)
+        .map(|i| [1.0, 1.0, 1.0, (i / 8) as f32 / 7.0])
+        .collect();
+    let texture = b.add_texture(TextureImage::new(8, 8, ramp).expect("texture"));
+    let textured = b.add_material_graph(blend_graph(v3(0.9, 0.8, 0.7), 1.0, Some((texture, 1))));
+    let mut data = quad(v3(-0.5, 0.0, 0.5), v3(0.45, 0.0, 0.0), v3(0.0, 0.0, 0.45));
+    // The second set runs across the ramp where the first runs along it.
+    data.uv1 = data.uv.iter().map(|&[u, v]| [v, u]).collect();
+    data.color = vec![
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 0.4, 0.4, 1.0],
+        [0.4, 1.0, 0.4, 0.5],
+        [0.4, 0.4, 1.0, 0.5],
+    ];
+    let veil = b.mesh(data);
+    b.instance_with_graphs(
+        "veil",
+        veil,
+        still(),
+        vec![matte(0.5)],
+        vec![Some(textured)],
+    );
+    let lit = blended(&mut b, v3(0.2, 0.5, 0.9), 0.5);
+    let pane = b.mesh(quad(
+        v3(0.5, 0.0, 0.6),
+        v3(0.4, 0.0, 0.1),
+        v3(0.0, 0.45, 0.2),
+    ));
+    b.instance_with_graphs("pane", pane, still(), vec![matte(0.5)], vec![Some(lit)]);
+    b.light(Light::Directional {
+        toward: v3(0.2, -0.3, 0.93).norm(),
+        irradiance: V3::splat(2.0),
+        angle: 0.0,
+    });
+    b.light(Light::facing(
+        v3(-1.0, 0.8, 1.6),
+        V3::ZERO,
+        0.8,
+        0.8,
+        v3(2.0, 2.5, 3.0),
+    ));
+    b.finish(floor(0.0, matte(0.7)), sky(0.2))
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_blended_surfaces() {
+    assert_backends_agree("veils", &veil_scene(), &wide_camera(v3(0.0, -2.4, 1.8)));
 }
 
 /// A mirror floor seen from under a pane that covers it, with every kind of light that

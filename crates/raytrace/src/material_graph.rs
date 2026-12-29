@@ -251,8 +251,11 @@ pub struct LoweredMaterial {
     pub emissive_tex: Option<usize>,
     /// Where the base colour, metallic-roughness, normal and emissive textures lie.
     pub uv_transforms: [UvTransform; 4],
+    /// The texture coordinate set, 0 or 1, that each of those textures is read on.
+    pub uv_sets: [u32; 4],
     pub alpha_mode: AlphaMode,
-    /// Constant alpha of an [`AlphaMode::Mask`] cutout, multiplied by the base colour texture's.
+    /// Constant alpha of an [`AlphaMode::Mask`] or [`AlphaMode::Blend`] surface, multiplied by
+    /// the base colour texture's and the vertex colour's.
     pub alpha_factor: f32,
     pub sheen: f32,
     pub sss: f32,
@@ -309,12 +312,22 @@ impl UvTransform {
     }
 }
 
+/// Where a lowered texture is read: on which coordinate set, and how it lies on it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Placement {
+    transform: UvTransform,
+    set: u32,
+}
+
 /// Typed nodes supported by the Material Graph IR.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MaterialNode {
     ConstantFloat(f32),
     ConstantColor(V3),
+    /// The first set of texture coordinates (`TEXCOORD_0`).
     TexCoord,
+    /// The second set of texture coordinates (`TEXCOORD_1`).
+    TexCoord1,
     /// Texture coordinates moved, turned and scaled.
     TransformUv {
         uv: NodeRef,
@@ -419,16 +432,21 @@ impl AsTexture for Arc<TextureImage> {
     }
 }
 
-/// An alpha cutout: surface points whose alpha is below `cutoff` are not there.
+/// Where a surface is not all there: an alpha cutout, or a blended surface. The alpha is
+/// `factor` times the texture's and the vertex colour's.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlphaCutout {
-    pub cutoff: f32,
+    /// Surface points whose alpha is below this are not there. `None` blends instead: a share
+    /// `alpha` of the rays meets the surface and the rest go through it.
+    pub cutoff: Option<f32>,
     /// Constant alpha, multiplied by the texture's when there is one.
     pub factor: f32,
-    /// Texture whose alpha channel is read at `TEXCOORD_0`.
+    /// Texture whose alpha channel is read.
     pub texture: Option<usize>,
     /// Where that texture lies on the coordinates.
     pub transform: UvTransform,
+    /// The texture coordinate set, 0 or 1, that it is read on.
+    pub uv_set: u32,
 }
 
 /// Typed DAG material graph inspired by Cycles' `ShaderGraph`.
@@ -533,7 +551,7 @@ impl MaterialGraph {
         let ty = match node {
             MaterialNode::ConstantFloat(_) | MaterialNode::Fresnel { .. } => SocketType::Float,
             MaterialNode::ConstantColor(_) => SocketType::Color,
-            MaterialNode::TexCoord => SocketType::Vec2,
+            MaterialNode::TexCoord | MaterialNode::TexCoord1 => SocketType::Vec2,
             MaterialNode::TransformUv { uv, .. } => {
                 let u_ty = self.visit_check(uv.0, texture_count, state, types)?;
                 if u_ty != SocketType::Vec2 {
@@ -680,9 +698,14 @@ impl MaterialGraph {
             None => (AlphaMode::Opaque, 1.0),
             Some(c)
                 if c.texture == base_color_tex
-                    && (c.texture.is_none() || c.transform == base_uv) =>
+                    && (c.texture.is_none()
+                        || (c.transform == base_uv.transform && c.uv_set == base_uv.set)) =>
             {
-                (AlphaMode::Mask { cutoff: c.cutoff }, c.factor)
+                let mode = match c.cutoff {
+                    Some(cutoff) => AlphaMode::Mask { cutoff },
+                    None => AlphaMode::Blend,
+                };
+                (mode, c.factor)
             }
             Some(_) => return None,
         };
@@ -690,7 +713,7 @@ impl MaterialGraph {
             self.match_float_or_channel(*roughness, ColorChannel::G)?;
         let (metal_val, metal_mr_tex, metal_uv) = match metallic {
             Some(m) => self.match_float_or_channel(*m, ColorChannel::B)?,
-            None => (0.0, None, UvTransform::IDENTITY),
+            None => (0.0, None, Placement::default()),
         };
         let (metallic_roughness_tex, mr_uv) = match (rough_mr_tex, metal_mr_tex) {
             (Some(a), Some(b)) if a != b || rough_uv != metal_uv => return None,
@@ -699,7 +722,7 @@ impl MaterialGraph {
         };
         let (emit_col, emissive_tex, emissive_uv) = match emission {
             Some(e) => self.match_color_or_tex(*e)?,
-            None => (V3::ZERO, None, UvTransform::IDENTITY),
+            None => (V3::ZERO, None, Placement::default()),
         };
         let (normal_tex, normal_scale, normal_uv) = match normal {
             Some(n) => match self.nodes.get(n.0)? {
@@ -710,7 +733,7 @@ impl MaterialGraph {
                 } => (Some(*texture), *strength, self.placed_uv(uv)?),
                 _ => return None,
             },
-            None => (None, 1.0, UvTransform::IDENTITY),
+            None => (None, 1.0, Placement::default()),
         };
         let f0 = ((*ior - 1.0) / (*ior + 1.0)).powi(2).clamp(0.01, 0.25);
         Some(LoweredMaterial {
@@ -726,7 +749,8 @@ impl MaterialGraph {
             normal_tex,
             normal_scale,
             emissive_tex,
-            uv_transforms: [base_uv, mr_uv, normal_uv, emissive_uv],
+            uv_transforms: [base_uv, mr_uv, normal_uv, emissive_uv].map(|p| p.transform),
+            uv_sets: [base_uv, mr_uv, normal_uv, emissive_uv].map(|p| p.set),
             alpha_mode,
             alpha_factor,
             sheen: sheen.clamp(0.0, 1.0),
@@ -735,19 +759,37 @@ impl MaterialGraph {
         })
     }
 
-    /// The transform of texture coordinates that the GPU shaders can apply: none, or one on
-    /// `TEXCOORD_0`.
-    fn placed_uv(&self, uv: &Option<NodeRef>) -> Option<UvTransform> {
+    /// The placement of a texture that the GPU shaders can apply: a set of coordinates, or one
+    /// transform of one.
+    fn placed_uv(&self, uv: &Option<NodeRef>) -> Option<Placement> {
         let Some(r) = uv else {
-            return Some(UvTransform::IDENTITY);
+            return Some(Placement::default());
         };
-        match self.nodes.get(r.0)? {
-            MaterialNode::TexCoord => Some(UvTransform::IDENTITY),
-            MaterialNode::TransformUv { uv, transform } => {
-                matches!(self.nodes.get(uv.0), Some(MaterialNode::TexCoord)).then_some(*transform)
-            }
+        let set = |node: &MaterialNode| match node {
+            MaterialNode::TexCoord => Some(0),
+            MaterialNode::TexCoord1 => Some(1),
             _ => None,
-        }
+        };
+        let node = self.nodes.get(r.0)?;
+        let (transform, node) = match node {
+            MaterialNode::TransformUv { uv, transform } => (*transform, self.nodes.get(uv.0)?),
+            _ => (UvTransform::IDENTITY, node),
+        };
+        Some(Placement {
+            transform,
+            set: set(node)?,
+        })
+    }
+
+    /// The coordinate set that the normal map is read on, whose tangents it needs.
+    pub(crate) fn normal_uv_set(&self) -> u32 {
+        self.nodes
+            .iter()
+            .find_map(|node| match node {
+                MaterialNode::NormalMap { uv, .. } => self.placed_uv(uv).map(|p| p.set),
+                _ => None,
+            })
+            .unwrap_or(0)
     }
 
     /// How normals read through `uv` are turned. A chain of transforms turns them in order.
@@ -766,8 +808,8 @@ impl MaterialGraph {
         turn
     }
 
-    fn match_color_or_tex(&self, r: NodeRef) -> Option<(V3, Option<usize>, UvTransform)> {
-        let none = UvTransform::IDENTITY;
+    fn match_color_or_tex(&self, r: NodeRef) -> Option<(V3, Option<usize>, Placement)> {
+        let none = Placement::default();
         match self.nodes.get(r.0)? {
             MaterialNode::ConstantColor(c) => Some((*c, None, none)),
             MaterialNode::ImageTexture { texture, uv } => {
@@ -797,9 +839,9 @@ impl MaterialGraph {
         &self,
         r: NodeRef,
         expected: ColorChannel,
-    ) -> Option<(f32, Option<usize>, UvTransform)> {
+    ) -> Option<(f32, Option<usize>, Placement)> {
         match self.nodes.get(r.0)? {
-            MaterialNode::ConstantFloat(f) => Some((*f, None, UvTransform::IDENTITY)),
+            MaterialNode::ConstantFloat(f) => Some((*f, None, Placement::default())),
             MaterialNode::ChannelSelect {
                 texture,
                 channel,
@@ -819,7 +861,28 @@ impl MaterialGraph {
         }
     }
 
+    /// [`Self::evaluate_surface_shared`] with a second set of texture coordinates.
+    pub(crate) fn evaluate_surface_sets(
+        &self,
+        uvs: [[f32; 2]; 2],
+        normal: V3,
+        tangent: [f32; 4],
+        ndv: f32,
+        textures: &[Arc<TextureImage>],
+    ) -> Result<SurfaceSample, MaterialError> {
+        let out = self.output.ok_or(MaterialError::MissingOutput)?;
+        match self.eval_node(out.0, uvs, normal, tangent, ndv, textures)? {
+            SocketValue::Bsdf(s) => Ok(s),
+            other => Err(MaterialError::TypeMismatch {
+                node: out.0,
+                expected: SocketType::Bsdf,
+                actual: other.ty(),
+            }),
+        }
+    }
+
     /// Evaluates an already-validated graph using [`Arc`]-shared textures (zero-copy hot path).
+    /// Both sets of texture coordinates read `uv`.
     pub fn evaluate_surface_shared(
         &self,
         uv: [f32; 2],
@@ -829,7 +892,7 @@ impl MaterialGraph {
         textures: &[Arc<TextureImage>],
     ) -> Result<SurfaceSample, MaterialError> {
         let out = self.output.ok_or(MaterialError::MissingOutput)?;
-        let val = self.eval_node(out.0, uv, normal, tangent, ndv, textures)?;
+        let val = self.eval_node(out.0, [uv; 2], normal, tangent, ndv, textures)?;
         match val {
             SocketValue::Bsdf(s) => Ok(s),
             other => Err(MaterialError::TypeMismatch {
@@ -850,7 +913,7 @@ impl MaterialGraph {
         textures: &[TextureImage],
     ) -> Result<SurfaceSample, MaterialError> {
         let out = self.output.ok_or(MaterialError::MissingOutput)?;
-        let val = self.eval_node(out.0, uv, normal, tangent, ndv, textures)?;
+        let val = self.eval_node(out.0, [uv; 2], normal, tangent, ndv, textures)?;
         match val {
             SocketValue::Bsdf(s) => Ok(s),
             other => Err(MaterialError::TypeMismatch {
@@ -906,13 +969,13 @@ impl MaterialGraph {
     fn eval_color<T: AsTexture>(
         &self,
         node: NodeRef,
-        uv: [f32; 2],
+        uvs: [[f32; 2]; 2],
         normal: V3,
         tangent: [f32; 4],
         ndv: f32,
         textures: &[T],
     ) -> Result<V3, MaterialError> {
-        match self.eval_node(node.0, uv, normal, tangent, ndv, textures)? {
+        match self.eval_node(node.0, uvs, normal, tangent, ndv, textures)? {
             SocketValue::Color(c) | SocketValue::Vec3(c) => Ok(c),
             SocketValue::Float(f) => Ok(V3::splat(f)),
             other => Err(MaterialError::TypeMismatch {
@@ -926,13 +989,13 @@ impl MaterialGraph {
     fn eval_float<T: AsTexture>(
         &self,
         node: NodeRef,
-        uv: [f32; 2],
+        uvs: [[f32; 2]; 2],
         normal: V3,
         tangent: [f32; 4],
         ndv: f32,
         textures: &[T],
     ) -> Result<f32, MaterialError> {
-        match self.eval_node(node.0, uv, normal, tangent, ndv, textures)? {
+        match self.eval_node(node.0, uvs, normal, tangent, ndv, textures)? {
             SocketValue::Float(f) => Ok(f),
             SocketValue::Color(c) => Ok(c.lum()),
             other => Err(MaterialError::TypeMismatch {
@@ -946,7 +1009,7 @@ impl MaterialGraph {
     fn eval_node<T: AsTexture>(
         &self,
         id: usize,
-        uv: [f32; 2],
+        uvs: [[f32; 2]; 2],
         normal: V3,
         tangent: [f32; 4],
         ndv: f32,
@@ -956,11 +1019,12 @@ impl MaterialGraph {
         match node {
             MaterialNode::ConstantFloat(f) => Ok(SocketValue::Float(*f)),
             MaterialNode::ConstantColor(c) => Ok(SocketValue::Color(*c)),
-            MaterialNode::TexCoord => Ok(SocketValue::Vec2(uv)),
+            MaterialNode::TexCoord => Ok(SocketValue::Vec2(uvs[0])),
+            MaterialNode::TexCoord1 => Ok(SocketValue::Vec2(uvs[1])),
             MaterialNode::TransformUv {
                 uv: uv_in,
                 transform,
-            } => match self.eval_node(uv_in.0, uv, normal, tangent, ndv, textures)? {
+            } => match self.eval_node(uv_in.0, uvs, normal, tangent, ndv, textures)? {
                 SocketValue::Vec2(u) => Ok(SocketValue::Vec2(transform.apply(u))),
                 other => Err(MaterialError::TypeMismatch {
                     node: uv_in.0,
@@ -970,7 +1034,7 @@ impl MaterialGraph {
             },
             MaterialNode::ImageTexture { texture, uv: uv_in } => {
                 let coords = match uv_in {
-                    Some(r) => match self.eval_node(r.0, uv, normal, tangent, ndv, textures)? {
+                    Some(r) => match self.eval_node(r.0, uvs, normal, tangent, ndv, textures)? {
                         SocketValue::Vec2(u) => u,
                         other => {
                             return Err(MaterialError::TypeMismatch {
@@ -980,7 +1044,7 @@ impl MaterialGraph {
                             })
                         }
                     },
-                    None => uv,
+                    None => uvs[0],
                 };
                 let tex = textures
                     .get(*texture)
@@ -995,7 +1059,7 @@ impl MaterialGraph {
                 uv: uv_in,
             } => {
                 let coords = match uv_in {
-                    Some(r) => match self.eval_node(r.0, uv, normal, tangent, ndv, textures)? {
+                    Some(r) => match self.eval_node(r.0, uvs, normal, tangent, ndv, textures)? {
                         SocketValue::Vec2(u) => u,
                         other => {
                             return Err(MaterialError::TypeMismatch {
@@ -1005,7 +1069,7 @@ impl MaterialGraph {
                             })
                         }
                     },
-                    None => uv,
+                    None => uvs[0],
                 };
                 let tex = textures
                     .get(*texture)
@@ -1026,7 +1090,7 @@ impl MaterialGraph {
                 uv: uv_in,
             } => {
                 let coords = match uv_in {
-                    Some(r) => match self.eval_node(r.0, uv, normal, tangent, ndv, textures)? {
+                    Some(r) => match self.eval_node(r.0, uvs, normal, tangent, ndv, textures)? {
                         SocketValue::Vec2(u) => u,
                         other => {
                             return Err(MaterialError::TypeMismatch {
@@ -1036,7 +1100,7 @@ impl MaterialGraph {
                             })
                         }
                     },
-                    None => uv,
+                    None => uvs[0],
                 };
                 let tex = textures
                     .get(*texture)
@@ -1051,21 +1115,21 @@ impl MaterialGraph {
                 )))
             }
             MaterialNode::MixColor { a, b, factor } => {
-                let ca = self.eval_color(*a, uv, normal, tangent, ndv, textures)?;
-                let cb = self.eval_color(*b, uv, normal, tangent, ndv, textures)?;
+                let ca = self.eval_color(*a, uvs, normal, tangent, ndv, textures)?;
+                let cb = self.eval_color(*b, uvs, normal, tangent, ndv, textures)?;
                 let f = self
-                    .eval_float(*factor, uv, normal, tangent, ndv, textures)?
+                    .eval_float(*factor, uvs, normal, tangent, ndv, textures)?
                     .clamp(0.0, 1.0);
                 Ok(SocketValue::Color(ca.lerp(cb, f)))
             }
             MaterialNode::MultiplyColor { a, b } => {
-                let ca = self.eval_color(*a, uv, normal, tangent, ndv, textures)?;
-                let cb = self.eval_color(*b, uv, normal, tangent, ndv, textures)?;
+                let ca = self.eval_color(*a, uvs, normal, tangent, ndv, textures)?;
+                let cb = self.eval_color(*b, uvs, normal, tangent, ndv, textures)?;
                 Ok(SocketValue::Color(ca * cb))
             }
             MaterialNode::MultiplyFloat { a, b } => {
-                let fa = self.eval_float(*a, uv, normal, tangent, ndv, textures)?;
-                let fb = self.eval_float(*b, uv, normal, tangent, ndv, textures)?;
+                let fa = self.eval_float(*a, uvs, normal, tangent, ndv, textures)?;
+                let fb = self.eval_float(*b, uvs, normal, tangent, ndv, textures)?;
                 Ok(SocketValue::Float(fa * fb))
             }
             MaterialNode::Fresnel { ior } => {
@@ -1085,22 +1149,22 @@ impl MaterialGraph {
                 transmission,
                 ior,
             } => {
-                let base = self.eval_color(*base_color, uv, normal, tangent, ndv, textures)?;
+                let base = self.eval_color(*base_color, uvs, normal, tangent, ndv, textures)?;
                 let rough = self
-                    .eval_float(*roughness, uv, normal, tangent, ndv, textures)?
+                    .eval_float(*roughness, uvs, normal, tangent, ndv, textures)?
                     .clamp(0.02, 1.0);
                 let metal = match metallic {
                     Some(m) => self
-                        .eval_float(*m, uv, normal, tangent, ndv, textures)?
+                        .eval_float(*m, uvs, normal, tangent, ndv, textures)?
                         .clamp(0.0, 1.0),
                     None => 0.0,
                 };
                 let emit = match emission {
-                    Some(e) => self.eval_color(*e, uv, normal, tangent, ndv, textures)?,
+                    Some(e) => self.eval_color(*e, uvs, normal, tangent, ndv, textures)?,
                     None => V3::ZERO,
                 };
                 let n_out = match n_in {
-                    Some(nr) => match self.eval_node(nr.0, uv, normal, tangent, ndv, textures)? {
+                    Some(nr) => match self.eval_node(nr.0, uvs, normal, tangent, ndv, textures)? {
                         SocketValue::Vec3(v) => v.norm(),
                         other => {
                             return Err(MaterialError::TypeMismatch {

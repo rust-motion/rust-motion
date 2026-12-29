@@ -23,7 +23,7 @@ constant float TAU = 6.28318531f;
 
 struct RtInstance {
     float4 c0;       // to_object.c0.xyz, has_uv
-    float4 c1;       // to_object.c1.xyz, 0
+    float4 c1;       // to_object.c1.xyz, has_uv for the second set
     float4 c2;       // to_object.c2.xyz, 0
     uint4  offsets;  // idx_offset, vtx_offset, tri_mat_offset, mat_offset
 };
@@ -33,9 +33,9 @@ struct RtMaterial {
     float4 props;          // f0, glow, grain, sheen
     float4 emission_metal; // emission.rgb, metallic
     int4   tex_ids;        // base_color, metallic_roughness, normal, emissive (-1 = none)
-    float4 tex_params;     // normal_scale, alpha_factor, 0, 0
+    float4 tex_params;     // normal_scale, alpha_factor, bit i = slot i reads set 1, 0
     float4 extra;          // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
-    float4 absorb_cutoff;  // absorption.rgb, alpha cutoff (0 = none)
+    float4 absorb_cutoff;  // absorption.rgb, alpha cutoff (0 = opaque, -1 = blend)
     // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
     float4 uv_mat[4];      // m00, m01, m10, m11
     float4 uv_off[2];      // the offsets of slots 0 and 1, then 2 and 3
@@ -53,7 +53,7 @@ struct RtParams {
     uint4  size;         // width, height, first_sample, sample_count
     uint4  cfg;          // depth, seed, box_count, has_instances
     float4 flags;        // multi_ggx, shadow_terminator, ground_z, 0
-    uint4  scene;        // light_offset, light_count, has_transmission, has_cutouts
+    uint4  scene;        // light_offset, light_count, has_transmission, coverage bits
     uint4  env_tables;   // texel_offset, rows_offset, columns_offset, has_light
     uint4  env_size;     // width, height, has_map, bounced_rays_find_lights
     float4 env_map;      // intensity, rotation, 0, 0
@@ -114,36 +114,6 @@ static inline float4 sample_tex(
     return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
 }
 
-// Runs on the non-opaque instances only, which are those with an alpha cutout.
-[[intersection(triangle, triangle_data, instancing)]]
-bool cutout_intersection(
-    float2 bary [[barycentric_coord]],
-    uint primitive_id [[primitive_id]],
-    uint instance_id [[instance_id]],
-    device const uint* indices [[buffer(0)]],
-    device const float2* uvs [[buffer(1)]],
-    device const uint* tri_mats [[buffer(2)]],
-    device const RtInstance* instances [[buffer(3)]],
-    device const RtMaterial* materials [[buffer(4)]],
-    device const float4* tex_atlas [[buffer(5)]],
-    device const uint4* tex_table [[buffer(6)]]
-) {
-    RtInstance inst = instances[instance_id];
-    RtMaterial m = materials[inst.offsets.w + tri_mats[inst.offsets.z + primitive_id]];
-    float cutoff = m.absorb_cutoff.w;
-    if (cutoff <= 0.0f) return true;
-    float alpha = m.tex_params.y;
-    if (m.tex_ids.x >= 0 && inst.c0.w > 0.5f) {
-        uint base = inst.offsets.x + primitive_id * 3u;
-        float2 uv = uvs[inst.offsets.y + indices[base + 0u]] * (1.0f - bary.x - bary.y)
-            + uvs[inst.offsets.y + indices[base + 1u]] * bary.x
-            + uvs[inst.offsets.y + indices[base + 2u]] * bary.y;
-        float2 at = place(m.uv_mat[0], m.uv_off[0].xy, uv);
-        alpha *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, at).w;
-    }
-    return alpha >= cutoff;
-}
-
 // Shuffled, Owen-scrambled Sobol sampling, as the CPU reference (`rng.rs`) samples: every call
 // takes the next two-dimensional point of the sequence, with keys of its own for this pixel and
 // dimension, so that the samples of a pixel cover each decision evenly.
@@ -157,6 +127,90 @@ static inline uint mix_bits(uint v) {
 
 static inline uint mix_pair(uint a, uint b) {
     return mix_bits(a ^ (mix_bits(b) + 0x9e3779b9u));
+}
+
+// The vertex colour and alpha at the barycentrics of a triangle with vertices `i`.
+static inline float4 vertex_color(device const float4* colors, uint3 i, float2 bary) {
+    return colors[i.x] * (1.0f - bary.x - bary.y) + colors[i.y] * bary.x + colors[i.z] * bary.y;
+}
+
+// The texture coordinates of set 0 or 1 there. A mesh without a second set has its first set
+// in `uv1s`.
+static inline float2 vertex_uv(device const float2* uvs, device const float2* uv1s, bool second,
+                               uint3 i, float2 bary) {
+    device const float2* set = second ? uv1s : uvs;
+    return set[i.x] * (1.0f - bary.x - bary.y) + set[i.y] * bary.x + set[i.z] * bary.y;
+}
+
+// How much of the surface is there at the barycentrics of a triangle: one or zero for a cutout,
+// and the alpha of a blended surface.
+static inline float coverage(
+    RtInstance inst,
+    RtMaterial m,
+    uint3 i,
+    float2 bary,
+    device const float2* uvs,
+    device const float2* uv1s,
+    device const float4* colors,
+    device const float4* tex_atlas,
+    device const uint4* tex_table
+) {
+    float cutoff = m.absorb_cutoff.w;
+    if (cutoff == 0.0f) return 1.0f;
+    float alpha = m.tex_params.y * vertex_color(colors, i, bary).w;
+    bool second = (uint(m.tex_params.z + 0.5f) & 1u) != 0u;
+    bool has_uv = (second ? inst.c1.w : inst.c0.w) > 0.5f;
+    if (m.tex_ids.x >= 0 && has_uv) {
+        float2 at = place(m.uv_mat[0], m.uv_off[0].xy, vertex_uv(uvs, uv1s, second, i, bary));
+        alpha *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, at).w;
+    }
+    if (cutoff > 0.0f) return alpha >= cutoff ? 1.0f : 0.0f;
+    return clamp(alpha, 0.0f, 1.0f);
+}
+
+// A uniform number in [0, 1) for one ray meeting one triangle, as `scene.rs` draws it.
+static inline float ray_random(float3 o, float3 d, uint instance, uint tri) {
+    uint h = mix_pair(instance, tri);
+    h = mix_pair(h, as_type<uint>(o.x));
+    h = mix_pair(h, as_type<uint>(o.y));
+    h = mix_pair(h, as_type<uint>(o.z));
+    h = mix_pair(h, as_type<uint>(d.x));
+    h = mix_pair(h, as_type<uint>(d.y));
+    h = mix_pair(h, as_type<uint>(d.z));
+    return float(h >> 8u) * (1.0f / 16777216.0f);
+}
+
+// Runs on the non-opaque instances only, which are those with a cutout or a blended surface. A
+// path meets a random share of a blended surface; a shadow ray (`always`) meets all of it and
+// weighs it by its alpha.
+[[intersection(triangle, triangle_data, instancing)]]
+bool cutout_intersection(
+    float2 bary [[barycentric_coord]],
+    uint primitive_id [[primitive_id]],
+    uint instance_id [[instance_id]],
+    float3 origin [[origin]],
+    float3 direction [[direction]],
+    ray_data uint& always [[payload]],
+    device const uint* indices [[buffer(0)]],
+    device const float2* uvs [[buffer(1)]],
+    device const uint* tri_mats [[buffer(2)]],
+    device const RtInstance* instances [[buffer(3)]],
+    device const RtMaterial* materials [[buffer(4)]],
+    device const float4* tex_atlas [[buffer(5)]],
+    device const uint4* tex_table [[buffer(6)]],
+    device const float2* uv1s [[buffer(7)]],
+    device const float4* colors [[buffer(8)]]
+) {
+    RtInstance inst = instances[instance_id];
+    RtMaterial m = materials[inst.offsets.w + tri_mats[inst.offsets.z + primitive_id]];
+    uint base = inst.offsets.x + primitive_id * 3u;
+    uint3 i = inst.offsets.y
+        + uint3(indices[base + 0u], indices[base + 1u], indices[base + 2u]);
+    float covered = coverage(inst, m, i, bary, uvs, uv1s, colors, tex_atlas, tex_table);
+    return covered >= 1.0f
+        || (covered > 0.0f
+            && (always != 0u
+                || ray_random(origin, direction, instance_id, primitive_id) < covered));
 }
 
 // Owen's nested scramble of a binary fraction, given with its first digit in bit 0. Every step
@@ -355,6 +409,7 @@ struct Hit {
     bool   thin_walled;
     bool   unlit;
     bool   front_face;
+    float  covered; // how much of the surface is there: the alpha of a blended one
 };
 
 struct BsdfEval {
@@ -524,9 +579,13 @@ struct Tracer {
     device const uint4* tex_table;
     device const float4* scene_data;
     intersection_function_table<triangle_data, instancing> cutouts;
+    device const float2* uv1s;
+    device const float4* colors;
     uint sampler_index;
     uint sampler_key;
     uint sampler_dim;
+    // Set while a shadow ray walks: it meets every blended surface.
+    uint meet_always;
 
     void start_sample(uint pixel, uint index) {
         sampler_index = index;
@@ -575,13 +634,15 @@ struct Tracer {
         hit.thin_walled = false;
         hit.unlit = false;
         hit.front_face = true;
+        hit.covered = 1.0f;
 
         if (p.cfg.w > 0u) {
             intersector<triangle_data, instancing> inter;
             inter.assume_geometry_type(geometry_type::triangle);
             if (p.scene.w == 0u) inter.force_opacity(forced_opacity::opaque);
             ray r(ro, rd, 0.0f, ground_t);
-            auto res = inter.intersect(r, tlas, cutouts);
+            uint always = meet_always;
+            auto res = inter.intersect(r, tlas, cutouts, always);
             if (res.type == intersection_type::triangle && res.distance > 0.0f && res.distance < ground_t) {
                 mesh_hit(hit, ro, rd, res.distance, res.instance_id, res.primitive_id, res.triangle_barycentric_coord);
                 return hit;
@@ -640,23 +701,28 @@ struct Tracer {
 
         RtMaterial m = materials[inst.offsets.w + tri_mats[inst.offsets.z + prim]];
         float3 hp = ro + rd * t;
-        float2 uv = uvs[i0] * w0 + uvs[i1] * u + uvs[i2] * v;
-        float3 base = apply_grain(m.base_rough.xyz, m.props.z, hp);
+        uint3 corners = uint3(i0, i1, i2);
+        float2 first = vertex_uv(uvs, uv1s, false, corners, bc);
+        float2 second = vertex_uv(uvs, uv1s, true, corners, bc);
+        uint sets = uint(m.tex_params.z + 0.5f);
+        float3 base = apply_grain(m.base_rough.xyz, m.props.z, hp)
+            * vertex_color(colors, corners, bc).xyz;
+        hit.covered = coverage(inst, m, corners, bc, uvs, uv1s, colors, tex_atlas, tex_table);
         float rough = m.base_rough.w;
         float metal = m.emission_metal.w;
         float3 emission = m.emission_metal.xyz;
         if (m.tex_ids.x >= 0) {
-            float2 at = place(m.uv_mat[0], m.uv_off[0].xy, uv);
+            float2 at = place(m.uv_mat[0], m.uv_off[0].xy, (sets & 1u) != 0u ? second : first);
             base *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, at).xyz;
         }
         if (m.tex_ids.y >= 0) {
-            float2 at = place(m.uv_mat[1], m.uv_off[0].zw, uv);
+            float2 at = place(m.uv_mat[1], m.uv_off[0].zw, (sets & 2u) != 0u ? second : first);
             float4 mr = sample_tex(tex_atlas, tex_table, m.tex_ids.y, at);
             rough = clamp(rough * mr.y, 0.02f, 1.0f);
             metal = clamp(metal * mr.z, 0.0f, 1.0f);
         }
         if (m.tex_ids.w >= 0) {
-            float2 at = place(m.uv_mat[3], m.uv_off[1].zw, uv);
+            float2 at = place(m.uv_mat[3], m.uv_off[1].zw, (sets & 8u) != 0u ? second : first);
             emission *= sample_tex(tex_atlas, tex_table, m.tex_ids.w, at).xyz;
         }
         if (m.tex_ids.z >= 0) {
@@ -669,7 +735,7 @@ struct Tracer {
             float sign_w = (det < 0.0f) ? -t0.w : t0.w;
             float3 t_ortho = safe_norm(tw - ns * dot(ns, tw));
             float3 b_vec = cross(ns, t_ortho) * sign_w;
-            float2 at = place(m.uv_mat[2], m.uv_off[1].xy, uv);
+            float2 at = place(m.uv_mat[2], m.uv_off[1].xy, (sets & 4u) != 0u ? second : first);
             float3 nm = sample_tex(tex_atlas, tex_table, m.tex_ids.z, at).xyz;
             float strength = m.tex_params.x;
             float2 xy = (nm.xy * 2.0f - 1.0f) * strength;
@@ -707,37 +773,49 @@ struct Tracer {
         if (p.scene.w == 0u) inter.force_opacity(forced_opacity::opaque);
         inter.accept_any_intersection(true);
         ray r(ro, rd, 0.0f, max_t);
-        auto res = inter.intersect(r, tlas, cutouts);
+        uint always = meet_always;
+        auto res = inter.intersect(r, tlas, cutouts, always);
         return res.type != intersection_type::none;
     }
 
-    // What a shadow ray finds before max_t. Glass lets light straight through, tinted.
+    // What a shadow ray finds before max_t. A blended surface takes its alpha's share, and
+    // glass lets light straight through, tinted.
     ShadowRay shadow(float3 ro, float3 rd, float max_t) {
         ShadowRay out;
         out.pass_through = float3(1.0f);
         out.blocked = false;
         out.glass = false;
-        if (p.scene.z == 0u) {
+        if (p.scene.z == 0u && (p.scene.w & 2u) == 0u) {
             out.blocked = occluded_scene(ro, rd, max_t);
             return out;
         }
         float3 origin = ro;
         float left = max_t;
         for (uint i = 0u; i < 16u; i++) {
+            meet_always = 1u;
             Hit h = intersect_scene(origin, rd);
+            meet_always = 0u;
             if (!h.hit || h.t >= left) return out;
-            if (h.transmission <= 0.0f) break;
-            float reflectance = fresnel_dielectric(fabs(dot(rd, h.ns)), 1.0f / max(h.ior, 1.0f));
-            if (h.thin_walled) {
-                reflectance = 2.0f * reflectance / (1.0f + reflectance);
-                out.pass_through *= h.base;
-            } else if (h.front_face) {
-                out.pass_through *= h.base;
-            } else {
-                out.pass_through *= exp(-h.absorption * h.t);
+            // What gets past the part of the surface that is there.
+            float3 past = float3(0.0f);
+            if (h.transmission > 0.0f) {
+                float reflectance =
+                    fresnel_dielectric(fabs(dot(rd, h.ns)), 1.0f / max(h.ior, 1.0f));
+                past = float3(min(h.transmission, 1.0f));
+                if (h.thin_walled) {
+                    reflectance = 2.0f * reflectance / (1.0f + reflectance);
+                    past *= h.base;
+                } else if (h.front_face) {
+                    past *= h.base;
+                } else {
+                    out.pass_through *= exp(-h.absorption * h.t);
+                }
+                past *= 1.0f - reflectance;
+                out.glass = true;
+            } else if (h.covered >= 1.0f) {
+                break;
             }
-            out.pass_through *= min(h.transmission, 1.0f) * (1.0f - reflectance);
-            out.glass = true;
+            out.pass_through *= float3(1.0f - h.covered) + past * h.covered;
             if (max3v(out.pass_through) <= 1.0e-4f) break;
             origin = h.p - h.ng * (1.0e-4f + h.t * 2.0e-6f);
             left -= h.t;
@@ -1239,8 +1317,9 @@ struct Tracer {
                             // bounced ray, which bends, finds the specular one.
                             if (sh.glass) {
                                 float3 seen = ev.diff * env_lc.lit * f.term_w;
-                                c = through * seen * sh.pass_through * (1.0f / lp);
+                                c = through * seen * (1.0f / lp);
                             }
+                            c *= sh.pass_through;
                             out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
                         }
                     }
@@ -1262,8 +1341,9 @@ struct Tracer {
                                 float3 c = through * val * (power_heuristic(es.pdf, ev.pdf) / es.pdf);
                                 if (sh.glass) {
                                     float3 seen = ev.diff * env_map_radiance(es.d) * f.term_w;
-                                    c = through * seen * sh.pass_through * (1.0f / es.pdf);
+                                    c = through * seen * (1.0f / es.pdf);
                                 }
+                                c *= sh.pass_through;
                                 out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
                             }
                         }
@@ -1291,8 +1371,9 @@ struct Tracer {
                     // A light that bounced rays can hit leaves its specular share to them.
                     float3 seen = val;
                     if (ls.pdf > 0.0f) seen = ev.diff * ls.value * f.term_w;
-                    c = through * seen * sh.pass_through;
+                    c = through * seen;
                 }
+                c *= sh.pass_through;
                 out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
             }
 
@@ -1345,7 +1426,9 @@ kernel void metal_rt_main(
     device const float4* tex_atlas [[buffer(13)]],
     device const uint4* tex_table [[buffer(14)]],
     device const float4* scene_data [[buffer(15)]],
-    intersection_function_table<triangle_data, instancing> cutouts [[buffer(16)]]
+    intersection_function_table<triangle_data, instancing> cutouts [[buffer(16)]],
+    device const float2* uv1s [[buffer(17)]],
+    device const float4* colors [[buffer(18)]]
 ) {
     uint px = gid.x;
     uint py = gid.y;
@@ -1377,7 +1460,7 @@ kernel void metal_rt_main(
 
     Tracer tracer = {
         p, tlas, positions, normals, indices, tri_mats, instances, materials,
-        uvs, tangents, tex_atlas, tex_table, scene_data, cutouts, 0u, 0u, 0u,
+        uvs, tangents, tex_atlas, tex_table, scene_data, cutouts, uv1s, colors, 0u, 0u, 0u, 0u,
     };
 
     float3 sum_rad = float3(0.0f);

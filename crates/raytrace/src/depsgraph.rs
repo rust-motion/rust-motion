@@ -119,7 +119,9 @@ fn fnv_material(hash: &mut u64, m: &Material) {
 /// to. A graph that does not lower is only traced by the CPU, which keeps no cache.
 fn fnv_graph(hash: &mut u64, graph: &MaterialGraph) {
     if let Some(cutout) = graph.cutout {
-        fnv_f32(hash, cutout.cutoff);
+        fnv_u64(hash, u64::from(cutout.cutoff.is_some()) + 1);
+        fnv_f32(hash, cutout.cutoff.unwrap_or(0.0));
+        fnv_u64(hash, u64::from(cutout.uv_set));
         fnv_f32(hash, cutout.factor);
         fnv_u64(hash, cutout.texture.map_or(0, |t| t as u64 + 1));
         fnv_transform(hash, cutout.transform);
@@ -154,6 +156,9 @@ fn fnv_graph(hash: &mut u64, graph: &MaterialGraph) {
     for transform in lowered.uv_transforms {
         fnv_transform(hash, transform);
     }
+    for set in lowered.uv_sets {
+        fnv_u64(hash, u64::from(set));
+    }
 }
 
 fn fnv_transform(hash: &mut u64, t: UvTransform) {
@@ -187,10 +192,18 @@ impl SceneSignature {
             for &n in &mesh.data.nrm {
                 fnv_v3(&mut geom_h, n);
             }
-            fnv_u64(&mut geom_h, mesh.data.uv.len() as u64);
-            for &uv in &mesh.data.uv {
-                fnv_f32(&mut geom_h, uv[0]);
-                fnv_f32(&mut geom_h, uv[1]);
+            for set in [&mesh.data.uv, &mesh.data.uv1] {
+                fnv_u64(&mut geom_h, set.len() as u64);
+                for &uv in set {
+                    fnv_f32(&mut geom_h, uv[0]);
+                    fnv_f32(&mut geom_h, uv[1]);
+                }
+            }
+            fnv_u64(&mut geom_h, mesh.data.color.len() as u64);
+            for &c in &mesh.data.color {
+                for value in c {
+                    fnv_f32(&mut geom_h, value);
+                }
             }
             fnv_u64(&mut geom_h, mesh.data.tangent.len() as u64);
             for &t in &mesh.data.tangent {
@@ -359,13 +372,42 @@ mod tests {
         dg.evaluate(&scene);
         assert!(dg.evaluate(&scene).is_empty());
 
-        scene.material_graphs.last_mut().expect("graph").cutout = Some(AlphaCutout {
-            cutoff: 0.5,
-            factor: 1.0,
-            texture: None,
-            transform: UvTransform::IDENTITY,
-        });
-        assert!(dg.evaluate(&scene).contains(DirtyFlags::MATERIALS));
+        let cutout = |cutoff, uv_set| {
+            Some(AlphaCutout {
+                cutoff,
+                factor: 1.0,
+                texture: None,
+                transform: UvTransform::IDENTITY,
+                uv_set,
+            })
+        };
+        for changed in [
+            cutout(Some(0.5), 0),
+            cutout(None, 0),
+            cutout(Some(0.0), 0),
+            cutout(Some(0.0), 1),
+        ] {
+            scene.material_graphs.last_mut().expect("graph").cutout = changed;
+            assert!(
+                dg.evaluate(&scene).contains(DirtyFlags::MATERIALS),
+                "{changed:?}"
+            );
+        }
+    }
+
+    /// The GPU sessions upload a mesh again only when its signature says that it changed.
+    #[test]
+    fn new_colours_or_second_coordinates_mark_the_geometry_dirty() {
+        let mut scene = art::hearts().scene;
+        let count = scene.meshes[0].data.pos.len();
+        let mut dg = SceneDepsGraph::new();
+        dg.evaluate(&scene);
+        scene.meshes[0].data.color = vec![[1.0; 4]; count];
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::GEOMETRY));
+        scene.meshes[0].data.color[0] = [1.0, 0.0, 0.0, 1.0];
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::GEOMETRY));
+        scene.meshes[0].data.uv1 = vec![[0.5, 0.5]; count];
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::GEOMETRY));
     }
 
     #[test]

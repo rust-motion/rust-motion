@@ -15,7 +15,9 @@ pub(super) struct Features {
     pub glass: bool,
     pub env_map: bool,
     pub lights: bool,
+    /// Cutouts and blended surfaces.
     pub cutouts: bool,
+    pub blend: bool,
 }
 
 impl Features {
@@ -26,6 +28,7 @@ impl Features {
             env_map: tables.env_size[2] != 0,
             lights: tables.scene[1] != 0,
             cutouts: tables.scene[3] != 0,
+            blend: tables.scene[3] & 2 != 0,
         }
     }
 
@@ -33,7 +36,7 @@ impl Features {
     /// these parts. It crashes on glass next to lights or an environment map, so scenes with
     /// glass, an environment map or cutouts are refused there; local lights compile.
     pub(super) fn compiles_on_warp(self) -> bool {
-        !(self.glass || self.env_map || self.cutouts)
+        !(self.glass || self.env_map || self.cutouts || self.blend)
     }
 
     fn has(self, name: &str) -> bool {
@@ -42,6 +45,8 @@ impl Features {
             "ENVMAP" => self.env_map,
             "LIGHTS" => self.lights,
             "CUTOUT" => self.cutouts,
+            // Shadow rays walk through what lets some light past.
+            "WALK" => self.glass || self.blend,
             _ => panic!("unknown shader feature {name}"),
         }
     }
@@ -80,11 +85,12 @@ mod tests {
     use super::*;
 
     fn every_combination() -> impl Iterator<Item = Features> {
-        (0..16).map(|bits| Features {
+        (0..32).map(|bits| Features {
             glass: bits & 1 != 0,
             env_map: bits & 2 != 0,
             lights: bits & 4 != 0,
             cutouts: bits & 8 != 0,
+            blend: bits & 16 != 0,
         })
     }
 

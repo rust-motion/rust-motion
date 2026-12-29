@@ -24,7 +24,7 @@ struct BvhNode {
 
 struct Tri {
     v0_mat: vec4<f32>, // v0.xyz, f32(mat_slot)
-    e1_pad: vec4<f32>, // e1.xyz, 0
+    e1_pad: vec4<f32>, // e1.xyz, bitcast<f32>(colours and second coordinates in tex_data; 0 none)
     e2_pad: vec4<f32>, // e2.xyz, 0
     n0_pad: vec4<f32>, // n0.xyz, 0
     n1_pad: vec4<f32>, // n1.xyz, 0
@@ -51,9 +51,9 @@ struct Material {
     props: vec4<f32>,          // f0, glow, grain, sheen
     emission_metal: vec4<f32>, // emission.rgb, metallic
     tex_ids: vec4<i32>,        // base_color, metallic_roughness, normal, emissive
-    tex_params: vec4<f32>,     // normal_scale, alpha_factor, 0, 0
+    tex_params: vec4<f32>,     // normal_scale, alpha_factor, bit i = slot i reads set 1, 0
     extra: vec4<f32>,          // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
-    absorb_cutoff: vec4<f32>,  // absorption.rgb, alpha cutoff (0 = none)
+    absorb_cutoff: vec4<f32>,  // absorption.rgb, alpha cutoff (0 = opaque, -1 = blend)
     // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
     uv_mat: array<vec4<f32>, 4>,  // m00, m01, m10, m11
     uv_off: array<vec4<f32>, 2>,  // the offsets of slots 0 and 1, then 2 and 3
@@ -71,7 +71,7 @@ struct Params {
     size: vec4<u32>,         // width, height, first_sample, sample_count
     cfg: vec4<u32>,          // depth, seed, box_count, has_instances
     flags: vec4<f32>,        // multi_ggx, shadow_terminator, ground_z, 0
-    scene: vec4<u32>,        // light_offset, light_count, has_transmission, has_cutouts
+    scene: vec4<u32>,        // light_offset, light_count, has_transmission, coverage bits
     env_tables: vec4<u32>,   // texel_offset, rows_offset, columns_offset, has_light
     env_size: vec4<u32>,     // width, height, has_map, bounced_rays_find_lights
     env_map: vec4<f32>,      // intensity, rotation, 0, 0
@@ -320,6 +320,7 @@ struct Hit {
     thin_walled: bool,
     unlit: bool,
     front_face: bool,
+    covered: f32, // how much of the surface is there: the alpha of a blended one
 }
 
 struct BlasResult {
@@ -330,26 +331,75 @@ struct BlasResult {
     v: f32,
 }
 
-// Whether the alpha cutout of a triangle's material keeps the point (u, v).
-fn keeps(mat_offset: u32, tri: Tri, u: f32, v: f32) -> bool {
+// The vertex colour and alpha at (u, v): white where the mesh has none.
+fn tri_color(tri: Tri, u: f32, v: f32) -> vec4<f32> {
+    let at = bitcast<u32>(tri.e1_pad.w);
+    if (at == 0u) {
+        return vec4<f32>(1.0);
+    }
+    return tex_data[at] * (1.0 - u - v) + tex_data[at + 1u] * u + tex_data[at + 2u] * v;
+}
+
+// The texture coordinates of set 0 or 1 at (u, v), and in z whether the mesh has them. A mesh
+// without a second set reads the first.
+fn tri_uv(tri: Tri, second: bool, u: f32, v: f32) -> vec3<f32> {
+    let w = 1.0 - u - v;
+    let at = bitcast<u32>(tri.e1_pad.w);
+    if (second && at != 0u) {
+        let ab = tex_data[at + 3u];
+        let c = tex_data[at + 4u];
+        return vec3<f32>(ab.xy * w + ab.zw * u + c.xy * v, c.z);
+    }
+    return vec3<f32>(tri.uv0_uv1.xy * w + tri.uv0_uv1.zw * u + tri.uv2_pad.xy * v, tri.uv2_pad.z);
+}
+
+// How much of the surface is there at (u, v): one or zero for a cutout, and the alpha of a
+// blended surface.
+fn coverage(mat_offset: u32, tri: Tri, u: f32, v: f32) -> f32 {
 //#if CUTOUT
     if (p.scene.w == 0u) {
-        return true;
+        return 1.0;
     }
     let m = materials[mat_offset + u32(tri.v0_mat.w + 0.5)];
     let cutoff = m.absorb_cutoff.w;
-    if (cutoff <= 0.0) {
-        return true;
+    if (cutoff == 0.0) {
+        return 1.0;
     }
-    var alpha = m.tex_params.y;
-    if (m.tex_ids.x >= 0 && tri.uv2_pad.z > 0.5) {
-        let uv = tri.uv0_uv1.xy * (1.0 - u - v) + tri.uv0_uv1.zw * u + tri.uv2_pad.xy * v;
-        alpha *= sample_tex(m.tex_ids.x, place(m.uv_mat[0], m.uv_off[0].xy, uv)).w;
+    var alpha = m.tex_params.y * tri_color(tri, u, v).w;
+    if (m.tex_ids.x >= 0) {
+        let uv = tri_uv(tri, (u32(m.tex_params.z + 0.5) & 1u) != 0u, u, v);
+        if (uv.z > 0.5) {
+            alpha *= sample_tex(m.tex_ids.x, place(m.uv_mat[0], m.uv_off[0].xy, uv.xy)).w;
+        }
     }
-    return alpha >= cutoff;
+    if (cutoff > 0.0) {
+        return select(0.0, 1.0, alpha >= cutoff);
+    }
+    return clamp(alpha, 0.0, 1.0);
 //#else
-    return true;
+    return 1.0;
 //#endif
+}
+
+// A uniform number in [0, 1) for one ray meeting one triangle, as `scene.rs` draws it.
+fn ray_random(o: vec3<f32>, d: vec3<f32>, instance: u32, tri: u32) -> f32 {
+    var h = mix_pair(instance, tri);
+    h = mix_pair(h, bitcast<u32>(o.x));
+    h = mix_pair(h, bitcast<u32>(o.y));
+    h = mix_pair(h, bitcast<u32>(o.z));
+    h = mix_pair(h, bitcast<u32>(d.x));
+    h = mix_pair(h, bitcast<u32>(d.y));
+    h = mix_pair(h, bitcast<u32>(d.z));
+    return f32(h >> 8u) * (1.0 / 16777216.0);
+}
+
+// Set while a shadow ray walks: it meets every blended surface and weighs it by its alpha,
+// where a path meets a random share of them.
+var<private> meet_always: bool;
+
+fn meets(covered: f32, o: vec3<f32>, d: vec3<f32>, instance: u32, tri: u32) -> bool {
+    return covered >= 1.0
+        || (covered > 0.0 && (meet_always || ray_random(o, d, instance, tri) < covered));
 }
 
 fn intersect_blas(
@@ -360,6 +410,7 @@ fn intersect_blas(
     t_limit: f32,
     any_hit: bool,
     mat_offset: u32,
+    instance: u32,
 ) -> BlasResult {
     var res = BlasResult(false, t_limit, 0u, 0.0, 0.0);
     let inv_d = safe_inv(ld);
@@ -398,7 +449,8 @@ fn intersect_blas(
                 let v = dot(ld, qvec) * inv_det;
                 if (v < -1.0e-6 || u + v > 1.000001) { continue; }
                 let t = dot(e2, qvec) * inv_det;
-                if (t > 0.0 && t < res.t && keeps(mat_offset, tri, u, v)) {
+                if (t > 0.0 && t < res.t
+                    && meets(coverage(mat_offset, tri, u, v), lo, ld, instance, ti)) {
                     res = BlasResult(true, t, ti, u, v);
                     if (any_hit) {
                         return res;
@@ -479,7 +531,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
                         let inst = instances[inst_idx];
                         let lo = inst_point(inst, ro);
                         let ld = inst_vec(inst, rd);
-                        let br = intersect_blas(inst.offsets.x, inst.offsets.y, lo, ld, best_t, false, inst.offsets.z);
+                        let br = intersect_blas(inst.offsets.x, inst.offsets.y, lo, ld, best_t, false, inst.offsets.z, inst_idx);
                         if (br.hit) {
                             best_t = br.t;
                             best_inst = inst_idx;
@@ -542,21 +594,26 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         if (dot(ns, ng) < 0.0) { ns = -ns; }
         let mat_idx = inst.offsets.z + u32(tri.v0_mat.w + 0.5);
         let m = materials[mat_idx];
-        var base = apply_grain(m.base_rough.xyz, m.props.z, hp);
+        var base = apply_grain(m.base_rough.xyz, m.props.z, hp) * tri_color(tri, best_u, best_v).xyz;
         var rough = m.base_rough.w;
         var metal = m.emission_metal.w;
         var emission = m.emission_metal.xyz;
         let f0 = m.props.x;
-        let uv = tri.uv0_uv1.xy * w0 + tri.uv0_uv1.zw * best_u + tri.uv2_pad.xy * best_v;
+        let first = tri_uv(tri, false, best_u, best_v).xy;
+        let second = tri_uv(tri, true, best_u, best_v).xy;
+        let sets = u32(m.tex_params.z + 0.5);
         if (m.tex_ids.x >= 0) {
+            let uv = select(first, second, (sets & 1u) != 0u);
             base = base * sample_tex(m.tex_ids.x, place(m.uv_mat[0], m.uv_off[0].xy, uv)).xyz;
         }
         if (m.tex_ids.y >= 0) {
+            let uv = select(first, second, (sets & 2u) != 0u);
             let mr = sample_tex(m.tex_ids.y, place(m.uv_mat[1], m.uv_off[0].zw, uv));
             rough = clamp(rough * mr.y, 0.02, 1.0);
             metal = clamp(metal * mr.z, 0.0, 1.0);
         }
         if (m.tex_ids.w >= 0) {
+            let uv = select(first, second, (sets & 8u) != 0u);
             emission = emission * sample_tex(m.tex_ids.w, place(m.uv_mat[3], m.uv_off[1].zw, uv)).xyz;
         }
         if (m.tex_ids.z >= 0) {
@@ -566,6 +623,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
             let sign_w = select(tri.t0.w, -tri.t0.w, det < 0.0);
             let t_ortho = safe_norm(tw - ns * dot(ns, tw));
             let b_vec = cross(ns, t_ortho) * sign_w;
+            let uv = select(first, second, (sets & 4u) != 0u);
             let nm = sample_tex(m.tex_ids.z, place(m.uv_mat[2], m.uv_off[1].xy, uv)).xyz;
             let strength = m.tex_params.x;
             let xy = (nm.xy * 2.0 - 1.0) * strength;
@@ -577,7 +635,8 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         let bits = u32(m.extra.w + 0.5);
         return Hit(best_t, hp, ng, ns, base, emission, rough, f0, m.props.y, m.props.z, m.props.w, true,
             metal, m.extra.y * (1.0 - clamp(metal, 0.0, 1.0)), m.extra.z, m.absorb_cutoff.xyz,
-            (bits & 1u) != 0u, (bits & 2u) != 0u, front_face);
+            (bits & 1u) != 0u, (bits & 2u) != 0u, front_face,
+            coverage(inst.offsets.z, tri, best_u, best_v));
     }
 
     if (best_t < 1.0e29) {
@@ -589,11 +648,11 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         let bits = u32(p.ground_extra.w + 0.5);
         return Hit(best_t, hp, n, n, base, vec3<f32>(0.0), p.ground_base.w, p.ground_props.x, p.ground_props.y, p.ground_props.z, p.ground_props.w, true,
             p.ground_extra.x, p.ground_extra.y * (1.0 - clamp(p.ground_extra.x, 0.0, 1.0)), p.ground_extra.z, p.ground_absorb_cutoff.xyz,
-            (bits & 1u) != 0u, (bits & 2u) != 0u, rd.z <= 0.0);
+            (bits & 1u) != 0u, (bits & 2u) != 0u, rd.z <= 0.0, 1.0);
     }
 
     return Hit(best_t, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.5, 0.04, 0.0, 0.0, 0.0, false,
-        0.0, 0.0, 1.5, vec3<f32>(0.0), false, false, true);
+        0.0, 0.0, 1.5, vec3<f32>(0.0), false, false, true, 1.0);
 }
 
 fn occluded_scene(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> bool {
@@ -620,7 +679,7 @@ fn occluded_scene(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> bool {
                 let inst = instances[start + i];
                 let lo = inst_point(inst, ro);
                 let ld = inst_vec(inst, rd);
-                if (intersect_blas(inst.offsets.x, inst.offsets.y, lo, ld, max_t, true, inst.offsets.z).hit) {
+                if (intersect_blas(inst.offsets.x, inst.offsets.y, lo, ld, max_t, true, inst.offsets.z, start + i).hit) {
                     return true;
                 }
             }
@@ -973,7 +1032,6 @@ fn hit_light(i: u32, o: vec3<f32>, d: vec3<f32>) -> LightHit {
 
 // ---- Glass -----------------------------------------------------------------------------------
 
-//#if GLASS
 fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     let c = clamp(cos_i, 0.0, 1.0);
     let sin2_t = eta * eta * (1.0 - c * c);
@@ -986,6 +1044,7 @@ fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     return 0.5 * (rs * rs + rp * rp);
 }
 
+//#if GLASS
 // Light that a rough glass surface reflects from `l` toward `v`, times the cosine.
 fn glass_reflection(h: Hit, v: vec3<f32>, l: vec3<f32>) -> f32 {
     let a = max(h.roughness * h.roughness, 0.002);
@@ -1049,35 +1108,43 @@ struct ShadowRay {
     glass: bool,
 }
 
-// What a shadow ray finds before max_t. Glass lets light straight through, tinted.
+// What a shadow ray finds before max_t. A blended surface takes its alpha's share, and glass
+// lets light straight through, tinted.
 fn shadow(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
-//#if GLASS
-    if (p.scene.z == 0u) {
+//#if WALK
+    if (p.scene.z == 0u && (p.scene.w & 2u) == 0u) {
         return ShadowRay(vec3<f32>(1.0), occluded_scene(ro, rd, max_t), false);
     }
     var through = vec3<f32>(1.0);
-    var crossed = false;
+    var glass = false;
     var origin = ro;
     var left = max_t;
     for (var i = 0u; i < 16u; i++) {
+        meet_always = true;
         let h = intersect_scene(origin, rd);
+        meet_always = false;
         if (!h.hit || h.t >= left) {
-            return ShadowRay(through, false, crossed);
+            return ShadowRay(through, false, glass);
         }
-        if (h.transmission <= 0.0) {
+        // What gets past the part of the surface that is there.
+        var past = vec3<f32>(0.0);
+        if (h.transmission > 0.0) {
+            var reflectance = fresnel_dielectric(abs(dot(rd, h.ns)), 1.0 / max(h.ior, 1.0));
+            past = vec3<f32>(min(h.transmission, 1.0));
+            if (h.thin_walled) {
+                reflectance = 2.0 * reflectance / (1.0 + reflectance);
+                past *= h.base;
+            } else if (h.front_face) {
+                past *= h.base;
+            } else {
+                through *= exp(-h.absorption * h.t);
+            }
+            past *= 1.0 - reflectance;
+            glass = true;
+        } else if (h.covered >= 1.0) {
             return ShadowRay(vec3<f32>(0.0), true, false);
         }
-        var reflectance = fresnel_dielectric(abs(dot(rd, h.ns)), 1.0 / max(h.ior, 1.0));
-        if (h.thin_walled) {
-            reflectance = 2.0 * reflectance / (1.0 + reflectance);
-            through *= h.base;
-        } else if (h.front_face) {
-            through *= h.base;
-        } else {
-            through *= exp(-h.absorption * h.t);
-        }
-        through *= min(h.transmission, 1.0) * (1.0 - reflectance);
-        crossed = true;
+        through *= vec3<f32>(1.0 - h.covered) + past * h.covered;
         if (max(max(through.x, through.y), through.z) <= 1.0e-4) {
             return ShadowRay(vec3<f32>(0.0), true, false);
         }
@@ -1469,7 +1536,8 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             let sh = shadow(origin, ld, reach);
             if (sh.blocked) { continue; }
             var c = through * clear;
-            if (sh.glass) { c = through * behind * sh.pass_through; }
+            if (sh.glass) { c = through * behind; }
+            c *= sh.pass_through;
             out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
         }
 

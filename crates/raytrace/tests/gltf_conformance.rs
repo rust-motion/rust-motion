@@ -1066,11 +1066,29 @@ fn a_turned_normal_map_turns_its_normals() {
 }
 
 #[test]
-fn a_texture_transform_on_another_uv_set_is_refused_when_required_and_skipped_when_not() {
+fn a_texture_transform_can_move_a_texture_to_the_second_coordinate_set() {
+    let materials = format!(
+        r#"{}, "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{
+             "index": 0, "extensions": {{"KHR_texture_transform": {{"texCoord": 1}}}}
+           }}}}}}]"#,
+        red_and_blue()
+    );
+    let json = attributed_square(
+        &materials,
+        r#""extensionsRequired": ["KHR_texture_transform"],"#,
+        Some(AT_THE_SECOND_TEXEL),
+        None,
+    );
+    let base = hit_square(&json).material.base;
+    assert_colour([base.x, base.y, base.z], [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn a_texture_transform_on_a_third_coordinate_set_is_refused_when_required_and_skipped_when_not() {
     let materials = format!(
         r#"{}, "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{
              "index": 0,
-             "extensions": {{"KHR_texture_transform": {{"offset": [0.5, 0.0], "texCoord": 1}}}}
+             "extensions": {{"KHR_texture_transform": {{"offset": [0.5, 0.0], "texCoord": 2}}}}
            }}}}}}]"#,
         four_colours()
     );
@@ -1078,7 +1096,7 @@ fn a_texture_transform_on_another_uv_set_is_refused_when_required_and_skipped_wh
         &materials,
         r#""extensionsRequired": ["KHR_texture_transform"],"#,
     );
-    let error = load_gltf_json(&required).expect_err("TEXCOORD_1 is not read");
+    let error = load_gltf_json(&required).expect_err("TEXCOORD_2 is not read");
     assert!(error.to_string().contains("texCoord"), "{error}");
 
     let asset = load_gltf_json(&textured_square(&materials, "")).expect("skipped");
@@ -1459,4 +1477,327 @@ fn the_ground_stays_put_while_a_model_animates() {
             scene.ground.z
         );
     }
+}
+
+/// The bytes of a `COLOR_0` accessor, one element per corner of the square.
+struct Colours {
+    bytes: Vec<u8>,
+    component: u32,
+    kind: &'static str,
+}
+
+impl Colours {
+    fn floats(corners: [[f32; 3]; 4]) -> Self {
+        Self {
+            bytes: corners
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            component: 5126,
+            kind: "VEC3",
+        }
+    }
+
+    fn bytes(corners: [[u8; 4]; 4]) -> Self {
+        Self {
+            bytes: corners.concat(),
+            component: 5121,
+            kind: "VEC4",
+        }
+    }
+
+    fn shorts(corners: [[u16; 4]; 4]) -> Self {
+        Self {
+            bytes: corners
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            component: 5123,
+            kind: "VEC4",
+        }
+    }
+}
+
+/// [`textured_square`] with a second set of texture coordinates, vertex colours, or both. The
+/// corners are bottom left, bottom right, top right, top left.
+fn attributed_square(
+    materials: &str,
+    extra: &str,
+    uv1: Option<[[f32; 2]; 4]>,
+    colours: Option<Colours>,
+) -> String {
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut add = |data: &[u8], component: u32, count: u32, kind: &str, normalized: bool| {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        views.push(format!(
+            r#"{{"buffer": 0, "byteOffset": {}, "byteLength": {}}}"#,
+            bin.len(),
+            data.len()
+        ));
+        accessors.push(format!(
+            r#"{{"bufferView": {}, "componentType": {component}, "count": {count},
+                 "type": "{kind}", "normalized": {normalized}}}"#,
+            views.len() - 1
+        ));
+        bin.extend_from_slice(data);
+        accessors.len() - 1
+    };
+    let floats =
+        |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let positions = [
+        -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+    ];
+    add(&floats(&positions), 5126, 4, "VEC3", false);
+    let uv0 = [0.0_f32, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    add(&floats(&uv0), 5126, 4, "VEC2", false);
+    let indices: Vec<u8> = [0_u16, 1, 2, 0, 2, 3]
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect();
+    add(&indices, 5123, 6, "SCALAR", false);
+    let mut attributes = r#""POSITION": 0, "TEXCOORD_0": 1"#.to_owned();
+    if let Some(uv1) = uv1 {
+        let at = add(&floats(uv1.as_flattened()), 5126, 4, "VEC2", false);
+        attributes += &format!(r#", "TEXCOORD_1": {at}"#);
+    }
+    if let Some(colours) = colours {
+        let normalized = colours.component != 5126;
+        let at = add(
+            &colours.bytes,
+            colours.component,
+            4,
+            colours.kind,
+            normalized,
+        );
+        attributes += &format!(r#", "COLOR_0": {at}"#);
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          {extra}
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": [{{"mesh": 0}}],
+          {materials},
+          "meshes": [{{"primitives": [{{
+            "attributes": {{{attributes}}}, "indices": 2, "material": 0
+          }}]}}],
+          "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{b64}"}}],
+          "bufferViews": [{}],
+          "accessors": [{}]
+        }}"#,
+        bin.len(),
+        views.join(","),
+        accessors.join(",")
+    )
+}
+
+/// A 2x1 image as texture 0: red, then blue.
+fn red_and_blue() -> String {
+    let png = encode_png_rgba8(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    format!(
+        r#""images": [{{"uri": "data:image/png;base64,{b64}"}}], "textures": [{{"source": 0}}]"#
+    )
+}
+
+/// Coordinates that read the second texel of a 2x1 image everywhere. One would wrap to the
+/// first.
+const AT_THE_SECOND_TEXEL: [[f32; 2]; 4] = [[0.9999, 0.0]; 4];
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_apply_vertex_colours_and_the_second_coordinate_set() {
+    let materials = format!(
+        r#"{}, "materials": [{{
+             "pbrMetallicRoughness": {{
+               "baseColorTexture": {{"index": 0, "texCoord": 1}}, "metallicFactor": 0.0
+             }},
+             "normalTexture": {{"index": 0, "texCoord": 1}}
+           }}]"#,
+        four_colours()
+    );
+    let turned = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+    let colours = Colours::floats([
+        [1.0, 0.3, 0.3],
+        [0.3, 1.0, 0.3],
+        [0.3, 0.3, 1.0],
+        [1.0, 1.0, 1.0],
+    ]);
+    let json = attributed_square(&materials, "", Some(turned), Some(colours));
+    assert_gpu_matches_cpu(&json, 0.012);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_cut_and_blend_by_the_vertex_alpha() {
+    let (on, off) = ([255, 200, 100, 255], [100, 200, 255, 0]);
+    for mode in ["MASK", "BLEND"] {
+        let materials = format!(r#""materials": [{{"alphaMode": "{mode}"}}]"#);
+        let colours = Colours::bytes([on, off, off, on]);
+        let json = attributed_square(&materials, "", None, Some(colours));
+        assert_gpu_matches_cpu(&json, 0.015);
+    }
+}
+
+#[test]
+fn a_texture_reads_the_coordinate_set_it_names() {
+    let materials = format!(
+        r#"{}, "materials": [{{"pbrMetallicRoughness":
+             {{"baseColorTexture": {{"index": 0, "texCoord": 1}}}}}}]"#,
+        red_and_blue()
+    );
+    let json = attributed_square(&materials, "", Some(AT_THE_SECOND_TEXEL), None);
+    let base = hit_square(&json).material.base;
+    assert_colour([base.x, base.y, base.z], [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn each_texture_slot_reads_its_own_coordinate_set() {
+    // The second texel: roughness 64/255 in green, fully metal in blue.
+    let png = encode_png_rgba8(2, 1, &[0, 255, 0, 255, 0, 64, 255, 255]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    // Two textures over one image: one is read as linear values, one as sRGB colour.
+    let materials = format!(
+        r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+           "textures": [{{"source": 0}}, {{"source": 0}}],
+           "materials": [{{
+             "pbrMetallicRoughness": {{"metallicRoughnessTexture": {{"index": 0, "texCoord": 1}}}},
+             "emissiveFactor": [1.0, 1.0, 1.0],
+             "emissiveTexture": {{"index": 1, "texCoord": 1}}
+           }}]"#
+    );
+    let json = attributed_square(&materials, "", Some(AT_THE_SECOND_TEXEL), None);
+    let hit = hit_square(&json);
+    assert!(
+        approx(hit.material.roughness, 64.0 / 255.0, 1e-3),
+        "{}",
+        hit.material.roughness
+    );
+    assert!(approx(hit.material.metallic, 1.0, 1e-3));
+    assert!(approx(hit.emission.z, 1.0, 1e-3), "{:?}", hit.emission);
+    assert!(approx(hit.emission.y, 0.0513, 1e-3), "{:?}", hit.emission);
+}
+
+#[test]
+fn a_normal_map_on_the_second_set_takes_its_tangents_from_it() {
+    // A normal tilted toward +u.
+    let materials = |set: u32| {
+        format!(
+            r#"{}, "materials": [{{"normalTexture": {{"index": 0, "texCoord": {set}}}}}]"#,
+            one_texel([218, 128, 218, 255])
+        )
+    };
+    // u runs right in the first set and up in the second.
+    let up = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+    let first = hit_square(&attributed_square(&materials(0), "", Some(up), None));
+    assert!(
+        first.ns.x > 0.5 && first.ns.z.abs() < 0.05,
+        "{:?}",
+        first.ns
+    );
+    let second = hit_square(&attributed_square(&materials(1), "", Some(up), None));
+    assert!(
+        second.ns.z > 0.5 && second.ns.x.abs() < 0.05,
+        "{:?}",
+        second.ns
+    );
+}
+
+#[test]
+fn a_missing_second_coordinate_set_reads_the_first() {
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"pbrMetallicRoughness":
+                 {{"baseColorTexture": {{"index": 0, "texCoord": 1}}}}}}]"#,
+            four_colours()
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let hit = scene
+        .intersect(v3(-0.5, -3.0, 0.5), v3(0.0, 1.0, 0.0))
+        .expect("hit the square");
+    let base = hit.material.base;
+    assert_colour([base.x, base.y, base.z], [1.0, 0.0, 0.0]);
+}
+
+#[test]
+fn vertex_colours_multiply_the_base_colour() {
+    let materials = r#""materials": [{"pbrMetallicRoughness":
+        {"baseColorFactor": [0.8, 0.8, 0.8, 1.0]}}]"#;
+    // Red at the left corners, blue at the right ones.
+    let floats = Colours::floats([
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+    ]);
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    let bytes = Colours::bytes([red, blue, blue, red]);
+    let (red, blue) = ([65535, 0, 0, 65535], [0, 0, 65535, 65535]);
+    let shorts = Colours::shorts([red, blue, blue, red]);
+    for colours in [floats, bytes, shorts] {
+        let json = attributed_square(materials, "", None, Some(colours));
+        // The hit is at x = 0.1, a little more than halfway to the blue side.
+        let base = hit_square(&json).material.base;
+        assert_colour([base.x, base.y, base.z], [0.36, 0.0, 0.44]);
+    }
+}
+
+#[test]
+fn vertex_alpha_joins_the_alpha_test() {
+    let materials = r#""materials": [{"alphaMode": "MASK"}]"#;
+    // Alpha one at the left corners and zero at the right ones.
+    let (on, off) = ([255, 255, 255, 255], [255, 255, 255, 0]);
+    let colours = Colours::bytes([on, off, off, on]);
+    let asset =
+        load_gltf_json(&attributed_square(materials, "", None, Some(colours))).expect("glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let toward = v3(0.0, 1.0, 0.0);
+    assert!(scene.intersect(v3(-0.5, -3.0, 0.0), toward).is_some());
+    assert!(scene.intersect(v3(0.5, -3.0, 0.0), toward).is_none());
+}
+
+#[test]
+fn an_opaque_material_ignores_vertex_alpha() {
+    let colours = Colours::bytes([[255, 255, 255, 0]; 4]);
+    let json = attributed_square(r#""materials": [{}]"#, "", None, Some(colours));
+    assert!(approx(hit_square(&json).material.base.x, 1.0, 1e-6));
+}
+
+#[test]
+fn a_blended_material_covers_by_its_alpha() {
+    let json = textured_square(
+        r#""materials": [{"alphaMode": "BLEND",
+             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 0.25]}}]"#,
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("glTF loads");
+    let lowered = asset.materials[0].graph.lower_principled().expect("lowers");
+    assert_eq!(lowered.alpha_mode, AlphaMode::Blend);
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let toward = v3(0.0, 1.0, 0.0);
+    // Three quarters of the light gets past, exactly.
+    let through = scene.transmittance(v3(0.1, -3.0, 0.2), toward, 10.0);
+    assert!(approx(through.x, 0.75, 1e-5), "{through:?}");
+    // And a quarter of the rays meet the surface.
+    let rays = 4000;
+    let met = (0..rays)
+        .filter(|i| {
+            let x = -0.9 + 1.8 * (i % 80) as f32 / 80.0;
+            let z = -0.9 + 1.8 * (i / 80) as f32 / 50.0;
+            scene.intersect(v3(x, -3.0, z), toward).is_some()
+        })
+        .count();
+    let share = met as f32 / rays as f32;
+    assert!((share - 0.25).abs() < 0.025, "{share}");
 }

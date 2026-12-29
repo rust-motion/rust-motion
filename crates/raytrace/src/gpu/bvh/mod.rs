@@ -14,7 +14,7 @@ use crate::material_graph::{AlphaMode, LoweredMaterial, UvTransform, WrapMode};
 use crate::math::{PI, V3};
 use crate::post::Grade;
 use crate::render::{Camera, Settings};
-use crate::scene::{Material, Scene};
+use crate::scene::{Material, MeshData, Scene};
 use bytemuck::{Pod, Zeroable};
 use shader::Features;
 use std::collections::HashMap;
@@ -109,9 +109,9 @@ pub(crate) struct GpuMaterial {
     props: [f32; 4],                    // f0, glow, grain, sheen
     emission_metal: [f32; 4],           // emission.rgb, metallic
     tex_ids: [i32; 4], // base_color, metallic_roughness, normal, emissive (-1 = none)
-    tex_params: [f32; 4], // normal_scale, alpha_factor, 0, 0
+    tex_params: [f32; 4], // normal_scale, alpha_factor, bit i = slot i reads set 1, 0
     pub(crate) extra: [f32; 4], // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
-    pub(crate) absorb_cutoff: [f32; 4], // absorption.rgb, alpha cutoff (0 = none)
+    pub(crate) absorb_cutoff: [f32; 4], // absorption.rgb, alpha cutoff (0 = opaque, -1 = blend)
     // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
     uv_mat: [[f32; 4]; 4], // m00, m01, m10, m11
     uv_off: [[f32; 4]; 2], // the offsets of slots 0 and 1, then 2 and 3
@@ -138,8 +138,12 @@ pub(crate) fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> Gp
     };
     let cutoff = match lm.alpha_mode {
         AlphaMode::Mask { cutoff } => cutoff,
-        AlphaMode::Opaque | AlphaMode::Blend => 0.0,
+        AlphaMode::Opaque => 0.0,
+        AlphaMode::Blend => -1.0,
     };
+    let sets = (0..).zip(lm.uv_sets).fold(0u32, |bits, (slot, set)| {
+        bits | (u32::from(set == 1) << slot)
+    });
     GpuMaterial {
         base_rough: [
             lm.base_color.x,
@@ -155,7 +159,7 @@ pub(crate) fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> Gp
             lm.normal_tex.map_or(-1, |i| i as i32),
             lm.emissive_tex.map_or(-1, |i| i as i32),
         ],
-        tex_params: [lm.normal_scale, lm.alpha_factor, 0.0, 0.0],
+        tex_params: [lm.normal_scale, lm.alpha_factor, sets as f32, 0.0],
         extra: [lm.metallic, lm.transmission, lm.ior, flags],
         absorb_cutoff: [absorption[0], absorption[1], absorption[2], cutoff],
         uv_mat: lm.uv_transforms.map(|t| t.matrix()),
@@ -172,7 +176,8 @@ pub(crate) fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> Gp
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub(crate) struct GpuSceneTables {
-    /// light_offset, light_count, has_transmission, has_cutouts
+    /// light_offset, light_count, has_transmission, coverage bits (1 cutout or blend,
+    /// 2 blend)
     pub scene: [u32; 4],
     /// texel_offset, rows_offset, columns_offset, has_light
     pub env_tables: [u32; 4],
@@ -189,7 +194,7 @@ pub(crate) fn append_scene_tables(buf: &mut Vec<[f32; 4]>, scene: &Scene) -> Gpu
             buf.len() as u32,
             scene.lights.len() as u32,
             u32::from(scene.has_transmission()),
-            u32::from(scene.has_cutouts()),
+            scene.coverage_bits(),
         ],
         env_tables: [0; 4],
         env_size: [1, 1, 0, u32::from(scene.bounced_rays_find_lights())],
@@ -347,6 +352,27 @@ pub struct FlattenedScene {
     pub instance_count: usize,
 }
 
+/// A triangle's vertex colours and second texture coordinates as the shaders read them from the
+/// texture data: the corners' colours, then their coordinates and whether there are any. `None`
+/// for a mesh with neither colours nor a second set.
+fn attribute_block(data: &MeshData, corners: [usize; 3]) -> Option<[[f32; 4]; 5]> {
+    let whole = |len: usize| len == data.pos.len();
+    let colored = whole(data.color.len());
+    if !colored && !whole(data.uv1.len()) {
+        return None;
+    }
+    let [c0, c1, c2] = corners.map(|i| if colored { data.color[i] } else { [1.0; 4] });
+    let second = data.uv_set(1);
+    let [a, b, c] = corners.map(|i| second.map_or([0.0, 0.0], |uv| uv[i]));
+    Some([
+        c0,
+        c1,
+        c2,
+        [a[0], a[1], b[0], b[1]],
+        [c[0], c[1], f32::from(u8::from(second.is_some())), 0.0],
+    ])
+}
+
 /// Flattens a CPU [`Scene`] into contiguous GPU-aligned TLAS/BLAS buffers.
 pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
     let mut nodes: Vec<GpuBvhNode> = Vec::new();
@@ -373,6 +399,10 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
             ],
         });
     }
+
+    // Triangles with vertex colours or a second set of coordinates keep them after the texels.
+    let (tex_atlas, tex_table) = pack_texture_atlas(scene);
+    let mut tex_combined = pack_combined_tex_buffer(&tex_atlas, &tex_table);
 
     // Append each unique mesh's BLAS nodes and reordered triangles once.
     let mut mesh_node_offsets = Vec::with_capacity(scene.meshes.len());
@@ -425,9 +455,15 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
             } else {
                 [1.0, 0.0, 0.0, 1.0]
             };
+            // Where this triangle's colours lie; zero for none, since descriptors come first.
+            let attributes = attribute_block(&mesh.data, [i0, i1, i2]).map_or(0, |block| {
+                let at = tex_combined.len() as u32;
+                tex_combined.extend(block);
+                at
+            });
             tris.push(GpuTri {
                 v0_mat: [tri.v0.x, tri.v0.y, tri.v0.z, slot as f32],
-                e1_pad: [tri.e1.x, tri.e1.y, tri.e1.z, 0.0],
+                e1_pad: [tri.e1.x, tri.e1.y, tri.e1.z, f32::from_bits(attributes)],
                 e2_pad: [tri.e2.x, tri.e2.y, tri.e2.z, 0.0],
                 n0_pad: [n0.x, n0.y, n0.z, 0.0],
                 n1_pad: [n1.x, n1.y, n1.z, 0.0],
@@ -507,8 +543,6 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
     if materials.is_empty() {
         materials.push(gpu_material(&Material::default(), None));
     }
-    let (tex_atlas, tex_table) = pack_texture_atlas(scene);
-    let mut tex_combined = pack_combined_tex_buffer(&tex_atlas, &tex_table);
     let tables = append_scene_tables(&mut tex_combined, scene);
 
     let mut boxes = [GpuSoftbox::default(); MAX_SOFTBOXES];

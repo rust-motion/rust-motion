@@ -167,10 +167,10 @@ fn pack_instances(
         });
         let inv = &inst.to_object;
         let data = &scene.meshes[inst.mesh].data;
-        let has_uv = f32::from(u8::from(data.uv.len() == data.pos.len()));
+        let has_uv = |set| f32::from(u8::from(data.uv_set(set).is_some()));
         rt_instances.push(RtInstance {
-            c0: [inv.c0.x, inv.c0.y, inv.c0.z, has_uv],
-            c1: [inv.c1.x, inv.c1.y, inv.c1.z, 0.0],
+            c0: [inv.c0.x, inv.c0.y, inv.c0.z, has_uv(0)],
+            c1: [inv.c1.x, inv.c1.y, inv.c1.z, has_uv(1)],
             c2: [inv.c2.x, inv.c2.y, inv.c2.z, 0.0],
             offsets: [idx_off, vtx_off, tm_off, mat_off],
         });
@@ -185,6 +185,8 @@ struct MetalRtCache {
     nrm_buf: Buffer,
     uv_buf: Buffer,
     tan_buf: Buffer,
+    uv1_buf: Buffer,
+    color_buf: Buffer,
     idx_buf: Buffer,
     tri_mat_buf: Buffer,
     mesh_meta: Vec<(u32, u32, u32, usize)>,
@@ -466,7 +468,7 @@ impl MetalRtSession {
         let ground = gpu_material(gm, None);
         let mut tables = cache.tables;
         tables.scene[2] = u32::from(scene.has_transmission());
-        tables.scene[3] = u32::from(scene.has_cutouts());
+        tables.scene[3] = scene.coverage_bits();
         let mut params = RtParams {
             size: [width, height, 0, spp],
             cfg: [
@@ -526,6 +528,8 @@ impl MetalRtSession {
             &cache.rt_mat_buf,
             &cache.tex_atlas_buf,
             &cache.tex_table_buf,
+            &cache.uv1_buf,
+            &cache.color_buf,
         ];
         for (index, buffer) in (0u64..).zip(table_buffers) {
             cache.cutout_table.set_buffer(index, Some(buffer), 0);
@@ -567,6 +571,8 @@ impl MetalRtSession {
             enc.set_buffer(14, Some(&cache.tex_table_buf), 0);
             enc.set_buffer(15, Some(&cache.scene_data_buf), 0);
             enc.set_intersection_function_table(16, Some(&cache.cutout_table));
+            enc.set_buffer(17, Some(&cache.uv1_buf), 0);
+            enc.set_buffer(18, Some(&cache.color_buf), 0);
             for blas in &cache.blases {
                 enc.use_resource(blas.as_ref(), MTLResourceUsage::Read);
             }
@@ -696,6 +702,8 @@ impl MetalRtSession {
         let mut all_nrm: Vec<[f32; 4]> = Vec::new();
         let mut all_uv: Vec<[f32; 2]> = Vec::new();
         let mut all_tan: Vec<[f32; 4]> = Vec::new();
+        let mut all_uv1: Vec<[f32; 2]> = Vec::new();
+        let mut all_color: Vec<[f32; 4]> = Vec::new();
         let mut all_idx: Vec<u32> = Vec::new();
         let mut all_tri_mat: Vec<u32> = Vec::new();
         let mut mesh_meta: Vec<(u32, u32, u32, usize)> = Vec::with_capacity(scene.meshes.len());
@@ -706,7 +714,16 @@ impl MetalRtSession {
             let tm_off = all_tri_mat.len() as u32;
             let has_uv = mesh.data.uv.len() == mesh.data.pos.len();
             let has_tan = mesh.data.tangent.len() == mesh.data.pos.len();
+            let has_color = mesh.data.color.len() == mesh.data.pos.len();
+            // A mesh without a second set of coordinates reads its first one there.
+            let second = mesh.data.uv_set(1);
             for (vi, (&p, &n)) in mesh.data.pos.iter().zip(&mesh.data.nrm).enumerate() {
+                all_uv1.push(second.map_or([0.0, 0.0], |uv| uv[vi]));
+                all_color.push(if has_color {
+                    mesh.data.color[vi]
+                } else {
+                    [1.0; 4]
+                });
                 all_pos.push([p.x, p.y, p.z, 1.0]);
                 all_nrm.push([n.x, n.y, n.z, 0.0]);
                 all_uv.push(if has_uv { mesh.data.uv[vi] } else { [0.0, 0.0] });
@@ -729,6 +746,8 @@ impl MetalRtSession {
         let nrm_buf = buffer_from_slice(&self.device, &all_nrm);
         let uv_buf = buffer_from_slice(&self.device, &all_uv);
         let tan_buf = buffer_from_slice(&self.device, &all_tan);
+        let uv1_buf = buffer_from_slice(&self.device, &all_uv1);
+        let color_buf = buffer_from_slice(&self.device, &all_color);
         let idx_buf = buffer_from_slice(&self.device, &all_idx);
         let tri_mat_buf = buffer_from_slice(&self.device, &all_tri_mat);
         let (tex_atlas, tex_table) = pack_texture_atlas(scene);
@@ -842,6 +861,8 @@ impl MetalRtSession {
             nrm_buf,
             uv_buf,
             tan_buf,
+            uv1_buf,
+            color_buf,
             idx_buf,
             tri_mat_buf,
             mesh_meta,

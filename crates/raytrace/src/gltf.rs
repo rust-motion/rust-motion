@@ -421,6 +421,8 @@ fn placed_light(light: &GltfLight, world: &[f32; 16]) -> Option<Light> {
 #[derive(Deserialize, Default)]
 struct RawTextureInfo {
     index: usize,
+    #[serde(default, rename = "texCoord")]
+    tex_coord: Option<u32>,
     #[serde(default)]
     extensions: RawTextureExtensions,
 }
@@ -428,6 +430,8 @@ struct RawTextureInfo {
 #[derive(Deserialize, Default)]
 struct RawNormalTextureInfo {
     index: usize,
+    #[serde(default, rename = "texCoord")]
+    tex_coord: Option<u32>,
     #[serde(default = "default_one")]
     scale: f32,
     #[serde(default)]
@@ -452,26 +456,33 @@ struct RawTextureTransform {
     tex_coord: Option<u32>,
 }
 
-/// The transform of one texture slot. Only `TEXCOORD_0` is read, so a transform that moves its
-/// texture to another set of coordinates is skipped, or refused when the file requires it.
-fn transform_of(ext: &RawTextureExtensions, required: bool) -> Result<UvTransform, GltfError> {
+/// Where one texture slot is read: the transform on it and the set of coordinates, 0 or 1.
+/// Sets past the second are not read. A transform that moves its texture to one of those is
+/// skipped, or refused when the file requires it.
+fn placement_of(
+    set: Option<u32>,
+    ext: &RawTextureExtensions,
+    required: bool,
+) -> Result<(UvTransform, u32), GltfError> {
+    let set = set.filter(|&set| set < 2).unwrap_or(0);
     let Some(raw) = &ext.transform else {
-        return Ok(UvTransform::IDENTITY);
+        return Ok((UvTransform::IDENTITY, set));
     };
-    if let Some(set) = raw.tex_coord.filter(|&set| set != 0) {
+    if let Some(other) = raw.tex_coord.filter(|&set| set >= 2) {
         if required {
             return Err(GltfError::UnsupportedExtension(format!(
-                "KHR_texture_transform with texCoord {set}"
+                "KHR_texture_transform with texCoord {other}"
             )));
         }
-        return Ok(UvTransform::IDENTITY);
+        return Ok((UvTransform::IDENTITY, set));
     }
     let finite = |v: &[f32; 2]| v.iter().all(|x| x.is_finite());
-    Ok(UvTransform {
+    let transform = UvTransform {
         offset: raw.offset.filter(finite).unwrap_or([0.0, 0.0]),
         rotation: raw.rotation.filter(|r| r.is_finite()).unwrap_or(0.0),
         scale: raw.scale.filter(finite).unwrap_or([1.0, 1.0]),
-    })
+    };
+    Ok((transform, raw.tex_coord.unwrap_or(set)))
 }
 
 fn default_one() -> f32 {
@@ -1268,6 +1279,10 @@ fn parse_raw_gltf(
                 Some(&acc) => reader.read_vec2(acc)?,
                 None => Vec::new(),
             };
+            let color = match rp.attributes.get("COLOR_0") {
+                Some(&acc) => reader.read_color(acc)?,
+                None => Vec::new(),
+            };
             let tangent = match rp.attributes.get("TANGENT") {
                 Some(&acc) => reader.read_vec4(acc)?,
                 None => Vec::new(),
@@ -1303,6 +1318,11 @@ fn parse_raw_gltf(
                 } else {
                     Vec::new()
                 },
+                color: if color.len() == vertex_count {
+                    color
+                } else {
+                    Vec::new()
+                },
                 tangent: if tangent.len() == vertex_count {
                     tangent
                 } else {
@@ -1330,8 +1350,8 @@ fn parse_raw_gltf(
             if !rp.attributes.contains_key("NORMAL") {
                 compute_flat_normals(&mut mesh_data);
             }
-            if !mesh_data.uv.is_empty() && mesh_data.tangent.is_empty() {
-                mesh_data.compute_tangents();
+            if mesh_data.tangent.is_empty() {
+                mesh_data.compute_tangents_on(normal_set(&materials, rp.material));
             }
 
             let skin_vertices = match (
@@ -1671,24 +1691,25 @@ fn build_material(
         }
     }
 
-    let transform = |ext: Option<&RawTextureExtensions>| match ext {
-        Some(ext) => transform_of(ext, requires_transform),
-        None => Ok(UvTransform::IDENTITY),
+    let info = |t: Option<&RawTextureInfo>| match t {
+        Some(t) => placement_of(t.tex_coord, &t.extensions, requires_transform),
+        None => Ok((UvTransform::IDENTITY, 0)),
     };
-    let bc_place = transform(
-        pbr.and_then(|p| p.base_color_texture.as_ref())
-            .map(|t| &t.extensions),
-    )?;
-    let mr_place = transform(
-        pbr.and_then(|p| p.metallic_roughness_texture.as_ref())
-            .map(|t| &t.extensions),
-    )?;
-    let nrm_place = transform(rm.normal_texture.as_ref().map(|t| &t.extensions))?;
-    let em_place = transform(rm.emissive_texture.as_ref().map(|t| &t.extensions))?;
+    let bc_place = info(pbr.and_then(|p| p.base_color_texture.as_ref()))?;
+    let mr_place = info(pbr.and_then(|p| p.metallic_roughness_texture.as_ref()))?;
+    let nrm_place = match &rm.normal_texture {
+        Some(t) => placement_of(t.tex_coord, &t.extensions, requires_transform)?,
+        None => (UvTransform::IDENTITY, 0),
+    };
+    let em_place = info(rm.emissive_texture.as_ref())?;
 
     let mut graph = MaterialGraph::new(name.clone());
-    let uv = graph.push(MaterialNode::TexCoord);
-    let mut placed = |transform: UvTransform| {
+    let sets = [
+        graph.push(MaterialNode::TexCoord),
+        graph.push(MaterialNode::TexCoord1),
+    ];
+    let mut placed = |(transform, set): (UvTransform, u32)| {
+        let uv = sets[usize::from(set == 1)];
         if transform == UvTransform::IDENTITY {
             uv
         } else {
@@ -1774,12 +1795,18 @@ fn build_material(
         ior: glass.ior,
     });
     graph.set_output(out);
-    if let AlphaMode::Mask { cutoff } = alpha_mode {
+    let cutoff = match alpha_mode {
+        AlphaMode::Opaque => None,
+        AlphaMode::Mask { cutoff } => Some(Some(cutoff)),
+        AlphaMode::Blend => Some(None),
+    };
+    if let Some(cutoff) = cutoff {
         graph.cutout = Some(AlphaCutout {
             cutoff,
             factor: bc[3],
             texture: bc_tex,
-            transform: bc_place,
+            transform: bc_place.0,
+            uv_set: bc_place.1,
         });
     }
 
@@ -1818,6 +1845,13 @@ fn build_material(
         flat,
         graph,
     })
+}
+
+/// The coordinate set that the normal map of a primitive's material is read on.
+fn normal_set(materials: &[GltfMaterial], material: Option<usize>) -> u32 {
+    material
+        .and_then(|i| materials.get(i))
+        .map_or(0, |m| m.graph.normal_uv_set())
 }
 
 /// Decomposes a column-major 4×4 matrix into TRS while preserving signed (mirrored) scale.
@@ -2141,8 +2175,11 @@ impl GltfAsset {
                     // Shared mesh instancing for rigid primitives.
                     let mesh_id = *shared_meshes.entry((mi, pi)).or_insert_with(|| {
                         let mut data = prim.mesh.clone();
-                        if !data.uv.is_empty() && data.tangent.is_empty() {
-                            data.compute_tangents();
+                        if data.tangent.is_empty() {
+                            data.compute_tangents_on(normal_set(
+                                &self.materials,
+                                prim.material_index,
+                            ));
                         }
                         builder.mesh(data)
                     });
@@ -2166,7 +2203,7 @@ impl GltfAsset {
                         .mesh
                         .pos
                         .len()
-                        .saturating_mul(std::mem::size_of::<V3>() * 2 + 24)
+                        .saturating_mul(std::mem::size_of::<V3>() * 2 + 48)
                         .saturating_add(prim.mesh.tris.len().saturating_mul(16));
                     eval_bytes = eval_bytes
                         .checked_add(prim_bytes)
@@ -2191,12 +2228,11 @@ impl GltfAsset {
                         nrm,
                         uv: prim.mesh.uv.clone(),
                         uv1: prim.mesh.uv1.clone(),
+                        color: prim.mesh.color.clone(),
                         tangent: Vec::new(),
                         tris: prim.mesh.tris.clone(),
                     };
-                    if !data.uv.is_empty() {
-                        data.compute_tangents();
-                    }
+                    data.compute_tangents_on(normal_set(&self.materials, prim.material_index));
                     let mesh_id = builder.mesh(data);
                     builder.instance_with_graphs(
                         format!("{}_prim_{pi}", node.name),
@@ -2646,6 +2682,28 @@ impl<'a> AccessorReader<'a> {
             ));
         }
         Ok(out)
+    }
+
+    /// `COLOR_0`: three or four components in `[0, 1]`; with three, alpha is one.
+    fn read_color(&self, index: usize) -> Result<Vec<[f32; 4]>, GltfError> {
+        let unit = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        let three = self.accessors.get(index).is_some_and(|a| a.kind == "VEC3");
+        Ok(if three {
+            let colors = self.read_vec3(index)?;
+            colors
+                .iter()
+                .map(|c| [unit(c.x), unit(c.y), unit(c.z), 1.0])
+                .collect()
+        } else {
+            let colors = self.read_vec4(index)?;
+            colors.iter().map(|c| c.map(unit)).collect()
+        })
     }
 
     fn read_vec4(&self, index: usize) -> Result<Vec<[f32; 4]>, GltfError> {
