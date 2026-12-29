@@ -459,12 +459,16 @@ Add an optional `timeline` block to any v2 document (or pass `--duration` / `--f
 `--motion-blur <SHUTTER>` blurs what moves in a path-traced animation: version 1 and `cpu`-family
 version 2 documents, glTF models, `hearts` and `quill`, on `cpu`, `gpu-bvh` and `metal-rt`.
 `SHUTTER` is the part of a frame's time that the shutter is open, over 0 and at most 1; 0.5 is
-the 180 degrees of a film camera. The shutter opens at the time of the frame.
+the 180 degrees of a film camera. The shutter opens at the time of the frame and closes early at
+a cut, so that no frame shows both sides of one: where a shot starts or ends, where the animation
+ends and where a model's clip starts over. The last frame of a timeline that does not loop is
+therefore sharp.
 
 A frame is the mean of `--motion-steps` moments (8 unless set, 2 to 64) spread over that time,
 so it blurs the camera, timeline actions and posed or morphed meshes alike. The moments share
-the samples of a pixel, rounded up to the same number each, so a blurred frame traces about as
-many samples as a sharp one; the scene is posed once for each moment. Something that moves a
+the samples of a pixel, rounded up to the same number each and so at least one: a blurred frame
+traces about as many samples as a sharp one, unless it has fewer samples than moments. The
+scene is posed once for each moment. Something that moves a
 long way in one frame shows as separate copies: raise `--motion-steps`.
 
 Stills and GPU SDF scenes refuse `--motion-blur`, and it cannot be combined with `--noise`.

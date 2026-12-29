@@ -34,7 +34,7 @@
 
 ### Changed
 
-- **`--noise` works on `gpu-bvh` and `metal-rt`**: a path-traced pixel stops sampling once its error estimate is below the threshold, as on the CPU; the GPU backends used to take every sample. `GpuRendered` adds `mean_spp`, and `rust-motion-raytrace` adds `Film`, the undeveloped sums that `Tracer::trace` returns, and `resolve_overrides`, the settings and grade a tier and its overrides give.
+- **`--noise` works on `gpu-bvh` and `metal-rt`**: a path-traced pixel stops sampling once its error estimate is below the threshold, as on the CPU; the GPU backends used to take every sample. This includes the `preview` tier's own threshold of 0.02, which shows when `--spp` is over 96. The summary of an animation reports `mean_spp`, as that of a still does. `GpuRendered` adds `mean_spp`, and `rust-motion-raytrace` adds `Film`, the undeveloped sums that `Tracer::trace` returns, and `resolve_overrides`, the settings and grade a tier and its overrides give.
 - **Maturity levels** ([ADR 0015](docs/adr/0015-maturity-levels-and-3d-preview.md)): the `wgpu` GPU backend is production ready. 3D (`rust-motion scene3d`, the scene document formats, `rust-motion-raytrace`, the studio scene mode and the `scene3d_*` MCP tools) is a preview, which may change in any minor release; `SceneNode::Scene3D` stays stable.
 - **Every command has a maturity level** ([ADR 0016](docs/adr/0016-command-maturity-levels.md)): `list-compositions` and `validate-project` are stable. `studio`, `mcp`, `font` and `skill` are a preview, so their commands, APIs, tools and Rust exports may change in any minor release. `webcodecs-drift` and the editing tools of the `rust-motion-mcp` server are experimental.
 - **README rewritten** in all four languages around installing, writing a video, agents, the GPU backend, the 3D preview and maturity levels.
@@ -58,6 +58,7 @@
 ### Fixed
 
 - **`gpu-bvh` animations kept a node where an action had left it** once no action moved it any more, for example after its shot ended; the `cpu` and `metal-rt` backends drew it at rest.
+- **`metal-rt` sessions kept every scene that they had built**, so an animation of a skinned model, or a long live-editing session, used more and more memory.
 - **Camera moves keep small and top-down scenes framed** in the path tracer: an animated camera closer than half a metre was pushed back out to it, and a view from above was tilted to 77 degrees. An orbit of such a view turns the picture.
 - **glTF metals render as coloured metal** in the 3D path tracer: they reflect their base colour and have no diffuse layer.
 - **glTF models with large textures** were refused: texture memory was capped at 256 MiB, less than one 4096×4096 image, and `gpu-bvh` could not bind more than 128 MiB. The importer now allows 1 GiB of assets, and `gpu-bvh` uses the adapter's own binding limit, refusing what exceeds it instead of panicking.

@@ -56,12 +56,13 @@ impl Shutter {
     /// The moments of one frame: when each is, in frames after the time of the frame, and the
     /// settings to trace it with.
     ///
-    /// Each takes an equal share of `settings.spp`, rounded up, with noise of its own and
-    /// without a noise threshold, because a pixel that stopped early in one moment would weigh
-    /// that moment less. There are never more moments than samples.
+    /// Each takes an equal share of `settings.spp`, rounded up and so at least one, with noise
+    /// of its own and without a noise threshold, because a pixel that stopped early in one
+    /// moment would weigh that moment less. A host holds a moment back where the picture jumps,
+    /// as [`crate::Timeline::before_next_cut`] does.
     pub fn moments(&self, settings: &Settings) -> impl Iterator<Item = (f64, Settings)> {
         let base = *settings;
-        let count = self.steps.min(base.spp.max(1));
+        let count = self.steps;
         let spp = base.spp.max(1).div_ceil(count);
         let open = f64::from(self.open);
         (0..count).map(move |i| {

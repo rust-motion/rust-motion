@@ -193,6 +193,26 @@ impl Timeline {
         (u, u * self.duration)
     }
 
+    /// `position`, a time between frames, held before the first cut after `frame`. Where a shot
+    /// starts or ends the camera and the nodes jump, and a shutter that opened with the frame
+    /// does not reach past that.
+    pub fn before_next_cut(&self, frame: u32, position: f64) -> f64 {
+        let total = self.frame_count();
+        let (_, now) = self.sample_time(frame);
+        let cut = self
+            .shots
+            .iter()
+            .flat_map(|shot| [shot.from, shot.to])
+            .filter(|&at| at > now && at < self.duration)
+            .fold(f64::INFINITY, f64::min);
+        if total <= 1 || !cut.is_finite() {
+            return position;
+        }
+        let span = if self.loop_seamless { total } else { total - 1 };
+        let last = cut / self.duration * f64::from(span) - 1e-6;
+        position.min(last.max(f64::from(frame)))
+    }
+
     /// Evaluates the combined camera and motion state at `frame`.
     pub fn evaluate(&self, frame: u32) -> FrameState {
         let (u, t) = self.sample_time(frame);

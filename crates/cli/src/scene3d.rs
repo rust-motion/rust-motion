@@ -1607,7 +1607,7 @@ fn run_model_render(
         timeline,
         build_start.elapsed(),
         WorldUp::Z,
-        clip.is_some().then_some(&mut pose as &mut Pose<'_>),
+        clip.map(|i| (&mut pose as &mut Pose<'_>, asset.animations[i].duration)),
         json_mode,
     )
 }
@@ -1920,6 +1920,21 @@ fn run_cpu_preset_render(
     )
 }
 
+/// The time to pose a model at for a moment of a frame. A shutter that opened at `frame_s`
+/// closes where the clip starts over or the animation ends, as it does at a cut.
+fn clip_moment(frame_s: f64, moment_s: f64, clip_s: f32, end_s: f64) -> f32 {
+    // How short of the end the shutter closes, which an f32 of ten minutes still tells apart.
+    const MARGIN_S: f64 = 1e-3;
+    // What is left of the pass that the frame is in, worked out as the clip's sampler does.
+    let left = if clip_s > 1e-6 {
+        f64::from(clip_s - (frame_s as f32).rem_euclid(clip_s))
+    } else {
+        f64::INFINITY
+    };
+    let open = (left.min(end_s - frame_s) - MARGIN_S).min(moment_s - frame_s);
+    (frame_s + open.max(0.0)) as f32
+}
+
 /// Which way is up in the world of an artwork, for camera moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorldUp {
@@ -1937,7 +1952,7 @@ fn run_cpu_render_inner(
     timeline: Option<Timeline>,
     build_elapsed: std::time::Duration,
     world_up: WorldUp,
-    mut pose: Option<&mut Pose<'_>>,
+    mut pose: Option<(&mut Pose<'_>, f32)>,
     json_mode: bool,
 ) -> Result<(), Scene3dFailure> {
     let started = Instant::now();
@@ -2150,6 +2165,7 @@ fn run_cpu_render_inner(
     };
     let mut rendered_count = 0u32;
     let mut skipped_count = 0u32;
+    let mut mean_spp_sum = 0.0;
     let render_start = Instant::now();
     for frame in 0..total_frames {
         let frame_path = frames_dir.join(format_frame_name(frame, pattern));
@@ -2166,10 +2182,16 @@ fn run_cpu_render_inner(
             skipped_count += 1;
             continue;
         }
-        // Traces the scene as it is `moment` frames from the start of the animation.
-        let mut trace_at = |moment: f64, settings: &Settings| {
-            if let Some(pose) = pose.as_mut() {
-                let mut scene = pose((moment / tl.fps) as f32)?;
+        // Traces the scene as it is `position` frames from the start of the animation.
+        let mut trace_at = |position: f64, settings: &Settings| {
+            if let Some((pose, clip_s)) = pose.as_mut() {
+                let frame_s = f64::from(frame) / tl.fps;
+                let mut scene = pose(clip_moment(
+                    frame_s,
+                    position / tl.fps,
+                    *clip_s,
+                    tl.duration,
+                ))?;
                 // The environment may have been replaced by --env-map.
                 std::mem::swap(&mut scene.env, &mut artwork.scene.env);
                 artwork.scene = scene;
@@ -2177,7 +2199,7 @@ fn run_cpu_render_inner(
                 anim_session.scene_replaced();
             }
             let evaluated =
-                rust_motion_raytrace::compile_timeline_at(&tl, moment, base_cam, &node_names)
+                rust_motion_raytrace::compile_timeline_at(&tl, position, base_cam, &node_names)
                     .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
             let camera = evaluated.camera.into();
             artwork.camera = match world_up {
@@ -2193,7 +2215,8 @@ fn run_cpu_render_inner(
         };
         let film = match shutter {
             Some(shutter) => shutter.expose(&settings, |offset, moment| {
-                trace_at(f64::from(frame) + offset, moment)
+                let position = tl.before_next_cut(frame, f64::from(frame) + offset);
+                trace_at(position, moment)
             }),
             None => trace_at(f64::from(frame), &settings),
         }?;
@@ -2212,6 +2235,7 @@ fn run_cpu_render_inner(
             device_label,
         )?;
         save_manifest(frames_dir, &manifest)?;
+        mean_spp_sum += film.mean_spp();
         rendered_count += 1;
     }
     let render_elapsed = render_start.elapsed();
@@ -2251,7 +2275,14 @@ fn run_cpu_render_inner(
         tl.fps,
         tl.duration,
         tl.loop_seamless,
-        base_spp,
+        // The moments of a shutter round the samples up.
+        shutter.map_or(base_spp, |shutter| {
+            shutter
+                .moments(&settings)
+                .map(|(_, moment)| moment.spp)
+                .sum()
+        }),
+        (rendered_count > 0).then(|| mean_spp_sum / f64::from(rendered_count)),
         seed,
         use_denoise,
         render_elapsed.as_secs_f64(),
@@ -2302,6 +2333,7 @@ fn emit_anim_summary(
     duration: f64,
     loop_seamless: bool,
     max_spp: u32,
+    mean_spp: Option<f64>,
     seed: u32,
     denoised: bool,
     render_s: f64,
@@ -2323,6 +2355,7 @@ fn emit_anim_summary(
             "duration_s": duration,
             "loop": loop_seamless,
             "max_spp": max_spp,
+            "mean_spp": mean_spp,
             "seed": seed,
             "denoised": denoised,
             "render_s": render_s,
@@ -2334,9 +2367,10 @@ fn emit_anim_summary(
         }
         println!("{obj}");
     } else {
+        let mean_spp = mean_spp.map_or_else(String::new, |mean| format!(" mean_spp={mean:.1}"));
         println!(
             "{name} {width}x{height} frames={total_frames} (rendered={rendered_frames} skipped={skipped_frames}) \
-             fps={fps:.1} duration={duration:.2}s loop={loop_seamless} max_spp={max_spp} device={device} \
+             fps={fps:.1} duration={duration:.2}s loop={loop_seamless} max_spp={max_spp}{mean_spp} device={device} \
              render={render_s:.2}s encode={encode_s:.2}s total={total_s:.2}s -> {output}"
         );
     }
@@ -2688,6 +2722,8 @@ fn run_gpu_common(
         tl.duration,
         tl.loop_seamless,
         spp,
+        // The SDF integrators take every sample.
+        (rendered_count > 0).then(|| f64::from(spp)),
         seed,
         denoise,
         render_elapsed.as_secs_f64(),

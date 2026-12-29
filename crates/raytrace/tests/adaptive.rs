@@ -2,6 +2,10 @@
 //! threshold, as in the CPU reference.
 #![cfg(feature = "gpu")]
 
+mod common;
+
+use common::session_or_skip;
+
 use rust_motion_raytrace::{
     v3, Affine, Artwork, Camera, Environment, Film, Grade, Ground, Material, MeshData,
     SceneBuilder, Settings, Softbox, ToneMap, TraceBackend, Tracer, V3,
@@ -94,6 +98,21 @@ fn difference(a: &[u8], b: &[u8]) -> f64 {
     total as f64 / a.len() as f64
 }
 
+/// The GPU backends of this build that this machine can run.
+fn gpu_backends() -> Vec<TraceBackend> {
+    use rust_motion_raytrace::gpu::{AccelBackend, GpuBvhSession};
+    let mut backends = Vec::new();
+    let bvh = GpuBvhSession::new(AccelBackend::GpuBvh);
+    if session_or_skip("gpu-bvh", bvh).is_some() {
+        backends.push(TraceBackend::GpuBvh);
+    }
+    #[cfg(all(target_os = "macos", feature = "metal-rt"))]
+    if session_or_skip("metal-rt", rust_motion_raytrace::gpu::MetalRtSession::new()).is_some() {
+        backends.push(TraceBackend::MetalRt);
+    }
+    backends
+}
+
 #[test]
 fn gpu_backends_stop_sampling_where_the_cpu_does() {
     let art = art();
@@ -109,10 +128,8 @@ fn gpu_backends_stop_sampling_where_the_cpu_does() {
         "the scene should converge early on the CPU: {reference}"
     );
 
-    for backend in [TraceBackend::GpuBvh, TraceBackend::MetalRt] {
-        let Ok(mut tracer) = Tracer::new(backend) else {
-            continue;
-        };
+    for backend in gpu_backends() {
+        let mut tracer = Tracer::new(backend).expect("a backend that has just started");
         let full = trace(&mut tracer, 0.0, false);
         assert_eq!(full.mean_spp(), 512.0, "{backend:?}");
         let adaptive = trace(&mut tracer, 0.01, false);

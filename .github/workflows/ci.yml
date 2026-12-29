@@ -224,11 +224,12 @@ jobs:
         run: cargo test --locked -p rust-motion-rasterizer --features ${{ matrix.features }} --test gpu_errors
 
       # The 3D path tracers against their CPU oracle (ADR 0014). `metal-rt` adds Apple's ray
-      # tracing, which is skipped, visibly, on a runner whose device has none. WARP is left out:
-      # these tests trace millions of paths.
+      # tracing, which is skipped, visibly, on a runner whose device has none, and the check
+      # that a session frees the scenes it replaces. WARP is left out: these tests trace
+      # millions of paths.
       - name: Path tracer differential tests
         if: runner.os != 'Windows'
-        run: cargo test --locked --release -p rust-motion-raytrace --features ${{ runner.os == 'macOS' && 'metal-rt' || 'gpu' }} --test glass_lights_environment -- --nocapture
+        run: cargo test --locked --release -p rust-motion-raytrace --features ${{ runner.os == 'macOS' && 'metal-rt' || 'gpu' }} --test glass_lights_environment --test adaptive --test metal_rt_memory -- --nocapture
 
       # CPU, WGPU and (on macOS) Metal against the same fixtures and hand-computed pixels.
       - name: Renderer conformance

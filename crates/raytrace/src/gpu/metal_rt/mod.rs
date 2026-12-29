@@ -26,6 +26,7 @@ use crate::math::PI;
 use crate::post::Grade;
 use crate::render::{Camera, Settings};
 use crate::scene::Scene;
+use metal::objc::rc::autoreleasepool;
 use metal::{
     AccelerationStructure, AccelerationStructureGeometryDescriptor,
     AccelerationStructureTriangleGeometryDescriptor, Array, Buffer, CommandQueue, CompileOptions,
@@ -398,6 +399,13 @@ impl MetalRtSession {
     }
 
     fn trace(&mut self, scene: &Scene, cam: &Camera, set: &Settings, guides: bool) -> Film {
+        // Command buffers, encoders and the arrays of a build are autoreleased and hold what
+        // they refer to, and the threads that render have no pool of their own: without this
+        // one every scene that was ever built would stay in memory.
+        autoreleasepool(|| self.trace_in_pool(scene, cam, set, guides))
+    }
+
+    fn trace_in_pool(&mut self, scene: &Scene, cam: &Camera, set: &Settings, guides: bool) -> Film {
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
         let spp = set.spp.max(1);

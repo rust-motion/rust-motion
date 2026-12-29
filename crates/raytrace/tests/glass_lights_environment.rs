@@ -1,6 +1,10 @@
 //! Glass, metals, cutouts, local lights and environment maps, each against a value that can be
 //! worked out by hand.
 
+mod common;
+
+#[cfg(feature = "gpu")]
+use common::session_or_skip;
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::gpu::GpuError;
 use rust_motion_raytrace::scene::Softbox;
@@ -1065,25 +1069,6 @@ fn glint_scene() -> Scene {
         cos_outer: 0.9,
     });
     b.finish(floor(-0.45, matte(0.2)), sky(0.02))
-}
-
-/// A GPU session, or `None` when this machine cannot make one: it has no adapter, or no ray
-/// tracing for MetalRT. Any other failure, such as a shader that does not compile, fails the
-/// test, and so does a missing adapter when `RUST_MOTION_REQUIRE_GPU` is set.
-#[cfg(feature = "gpu")]
-fn session_or_skip<T>(what: &str, made: Result<T, GpuError>) -> Option<T> {
-    match made {
-        Ok(session) => Some(session),
-        Err(error @ (GpuError::NoAdapter | GpuError::Unsupported(_))) => {
-            assert!(
-                !std::env::var("RUST_MOTION_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0"),
-                "RUST_MOTION_REQUIRE_GPU is set but {what} cannot run: {error}"
-            );
-            println!("SKIPPED {what}: {error}");
-            None
-        }
-        Err(error) => panic!("{what}: {error}"),
-    }
 }
 
 /// A `gpu-bvh` render, or `None` where it refuses the features of the scene: the Windows

@@ -101,12 +101,13 @@ fn the_moments_of_a_shutter_share_the_samples_evenly() {
 }
 
 #[test]
-fn a_shutter_takes_no_more_moments_than_there_are_samples() {
+fn a_shutter_gives_every_moment_a_sample() {
     let shutter = Shutter::new(1.0, 8).expect("a shutter");
 
-    let moments: Vec<_> = shutter.moments(&settings(3)).collect();
+    let moments: Vec<_> = shutter.moments(&settings(1)).collect();
 
-    assert_eq!(moments.len(), 3);
+    // Fewer moments than asked for would blur nothing at all at one sample a pixel.
+    assert_eq!(moments.len(), 8);
     assert!(moments.iter().all(|(_, set)| set.spp == 1));
 }
 
@@ -166,5 +167,33 @@ fn an_exposure_is_the_mean_of_its_moments() {
             (pixel - mean).len() <= 1e-5 * (1.0 + mean.len()),
             "pixel {i}"
         );
+    }
+}
+
+#[test]
+fn a_moment_is_held_before_the_next_cut() {
+    let shot = |from, to| Shot {
+        from,
+        to,
+        camera: None,
+        actions: Vec::new(),
+    };
+    for loop_seamless in [false, true] {
+        let timeline = Timeline {
+            duration: 1.0,
+            fps: 4.0,
+            loop_seamless,
+            shots: vec![shot(0.0, 0.5), shot(0.5, 1.0)],
+        };
+        // The cut at 0.5 s: 1.5 frames from the start, or 2 of a loop.
+        let cut = if loop_seamless { 2.0 } else { 1.5 };
+
+        let held = timeline.before_next_cut(1, cut + 0.4);
+
+        assert!(held < cut && held > cut - 1e-3, "{held} for {cut}");
+        assert!(timeline.sample_time_at(held).1 < 0.5);
+        assert_eq!(timeline.before_next_cut(1, 1.2), 1.2);
+        // A frame after the cut is in the new shot, and the end of the animation is no cut.
+        assert_eq!(timeline.before_next_cut(2, 2.9), 2.9);
     }
 }

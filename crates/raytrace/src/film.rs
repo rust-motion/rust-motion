@@ -97,10 +97,11 @@ impl Film {
         self.color
             .iter()
             .map(|c| {
-                let inv = 1.0 / c[3].max(1.0);
+                // Divided, not multiplied by the reciprocal: the CPU reference divides.
+                let samples = c[3].max(1.0);
                 let mean = |sum: f32| {
                     if sum.is_finite() {
-                        (sum * inv).max(0.0)
+                        (sum / samples).max(0.0)
                     } else {
                         0.0
                     }

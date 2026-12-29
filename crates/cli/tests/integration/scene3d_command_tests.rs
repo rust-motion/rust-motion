@@ -22,6 +22,18 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// Whether a render was refused for want of a GPU, which the test then skips unless one is
+/// required. `--json` reports it on stdout, and otherwise it is on stderr.
+fn no_gpu(output: &Output) -> bool {
+    let refused = [&output.stdout, &output.stderr]
+        .iter()
+        .any(|stream| String::from_utf8_lossy(stream).contains("no GPU adapter"));
+    let required =
+        std::env::var("RUST_MOTION_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+    assert!(!(refused && required), "RUST_MOTION_REQUIRE_GPU is set");
+    refused
+}
+
 #[test]
 fn renders_the_example_scene_to_png() {
     let dir = tempfile::tempdir().unwrap();
@@ -567,15 +579,13 @@ fn a_noise_threshold_stops_the_gpu_backends_early() {
                 out,
             ],
         );
-        if stderr(&output).contains("no GPU adapter") {
+        if no_gpu(&output) {
             return;
         }
         assert!(output.status.success(), "{}", stderr(&output));
-        if out == "out.png" {
-            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            let mean = report["mean_spp"].as_f64().expect("mean_spp");
-            assert!((96.0..300.0).contains(&mean), "{mean}");
-        }
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mean = report["mean_spp"].as_f64().expect("mean_spp");
+        assert!((96.0..300.0).contains(&mean), "{out}: {mean}");
     }
 }
 
@@ -605,7 +615,7 @@ fn a_node_that_comes_to_rest_is_drawn_at_rest_by_gpu_bvh() {
         .current_dir(dir.path())
         .output()
         .unwrap();
-    if stderr(&output).contains("no GPU adapter") {
+    if no_gpu(&output) {
         return;
     }
     assert!(output.status.success(), "{}", stderr(&output));
@@ -630,7 +640,7 @@ fn motion_blur_smears_what_moves() {
             args.extend_from_slice(&["--spp", "32", "--fps", "2", "-o", name]);
             args.extend_from_slice(blur);
             let output = render_model(dir.path(), &model, &args);
-            if stderr(&output).contains("no GPU adapter") {
+            if no_gpu(&output) {
                 return None;
             }
             assert!(output.status.success(), "{}", stderr(&output));
@@ -728,4 +738,81 @@ fn a_resumed_animation_keeps_its_motion_blur() {
     assert_eq!(without.status.code(), Some(4), "{}", stderr(&without));
     let same = render(&["--motion-blur", "0.5", "--resume"]);
     assert!(same.status.success(), "{}", stderr(&same));
+}
+
+/// The columns of the pixels of `picture` that are red, from the leftmost to the rightmost.
+fn red_columns(picture: &Path) -> Option<(u32, u32)> {
+    let picture = image::open(picture).unwrap().into_rgb8();
+    let red = picture
+        .enumerate_pixels()
+        .filter(|(_, _, p)| u32::from(p[0]) > u32::from(p[1]) + 40)
+        .map(|(x, _, _)| x);
+    Some((red.clone().min()?, red.max()?))
+}
+
+#[test]
+fn a_shutter_closes_at_a_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    // The camera pulls away, and the cut at 0.5 s puts it back. The second of the frames, at
+    // 0, 1/3, 2/3 and 1 s, has a shutter that reaches past the cut.
+    let scene = json!({
+        "version": 2,
+        "viewport": { "width": 64, "height": 48 },
+        "nodes": [ { "id": "a", "shape": { "type": "inflate", "outline": { "name": "heart" } },
+                     "material": { "preset": "candy", "color": "#cc1111" } } ],
+        "timeline": {
+            "duration": 1.0,
+            "fps": 4,
+            "loop": false,
+            "shots": [
+                { "from": 0.0, "to": 0.5, "camera": { "move": "pull_out", "amount": 3.0 } },
+                { "from": 0.5, "to": 1.0 }
+            ]
+        }
+    });
+    std::fs::write(dir.path().join("scene.json"), scene.to_string()).unwrap();
+    let columns = |out: &str, blur: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rust-motion"))
+            .args(["scene3d", "render", "scene.json", "--spp", "64", "-o", out])
+            .args(blur)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        red_columns(&dir.path().join(out).join("frame_0001.png")).expect("a heart")
+    };
+
+    let sharp = columns("sharp", &[]);
+    let blurred = columns("blurred", &["--motion-blur", "1"]);
+
+    // The camera only pulls further away while the shutter is open before the cut.
+    assert!(
+        blurred.0 + 1 >= sharp.0 && blurred.1 <= sharp.1 + 1,
+        "{blurred:?} against {sharp:?}"
+    );
+}
+
+#[test]
+fn a_shutter_closes_where_a_clip_starts_over() {
+    let dir = tempfile::tempdir().unwrap();
+    // 0.12 s at 30 fps: the shutter of the last frame, at 0.1 s, would reach into a second
+    // pass of the clip, where the square is back at its start.
+    let model = sliding_square_gltf(true, 0.12, 0.0);
+    let columns = |out: &str, blur: &[&str]| {
+        let mut args = vec!["--width", "128", "--height", "96", "--spp", "16"];
+        args.extend_from_slice(&["--fps", "30", "-o", out]);
+        args.extend_from_slice(blur);
+        let output = render_model(dir.path(), &model, &args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        red_columns(&dir.path().join(out).join("frame_0003.png"))
+    };
+
+    let sharp = columns("sharp", &[]);
+    let blurred = columns("blurred", &["--motion-blur", "1"]);
+
+    // The square only slides to the right.
+    if let Some((left, _)) = blurred {
+        let (sharp_left, _) = sharp.expect("the square is only where the sharp frame has it");
+        assert!(left + 1 >= sharp_left, "{blurred:?} against {sharp:?}");
+    }
 }
