@@ -282,14 +282,28 @@ pub fn denoise_from_gpu_guides(
     spp: f32,
     prefilter: bool,
 ) -> Vec<[f32; 3]> {
+    denoise_sums(accum, guide_a, guide_n, width, height, |_| spp, prefilter)
+}
+
+/// [`denoise_from_gpu_guides`] for pixels that took different numbers of samples:
+/// `samples(i)` is the number summed in pixel `i`.
+pub(crate) fn denoise_sums(
+    accum: &[[f32; 4]],
+    guide_a: &[[f32; 4]],
+    guide_n: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    samples: impl Fn(usize) -> f32,
+    prefilter: bool,
+) -> Vec<[f32; 3]> {
     let n = width * height;
-    let inv = 1.0 / spp.max(1.0);
     let mut beauty = Vec::with_capacity(n);
     let mut albedo = Vec::with_capacity(n);
     let mut normal = Vec::with_capacity(n);
     let mut depth = Vec::with_capacity(n);
     let mut variance = Vec::with_capacity(n);
     for i in 0..n {
+        let inv = 1.0 / samples(i).max(1.0);
         let b = [accum[i][0] * inv, accum[i][1] * inv, accum[i][2] * inv];
         let ga = guide_a[i];
         let gn = guide_n[i];

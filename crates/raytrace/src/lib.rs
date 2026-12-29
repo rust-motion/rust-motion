@@ -21,19 +21,27 @@ pub mod anim_clip;
 pub mod art;
 pub mod denoise;
 pub mod depsgraph;
+mod dielectric;
 pub mod document;
 pub mod document_ext;
+pub mod envmap;
 pub mod eval;
+pub mod film;
 pub mod gltf;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod lights;
 pub mod material_graph;
 pub mod math;
 pub mod post;
 pub mod render;
 pub mod rig;
 pub mod scene;
+#[cfg(feature = "scene-document")]
+pub mod scene_document;
+pub mod shutter;
 pub mod timeline;
+pub mod tracer;
 pub mod volume;
 
 mod bvh;
@@ -53,17 +61,23 @@ pub use document::{
     Viewport,
 };
 pub use document_ext::{DocumentFamily, ExtDocument};
+pub use envmap::{EnvMap, EnvMapError};
 pub use eval::{
-    apply_evaluated_nodes, compile_timeline_frame, validate_timeline_targets, CameraPose,
-    EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose, NodeTransform,
+    apply_evaluated_nodes, compile_timeline_at, compile_timeline_frame, validate_timeline_targets,
+    CameraPose, EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose,
+    NodeTransform,
 };
+pub use film::Film;
 pub use gltf::{
-    load_glb, load_gltf_json, GltfAsset, GltfError, GltfMaterial, GltfMesh, GltfNode, GltfPrimitive,
+    load_glb, load_gltf_json, GltfAsset, GltfError, GltfLight, GltfLightKind, GltfMaterial,
+    GltfMesh, GltfNode, GltfPrimitive,
 };
 pub use inspect::{analyze_rgb, FrameReport, InspectWarning};
+pub use lights::{Falloff, Light};
 pub use material_graph::{
-    AlphaMode, ColorChannel, LoweredMaterial, MaterialError, MaterialGraph, MaterialNode, NodeRef,
-    SocketType, SocketValue, SurfaceSample, TextureImage, WrapMode,
+    AlphaCutout, AlphaMode, ColorChannel, LoweredMaterial, MaterialError, MaterialGraph,
+    MaterialNode, NodeRef, SocketType, SocketValue, SurfaceSample, TextureImage, UvTransform,
+    WrapMode,
 };
 pub use math::{hex, v3, Affine, V3};
 pub use post::{agx_map, develop, Grade, ToneMap};
@@ -73,8 +87,10 @@ pub use rig::{
     mat4_transform_point, mat4_transform_vector, retarget_pose, solve_fabrik_ik, BoneMap,
     IkSolution, Joint, MorphTarget, Skeleton, SkeletonError, SkinVertex,
 };
-pub use scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
+pub use scene::{Environment, Ground, Hit, Material, MeshData, Scene, SceneBuilder, Softbox};
+pub use shutter::{Shutter, MAX_SHUTTER_STEPS};
 pub use timeline::{Action, ActionVerb, CameraMotion, CameraMove, FrameState, Shot, Timeline};
+pub use tracer::{TraceBackend, Tracer};
 
 /// A rendered RGB8 frame and the sample settings that produced it.
 #[derive(Debug, Clone)]
@@ -131,13 +147,15 @@ pub fn validate_cpu_timeline(_timeline: &Timeline) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Renders an artwork at the given tier, applying optional sample overrides.
-pub fn render_artwork(
+/// The settings and grade that draw `artwork` at `tier`: the tier's defaults, the artwork's
+/// grade and seed, and what `overrides` replaces.
+#[must_use]
+pub fn resolve_overrides(
     artwork: &Artwork,
     tier: Tier,
     seed: Option<u32>,
     overrides: SampleOverrides,
-) -> Rendered {
+) -> (Settings, Grade) {
     let width = artwork.width;
     let height = artwork.height;
     let mut settings = tier.settings(width, height, seed.unwrap_or(artwork.seed));
@@ -167,6 +185,9 @@ pub fn render_artwork(
     if let Some(shadow_terminator) = overrides.shadow_terminator {
         settings.shadow_terminator = shadow_terminator.clamp(0.0, 1.0);
     }
+    if let Some(caustics) = overrides.caustics {
+        settings.caustics = caustics;
+    }
     let mut grade = Grade {
         exposure: artwork.grade.exposure,
         bloom: artwork.grade.bloom,
@@ -177,6 +198,17 @@ pub fn render_artwork(
     if let Some(exposure) = overrides.exposure {
         grade.exposure *= exposure;
     }
+    (settings, grade)
+}
+
+/// Renders an artwork at the given tier, applying optional sample overrides.
+pub fn render_artwork(
+    artwork: &Artwork,
+    tier: Tier,
+    seed: Option<u32>,
+    overrides: SampleOverrides,
+) -> Rendered {
+    let (settings, grade) = resolve_overrides(artwork, tier, seed, overrides);
     let (img, mean_spp) = render::render(&artwork.scene, &artwork.camera, &settings);
     let rgb = post::develop(&img, settings.width, settings.height, &grade);
     Rendered {
@@ -202,4 +234,5 @@ pub struct SampleOverrides {
     pub exposure: Option<f32>,
     pub multi_ggx: Option<bool>,
     pub shadow_terminator: Option<f32>,
+    pub caustics: Option<bool>,
 }

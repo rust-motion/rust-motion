@@ -492,6 +492,7 @@ impl Document {
                 sheen: 0.0,
                 sss: 0.0,
                 sss_radius: 0.0,
+                ..Material::default()
             };
             match &node.arrange {
                 Some(tile) => {
@@ -569,6 +570,7 @@ impl Document {
                 sheen: 0.0,
                 sss: 0.0,
                 sss_radius: 0.0,
+                ..Material::default()
             },
             other,
             gradient,

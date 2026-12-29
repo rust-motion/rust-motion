@@ -25,6 +25,27 @@ pub(crate) struct TriMesh {
     pub max: Vec3,
 }
 
+/// The triangles the renderer draws for a mesh, with the normals it shades them with.
+#[derive(Debug, Clone, Default)]
+pub struct Triangles {
+    pub positions: Vec<Vec3>,
+    /// One unit normal per position.
+    pub normals: Vec<Vec3>,
+    /// Triangle list.
+    pub indices: Vec<u32>,
+}
+
+/// Triangulates `mesh` as the renderer does, so that another renderer shows the same surface:
+/// polygons become fans, and faces that meet at 40 degrees or less are shaded smoothly.
+pub fn triangulate(mesh: &Mesh3D) -> Triangles {
+    let built = build(mesh);
+    Triangles {
+        positions: built.positions,
+        normals: built.normals,
+        indices: built.indices,
+    }
+}
+
 /// Triangulate `mesh` (faces are fans of convex polygons) and compute normals.
 ///
 /// Vertices at the same position are welded first, so a UV seam does not leave a hard

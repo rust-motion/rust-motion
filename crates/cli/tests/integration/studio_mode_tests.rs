@@ -194,7 +194,7 @@ async fn scene_endpoints_do_not_mislead_in_project_mode() {
     let (_dir, path) = file("video.rust_motion.json", &project());
     for project in [None, Some(path.as_path())] {
         let address = start(project).await;
-        for route in ["/api/scene", "/api/scene/frame.png"] {
+        for route in ["/api/scene", "/api/scene/frame.png", "/api/scene/path.png"] {
             let (status, body) = get(address, route).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
             assert_eq!(body["code"], "project_mode", "{route}: {body}");
@@ -301,7 +301,13 @@ async fn every_route_of_a_scene_studio_is_guarded() {
     let client = reqwest::Client::new();
     let rebound = format!("attacker.example:{}", address.port());
 
-    let pages = ["/", "/api/status", "/api/scene", "/api/scene/frame.png"];
+    let pages = [
+        "/",
+        "/api/status",
+        "/api/scene",
+        "/api/scene/frame.png",
+        "/api/scene/path.png",
+    ];
     let routes = pages
         .map(|route| (Method::GET, route))
         .into_iter()

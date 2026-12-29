@@ -37,7 +37,7 @@ the GPU, visual, E2E, Remotion Bridge or WebAssembly jobs.
 | `benchmark.yml` | manual, `bench/**` branches | `gpu_profile` A/B of the branch against a base commit; see below |
 | `release.yml`, `pypi.yml` | `v*` tags, manual dry runs | gated on the CI checks of the tagged commit and, before publishing crates, on `cargo semver-checks` against crates.io; see [Releasing](releasing.md) |
 | `security.yml` | dependency changes, daily | `cargo audit` for advisories, and `cargo deny` for licences, banned crates and sources (`deny.toml`) |
-| `extended.yml` | weekly, manual, PRs that change it or a fuzz target | test coverage (`cargo llvm-cov`, a per-crate table in the run summary and an lcov artifact) and every `crates/*/fuzz` target from the crate's fixtures |
+| `extended.yml` | weekly, manual, PRs that change it, a fuzz target or the sample tests | test coverage (`cargo llvm-cov`, a per-crate table in the run summary and an lcov artifact) and every `crates/*/fuzz` target from the crate's fixtures; the glTF importer against Khronos sample models that `scripts/samples/fetch_khronos.py` downloads |
 | `toolchain-canary.yml` | weekly | clippy on the newest stable Rust |
 
 ## Benchmarks

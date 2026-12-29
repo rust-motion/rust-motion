@@ -1,15 +1,18 @@
 //! The studio's scene mode: read a 3D scene file again and again, draw what changed, and tell the
 //! open pages.
 
+use super::path_view::{Failure, PathView, Revisioned, Wanted};
 use super::MAX_REQUEST_BYTES;
 use crate::scene_document::{draw_scene, model_file, scene_folder};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use rust_motion_rasterizer::scene3d::document::{Picture, Scene3DDocument, ShapeSpec};
+use rust_motion_raytrace::TraceBackend;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -32,8 +35,16 @@ pub struct SceneView {
     pub revision: u64,
     /// The last scene that could be drawn.
     pub picture: Option<Arc<Picture>>,
+    /// The text of that scene.
+    pub source: Option<Arc<str>>,
     /// Why the file as it is now cannot be drawn.
     pub error: Option<String>,
+}
+
+impl Revisioned for SceneView {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 /// What one look at the scene found.
@@ -77,9 +88,14 @@ impl SceneWatcher {
         if self.shown.as_ref() == Some(&reading) {
             return None;
         }
-        match reading.text.clone().and_then(|text| self.draw(&text)) {
-            Ok(picture) => {
+        let drawn = reading
+            .text
+            .clone()
+            .and_then(|text| self.draw(&text).map(|picture| (text, picture)));
+        match drawn {
+            Ok((text, picture)) => {
                 self.view.picture = Some(Arc::new(picture));
+                self.view.source = Some(text.into());
                 self.view.error = None;
             }
             Err(_) if !settled => return None,
@@ -162,6 +178,7 @@ struct SceneState {
     port: u16,
     path: Arc<Path>,
     view: watch::Receiver<SceneView>,
+    path_view: PathView,
 }
 
 /// The routes that only a project has. A scene studio writes nothing, and says so here.
@@ -186,14 +203,18 @@ pub(super) fn routes(path: &Path, port: u16) -> Router {
         .route("/ws", get(socket))
         .route("/api/status", get(status))
         .route("/api/scene", get(state))
-        .route("/api/scene/frame.png", get(frame));
+        .route("/api/scene/frame.png", get(frame))
+        .route("/api/scene/path.png", get(path_frame));
     for route in PROJECT_ROUTES {
         router = router.route(route, any(no_project));
     }
+    let view = watch_scene(path);
+    let path_view = PathView::start(scene_folder(path).to_path_buf(), view.clone());
     router.with_state(SceneState {
         port,
         path: path.into(),
-        view: watch_scene(path),
+        view,
+        path_view,
     })
 }
 
@@ -243,6 +264,89 @@ async fn frame(State(scene): State<SceneState>) -> Response {
         (header::CACHE_CONTROL, "no-store"),
     ];
     (headers, picture.png.clone()).into_response()
+}
+
+/// What a request for the path-traced view may choose.
+#[derive(Debug, Deserialize)]
+struct PathQuery {
+    /// `cpu`, `gpu-bvh` or `metal-rt`; without it, the fastest that starts.
+    backend: Option<String>,
+    /// Samples per pixel.
+    spp: Option<u32>,
+}
+
+/// The most samples per pixel a request may ask for.
+const MAX_SPP: u32 = 1024;
+
+async fn path_frame(
+    State(scene): State<SceneState>,
+    Query(query): Query<PathQuery>,
+    headers: HeaderMap,
+) -> Response {
+    // A picture on another site's page sends no Origin, and rendering one is expensive. A
+    // browser says where such a request comes from.
+    let elsewhere = headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none");
+    if elsewhere {
+        return super::error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the request does not come from the studio's own page",
+        );
+    }
+    let invalid = |why: &str| super::error_response(StatusCode::BAD_REQUEST, "invalid_value", why);
+    let backend = match query.backend.as_deref().map(TraceBackend::parse) {
+        None => None,
+        Some(Ok(backend)) => Some(backend),
+        Some(Err(why)) => return invalid(&why),
+    };
+    if query.spp.is_some_and(|spp| !(1..=MAX_SPP).contains(&spp)) {
+        return invalid(&format!("invalid 'spp': it is not between 1 and {MAX_SPP}"));
+    }
+    let (source, revision) = {
+        let view = scene.view.borrow();
+        (view.source.clone(), view.revision)
+    };
+    let Some(text) = source else {
+        return super::error_response(
+            StatusCode::NOT_FOUND,
+            "no_scene",
+            "no scene has been drawn yet",
+        );
+    };
+    let wanted = Wanted {
+        text,
+        revision,
+        backend,
+        spp: query.spp,
+    };
+    match scene.path_view.render(wanted).await {
+        Ok(picture) => {
+            let headers = [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "no-store"),
+                (
+                    header::HeaderName::from_static("x-render-backend"),
+                    picture.backend.name(),
+                ),
+            ];
+            (headers, picture.png.clone()).into_response()
+        }
+        Err(Failure::Refused(why)) => {
+            super::error_response(StatusCode::UNPROCESSABLE_ENTITY, "unsupported", &why)
+        }
+        Err(Failure::Superseded) => super::error_response(
+            StatusCode::CONFLICT,
+            "superseded",
+            "the scene changed; ask again",
+        ),
+        Err(Failure::Stopped) => super::error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stopped",
+            "the path tracer stopped",
+        ),
+    }
 }
 
 async fn socket(upgrade: WebSocketUpgrade, State(scene): State<SceneState>) -> Response {
