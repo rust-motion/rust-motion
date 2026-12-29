@@ -734,6 +734,16 @@ fn assert_backends_agree(name: &str, scene: &Scene, cam: &Camera) {
         }
         Err(e) => println!("SKIPPED {name} on gpu-bvh: {e}"),
     }
+    #[cfg(all(target_os = "macos", feature = "metal-rt"))]
+    match rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new() {
+        Ok(session) => {
+            let image = session
+                .try_render_scene(scene, cam, &settings, &grade, false)
+                .expect("metal-rt renders");
+            check("metal-rt", &image.rgb);
+        }
+        Err(e) => println!("SKIPPED {name} on metal-rt: {e}"),
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -775,10 +785,6 @@ fn gpu_environment_lookups_survive_a_vertical_bounce() {
     use rust_motion_raytrace::gpu::bvh::{AccelBackend, GpuBvhSession};
     use rust_motion_raytrace::{Grade, ToneMap};
 
-    let Ok(session) = GpuBvhSession::new(AccelBackend::GpuBvh) else {
-        println!("SKIPPED: no GPU adapter");
-        return;
-    };
     let scene = SceneBuilder::new().finish(floor(0.0, matte(0.6)), sky(0.0).with_map(patch_map()));
     let settings = Settings {
         width: 640,
@@ -798,13 +804,27 @@ fn gpu_environment_lookups_survive_a_vertical_bounce() {
         tonemap: ToneMap::Neutral,
     };
     let cam = wide_camera(v3(0.0, -2.0, 2.0));
-    let image = session
-        .try_render_scene(&scene, &cam, &settings, &grade, false)
-        .expect("render");
-    let dead = image
-        .rgb
-        .chunks(3)
-        .filter(|p| p.iter().all(|&c| c < 8))
-        .count();
-    assert_eq!(dead, 0, "black pixels on a lit floor");
+    let check = |backend: &str, rgb: &[u8]| {
+        let dead = rgb.chunks(3).filter(|p| p.iter().all(|&c| c < 8)).count();
+        assert_eq!(dead, 0, "black pixels on a lit floor ({backend})");
+    };
+    match GpuBvhSession::new(AccelBackend::GpuBvh) {
+        Ok(session) => {
+            let image = session
+                .try_render_scene(&scene, &cam, &settings, &grade, false)
+                .expect("gpu-bvh renders");
+            check("gpu-bvh", &image.rgb);
+        }
+        Err(e) => println!("SKIPPED on gpu-bvh: {e}"),
+    }
+    #[cfg(all(target_os = "macos", feature = "metal-rt"))]
+    match rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new() {
+        Ok(session) => {
+            let image = session
+                .try_render_scene(&scene, &cam, &settings, &grade, false)
+                .expect("metal-rt renders");
+            check("metal-rt", &image.rgb);
+        }
+        Err(e) => println!("SKIPPED on metal-rt: {e}"),
+    }
 }

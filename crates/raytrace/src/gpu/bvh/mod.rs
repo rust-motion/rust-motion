@@ -84,20 +84,21 @@ struct GpuInstance {
     meta: [u32; 4], // node_offset, tri_offset, mat_offset, 0
 }
 
+/// One material slot as both shaders (`Material` in WGSL, `RtMaterial` in MSL) read it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuMaterial {
-    base_rough: [f32; 4],     // base.rgb, roughness
-    props: [f32; 4],          // f0, glow, grain, sheen
-    emission_metal: [f32; 4], // emission.rgb, metallic
-    tex_ids: [i32; 4],        // base_color, metallic_roughness, normal, emissive (-1 = none)
-    tex_params: [f32; 4],     // normal_scale, alpha_factor, 0, 0
-    extra: [f32; 4],          // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
-    absorb_cutoff: [f32; 4],  // absorption.rgb, alpha cutoff (0 = none)
+pub(crate) struct GpuMaterial {
+    base_rough: [f32; 4],               // base.rgb, roughness
+    props: [f32; 4],                    // f0, glow, grain, sheen
+    emission_metal: [f32; 4],           // emission.rgb, metallic
+    tex_ids: [i32; 4], // base_color, metallic_roughness, normal, emissive (-1 = none)
+    tex_params: [f32; 4], // normal_scale, alpha_factor, 0, 0
+    pub(crate) extra: [f32; 4], // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
+    pub(crate) absorb_cutoff: [f32; 4], // absorption.rgb, alpha cutoff (0 = none)
 }
 
 /// The GPU form of one material slot: the flat material, overridden by the lowered graph.
-fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> GpuMaterial {
+pub(crate) fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> GpuMaterial {
     let flags = f32::from(u8::from(m.thin_walled) | (u8::from(m.unlit) << 1));
     let absorption = [m.absorption.x, m.absorption.y, m.absorption.z];
     let Some(lm) = lowered else {
