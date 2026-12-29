@@ -489,3 +489,322 @@ fn new_features_do_not_depend_on_thread_count() {
     assert_eq!(many, single);
     assert!(many.iter().all(|p| p.max_comp().is_finite()));
 }
+
+/// A sky that is dim except for one warm patch, so that environment sampling matters.
+#[cfg(feature = "gpu")]
+fn patch_map() -> EnvMap {
+    let (w, h) = (64, 32);
+    let texels = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            if (20..28).contains(&x) && (6..11).contains(&y) {
+                v3(9.0, 7.0, 4.0)
+            } else {
+                v3(0.25, 0.3, 0.45)
+            }
+        })
+        .collect();
+    EnvMap::new(w, h, texels).expect("map")
+}
+
+#[cfg(feature = "gpu")]
+fn still() -> Affine {
+    Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO)
+}
+
+/// Glass solid and pane, a metal ball and an unlit card under an environment map.
+#[cfg(feature = "gpu")]
+fn glass_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let ball = b.mesh(sphere(0.45, 32));
+    let at = |x: f32, y: f32, z: f32| Affine::srt(1.0, 0.0, 0.0, 0.0, v3(x, y, z));
+    b.instance(
+        ball,
+        at(-0.7, 0.0, 0.0),
+        vec![Material {
+            base: v3(0.9, 1.0, 0.95),
+            absorption: v3(1.2, 0.2, 0.4),
+            ..glass()
+        }],
+    );
+    b.instance(
+        ball,
+        at(0.55, 0.3, 0.0),
+        vec![Material {
+            base: v3(1.0, 0.75, 0.35),
+            roughness: 0.2,
+            metallic: 1.0,
+            ..Material::default()
+        }],
+    );
+    let pane = b.mesh(quad(
+        v3(0.1, -0.7, -0.05),
+        v3(0.4, 0.0, 0.0),
+        v3(0.0, 0.0, 0.4),
+    ));
+    b.instance(
+        pane,
+        still(),
+        vec![Material {
+            base: v3(0.6, 0.8, 1.0),
+            roughness: 0.05,
+            thin_walled: true,
+            ..glass()
+        }],
+    );
+    let card = b.mesh(quad(
+        v3(1.3, 0.6, 0.0),
+        v3(0.25, 0.0, 0.0),
+        v3(0.0, 0.0, 0.25),
+    ));
+    b.instance(
+        card,
+        still(),
+        vec![Material {
+            base: v3(0.1, 0.8, 0.3),
+            unlit: true,
+            ..Material::default()
+        }],
+    );
+    b.finish(floor(-0.45, matte(0.6)), sky(0.0).with_map(patch_map()))
+}
+
+/// A floor and a block under one light of every kind.
+#[cfg(feature = "gpu")]
+fn lights_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let block = b.mesh(cuboid(v3(0.3, 0.3, 0.4)));
+    b.instance(block, still(), vec![matte(0.7)]);
+    b.light(Light::Point {
+        position: v3(-1.2, -0.6, 1.0),
+        intensity: v3(2.0, 0.4, 0.3),
+        radius: 0.1,
+        falloff: rust_motion_raytrace::Falloff::InverseSquare { range: Some(6.0) },
+    });
+    b.light(Light::Spot {
+        position: v3(1.2, -0.8, 1.5),
+        direction: v3(-1.2, 0.8, -1.5).norm(),
+        intensity: v3(0.4, 2.0, 0.6),
+        radius: 0.0,
+        falloff: rust_motion_raytrace::Falloff::Ranged {
+            range: 8.0,
+            decay: 2.0,
+        },
+        cos_inner: 0.97,
+        cos_outer: 0.9,
+    });
+    b.light(Light::Directional {
+        toward: v3(0.3, -0.4, 0.86).norm(),
+        irradiance: V3::splat(0.6),
+        angle: 0.05,
+    });
+    b.light(Light::facing(
+        v3(0.0, 1.4, 1.2),
+        V3::ZERO,
+        1.2,
+        0.6,
+        v3(0.6, 0.8, 2.5),
+    ));
+    b.finish(floor(-0.4, matte(0.6)), sky(0.02))
+}
+
+/// A cutout and a pane between a light and the floor.
+#[cfg(feature = "gpu")]
+fn cutout_shadow_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let checks: Vec<[f32; 4]> = (0..64)
+        .map(|i| {
+            let on = (i % 8 + i / 8) % 2 == 0;
+            [1.0, 1.0, 1.0, f32::from(u8::from(on))]
+        })
+        .collect();
+    let texture = b.add_texture(TextureImage::new(8, 8, checks).expect("texture"));
+    let mut graph = MaterialGraph::new("grille");
+    let factor = graph.push(MaterialNode::ConstantColor(v3(0.9, 0.3, 0.2)));
+    let uv = graph.push(MaterialNode::TexCoord);
+    let image = graph.push(MaterialNode::ImageTexture {
+        texture,
+        uv: Some(uv),
+    });
+    let base = graph.push(MaterialNode::MultiplyColor {
+        a: image,
+        b: factor,
+    });
+    let rough = graph.push(MaterialNode::ConstantFloat(0.8));
+    let out = graph.push(MaterialNode::PrincipledBsdf {
+        base_color: base,
+        roughness: rough,
+        metallic: None,
+        emission: None,
+        normal: None,
+        sheen: 0.0,
+        sss: 0.0,
+        sss_radius: 0.0,
+        transmission: 0.0,
+        ior: 1.5,
+    });
+    graph.set_output(out);
+    graph.cutout = Some(AlphaCutout {
+        cutoff: 0.5,
+        factor: 1.0,
+        texture: Some(texture),
+    });
+    let graph = b.add_material_graph(graph);
+    let grille = b.mesh(quad(
+        v3(-0.6, 0.0, 0.6),
+        v3(0.5, 0.0, 0.0),
+        v3(0.0, 0.5, 0.0),
+    ));
+    b.instance_with_graphs(
+        "grille",
+        grille,
+        still(),
+        vec![matte(0.5)],
+        vec![Some(graph)],
+    );
+    let pane = b.mesh(quad(
+        v3(0.6, 0.0, 0.6),
+        v3(0.5, 0.0, 0.0),
+        v3(0.0, 0.5, 0.0),
+    ));
+    b.instance(
+        pane,
+        still(),
+        vec![Material {
+            base: v3(0.3, 0.6, 1.0),
+            thin_walled: true,
+            ..glass()
+        }],
+    );
+    b.light(Light::Directional {
+        toward: v3(0.0, -0.3, 0.95).norm(),
+        irradiance: V3::splat(2.5),
+        angle: 0.0,
+    });
+    b.finish(floor(0.0, matte(0.7)), sky(0.15))
+}
+
+/// Renders one scene with the CPU reference and a GPU backend and compares the developed images.
+#[cfg(feature = "gpu")]
+fn assert_backends_agree(name: &str, scene: &Scene, cam: &Camera) {
+    use rust_motion_raytrace::gpu::bvh::{AccelBackend, GpuBvhSession};
+    use rust_motion_raytrace::{develop, Grade, ToneMap};
+
+    let settings = Settings {
+        width: 40,
+        height: 30,
+        spp: 768,
+        noise: 0.0,
+        depth: 5,
+        seed: 5,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let grade = Grade {
+        exposure: 1.0,
+        bloom: 0.0,
+        vignette: 0.0,
+        saturation: 1.0,
+        tonemap: ToneMap::Neutral,
+    };
+    let (linear, _) = render(scene, cam, &settings);
+    let cpu = develop(&linear, settings.width, settings.height, &grade);
+    let check = |backend: &str, gpu: &[u8]| {
+        let count = (cpu.len() / 3) as f64;
+        let mut bias = [0.0f64; 3];
+        let mut error = 0.0f64;
+        for (i, (&a, &b)) in cpu.iter().zip(gpu).enumerate() {
+            let difference = (f64::from(a) - f64::from(b)) / 255.0;
+            bias[i % 3] += difference / count;
+            error += difference.abs() / (count * 3.0);
+        }
+        println!("{name} on {backend}: mean error {error:.4}, bias {bias:?}");
+        assert!(error < 0.025, "{name} on {backend}: mean error {error}");
+        assert!(
+            bias.iter().all(|b| b.abs() < 0.006),
+            "{name} on {backend}: bias {bias:?}"
+        );
+    };
+    match GpuBvhSession::new(AccelBackend::GpuBvh) {
+        Ok(session) => {
+            let image = session
+                .try_render_scene(scene, cam, &settings, &grade, false)
+                .expect("gpu-bvh renders");
+            check("gpu-bvh", &image.rgb);
+        }
+        Err(e) => println!("SKIPPED {name} on gpu-bvh: {e}"),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn wide_camera(eye: V3) -> Camera {
+    Camera {
+        fov: 40.0,
+        ..camera(eye, v3(0.0, 0.0, 0.0))
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_glass_and_environment_maps() {
+    assert_backends_agree("glass", &glass_scene(), &wide_camera(v3(0.0, -3.6, 1.0)));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_local_lights() {
+    assert_backends_agree("lights", &lights_scene(), &wide_camera(v3(0.0, -3.0, 2.2)));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_cutout_and_glass_shadows() {
+    assert_backends_agree(
+        "cutout",
+        &cutout_shadow_scene(),
+        &wide_camera(v3(0.0, -2.4, 2.4)),
+    );
+}
+
+/// A bounce straight up has no heading in the environment map. The GPU returned a NaN there,
+/// which blacked out the whole pixel. About one bounce in 17 million goes exactly straight up,
+/// so this takes many samples; the seed is fixed.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_environment_lookups_survive_a_vertical_bounce() {
+    use rust_motion_raytrace::gpu::bvh::{AccelBackend, GpuBvhSession};
+    use rust_motion_raytrace::{Grade, ToneMap};
+
+    let Ok(session) = GpuBvhSession::new(AccelBackend::GpuBvh) else {
+        println!("SKIPPED: no GPU adapter");
+        return;
+    };
+    let scene = SceneBuilder::new().finish(floor(0.0, matte(0.6)), sky(0.0).with_map(patch_map()));
+    let settings = Settings {
+        width: 640,
+        height: 480,
+        spp: 512,
+        noise: 0.0,
+        depth: 2,
+        seed: 5,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let grade = Grade {
+        exposure: 1.0,
+        bloom: 0.0,
+        vignette: 0.0,
+        saturation: 1.0,
+        tonemap: ToneMap::Neutral,
+    };
+    let cam = wide_camera(v3(0.0, -2.0, 2.0));
+    let image = session
+        .try_render_scene(&scene, &cam, &settings, &grade, false)
+        .expect("render");
+    let dead = image
+        .rgb
+        .chunks(3)
+        .filter(|p| p.iter().all(|&c| c < 8))
+        .count();
+    assert_eq!(dead, 0, "black pixels on a lit floor");
+}

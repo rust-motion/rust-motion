@@ -179,6 +179,12 @@ impl EnvMap {
         self.fingerprint
     }
 
+    /// Texels and the two sampling tables, for upload to the GPU.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn tables(&self) -> (&[V3], &[f32], &[f32]) {
+        (&self.texels, &self.rows, &self.columns)
+    }
+
     /// Image coordinates of a unit direction.
     fn coords(&self, d: V3) -> (f32, f32) {
         let around = libm::atan2f(d.x, d.y) + self.rotation;

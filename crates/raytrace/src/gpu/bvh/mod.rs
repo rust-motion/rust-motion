@@ -9,11 +9,11 @@
 //! Per ADR 0014, the CPU path tracer remains the reference oracle.
 
 use crate::gpu::{GpuError, GpuRendered};
-use crate::material_graph::WrapMode;
+use crate::material_graph::{AlphaMode, LoweredMaterial, WrapMode};
 use crate::math::{v3, PI, V3};
 use crate::post::{develop, Grade};
 use crate::render::{Camera, Settings};
-use crate::scene::Scene;
+use crate::scene::{Material, Scene};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -91,7 +91,118 @@ struct GpuMaterial {
     props: [f32; 4],          // f0, glow, grain, sheen
     emission_metal: [f32; 4], // emission.rgb, metallic
     tex_ids: [i32; 4],        // base_color, metallic_roughness, normal, emissive (-1 = none)
-    tex_params: [f32; 4],     // normal_scale, 0, 0, 0
+    tex_params: [f32; 4],     // normal_scale, alpha_factor, 0, 0
+    extra: [f32; 4],          // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
+    absorb_cutoff: [f32; 4],  // absorption.rgb, alpha cutoff (0 = none)
+}
+
+/// The GPU form of one material slot: the flat material, overridden by the lowered graph.
+fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> GpuMaterial {
+    let flags = f32::from(u8::from(m.thin_walled) | (u8::from(m.unlit) << 1));
+    let absorption = [m.absorption.x, m.absorption.y, m.absorption.z];
+    let Some(lm) = lowered else {
+        return GpuMaterial {
+            base_rough: [m.base.x, m.base.y, m.base.z, m.roughness],
+            props: [m.f0, m.glow, m.grain, m.sheen],
+            emission_metal: [0.0, 0.0, 0.0, m.metallic],
+            tex_ids: [-1; 4],
+            tex_params: [1.0, 1.0, 0.0, 0.0],
+            extra: [m.metallic, m.transmission, m.ior, flags],
+            absorb_cutoff: [absorption[0], absorption[1], absorption[2], 0.0],
+        };
+    };
+    let cutoff = match lm.alpha_mode {
+        AlphaMode::Mask { cutoff } => cutoff,
+        AlphaMode::Opaque | AlphaMode::Blend => 0.0,
+    };
+    GpuMaterial {
+        base_rough: [
+            lm.base_color.x,
+            lm.base_color.y,
+            lm.base_color.z,
+            lm.roughness,
+        ],
+        props: [lm.f0, 0.0, 0.0, lm.sheen],
+        emission_metal: [lm.emission.x, lm.emission.y, lm.emission.z, lm.metallic],
+        tex_ids: [
+            lm.base_color_tex.map_or(-1, |i| i as i32),
+            lm.metallic_roughness_tex.map_or(-1, |i| i as i32),
+            lm.normal_tex.map_or(-1, |i| i as i32),
+            lm.emissive_tex.map_or(-1, |i| i as i32),
+        ],
+        tex_params: [lm.normal_scale, lm.alpha_factor, 0.0, 0.0],
+        extra: [lm.metallic, lm.transmission, lm.ior, flags],
+        absorb_cutoff: [absorption[0], absorption[1], absorption[2], cutoff],
+    }
+}
+
+/// Where the lights and the environment map lie in the texture data buffer, and what the
+/// shaders need to know about the scene.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GpuSceneTables {
+    /// light_offset, light_count, has_transmission, has_cutouts
+    pub scene: [u32; 4],
+    /// texel_offset, rows_offset, columns_offset, has_light
+    pub env_tables: [u32; 4],
+    /// width, height, has_map, 0
+    pub env_size: [u32; 4],
+    /// intensity, rotation, 0, 0
+    pub env_map: [f32; 4],
+}
+
+/// Appends the scene's lights and environment tables to the texture data buffer.
+pub(crate) fn append_scene_tables(buf: &mut Vec<[f32; 4]>, scene: &Scene) -> GpuSceneTables {
+    let mut out = GpuSceneTables {
+        scene: [
+            buf.len() as u32,
+            scene.lights.len() as u32,
+            u32::from(scene.has_transmission()),
+            u32::from(scene.has_cutouts()),
+        ],
+        env_tables: [0; 4],
+        env_size: [1, 1, 0, 0],
+        env_map: [1.0, 0.0, 0.0, 0.0],
+    };
+    for light in &scene.lights {
+        let words = light.words();
+        buf.extend(words.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]));
+    }
+    if let Some(map) = &scene.env.map {
+        let (texels, rows, columns) = map.tables();
+        let (width, height) = map.size();
+        let texel_offset = buf.len() as u32;
+        buf.extend(texels.iter().map(|t| [t.x, t.y, t.z, 0.0]));
+        let pack = |buf: &mut Vec<[f32; 4]>, values: &[f32]| {
+            let offset = buf.len() as u32;
+            buf.extend(values.chunks(4).map(|c| {
+                let mut v = [0.0; 4];
+                v[..c.len()].copy_from_slice(c);
+                v
+            }));
+            offset
+        };
+        let rows_offset = pack(buf, rows);
+        let columns_offset = pack(buf, columns);
+        out.env_tables = [
+            texel_offset,
+            rows_offset,
+            columns_offset,
+            u32::from(map.has_light()),
+        ];
+        out.env_size = [width as u32, height as u32, 1, 0];
+        out.env_map = [map.intensity, map.rotation, 0.0, 0.0];
+    }
+    out
+}
+
+/// The ground height as the shaders take it; "no ground" is a plane no ray reaches.
+pub(crate) fn gpu_ground_z(z: f32) -> f32 {
+    if z.is_finite() {
+        z
+    } else {
+        -1.0e32
+    }
 }
 
 fn wrap_code(w: WrapMode) -> u32 {
@@ -164,6 +275,7 @@ struct GpuParams {
     size: [u32; 4],
     cfg: [u32; 4],
     flags: [f32; 4],
+    tables: GpuSceneTables,
     cam_eye: [f32; 4],
     cam_fwd: [f32; 4],
     cam_right: [f32; 4],
@@ -174,6 +286,8 @@ struct GpuParams {
     ground_grad: [f32; 4],
     ground_base: [f32; 4],
     ground_props: [f32; 4],
+    ground_extra: [f32; 4],
+    ground_absorb_cutoff: [f32; 4],
     boxes: [GpuSoftbox; MAX_SOFTBOXES],
 }
 
@@ -184,6 +298,7 @@ pub struct FlattenedScene {
     instances: Vec<GpuInstance>,
     materials: Vec<GpuMaterial>,
     tex_combined: Vec<[f32; 4]>,
+    tables: GpuSceneTables,
     boxes: [GpuSoftbox; MAX_SOFTBOXES],
     box_count: u32,
     has_instances: bool,
@@ -297,33 +412,7 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
         let inst = &scene.instances[inst_id as usize];
         let mat_off = materials.len() as u32;
         for (slot, m) in inst.materials.iter().enumerate() {
-            if let Some(lm) = scene.lowered_material_for(inst, slot) {
-                materials.push(GpuMaterial {
-                    base_rough: [
-                        lm.base_color.x,
-                        lm.base_color.y,
-                        lm.base_color.z,
-                        lm.roughness,
-                    ],
-                    props: [lm.f0, 0.0, 0.0, lm.sheen],
-                    emission_metal: [lm.emission.x, lm.emission.y, lm.emission.z, lm.metallic],
-                    tex_ids: [
-                        lm.base_color_tex.map_or(-1, |i| i as i32),
-                        lm.metallic_roughness_tex.map_or(-1, |i| i as i32),
-                        lm.normal_tex.map_or(-1, |i| i as i32),
-                        lm.emissive_tex.map_or(-1, |i| i as i32),
-                    ],
-                    tex_params: [lm.normal_scale, 0.0, 0.0, 0.0],
-                });
-            } else {
-                materials.push(GpuMaterial {
-                    base_rough: [m.base.x, m.base.y, m.base.z, m.roughness],
-                    props: [m.f0, m.glow, m.grain, m.sheen],
-                    emission_metal: [0.0; 4],
-                    tex_ids: [-1; 4],
-                    tex_params: [1.0, 0.0, 0.0, 0.0],
-                });
-            }
+            materials.push(gpu_material(m, scene.lowered_material_for(inst, slot)));
         }
         let o = &inst.to_object;
         instances.push(GpuInstance {
@@ -377,16 +466,11 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
         });
     }
     if materials.is_empty() {
-        materials.push(GpuMaterial {
-            base_rough: [0.5, 0.5, 0.5, 0.5],
-            props: [0.04, 0.0, 0.0, 0.0],
-            emission_metal: [0.0; 4],
-            tex_ids: [-1; 4],
-            tex_params: [1.0, 0.0, 0.0, 0.0],
-        });
+        materials.push(gpu_material(&Material::default(), None));
     }
     let (tex_atlas, tex_table) = pack_texture_atlas(scene);
-    let tex_combined = pack_combined_tex_buffer(&tex_atlas, &tex_table);
+    let mut tex_combined = pack_combined_tex_buffer(&tex_atlas, &tex_table);
+    let tables = append_scene_tables(&mut tex_combined, scene);
 
     let mut boxes = [GpuSoftbox::default(); MAX_SOFTBOXES];
     let box_count = scene.env.boxes.len().min(MAX_SOFTBOXES);
@@ -417,6 +501,7 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
         instances,
         materials,
         tex_combined,
+        tables,
         boxes,
         box_count: box_count as u32,
         has_instances,
@@ -592,9 +677,10 @@ impl GpuBvhSession {
             flags: [
                 if set.multi_ggx { 1.0 } else { 0.0 },
                 set.shadow_terminator,
-                scene.ground.z,
+                gpu_ground_z(scene.ground.z),
                 0.0,
             ],
+            tables: flat.tables,
             cam_eye: [cam.eye.x, cam.eye.y, cam.eye.z, half],
             cam_fwd: [forward.x, forward.y, forward.z, cam.aperture],
             cam_right: [right.x, right.y, right.z, cam.focus],
@@ -625,6 +711,13 @@ impl GpuBvhSession {
             ],
             ground_base: [gm.base.x, gm.base.y, gm.base.z, gm.roughness],
             ground_props: [gm.f0, gm.glow, gm.grain, gm.sheen],
+            ground_extra: [
+                gm.metallic,
+                gm.transmission,
+                gm.ior,
+                f32::from(u8::from(gm.thin_walled) | (u8::from(gm.unlit) << 1)),
+            ],
+            ground_absorb_cutoff: [gm.absorption.x, gm.absorption.y, gm.absorption.z, 0.0],
             boxes: flat.boxes,
         };
 

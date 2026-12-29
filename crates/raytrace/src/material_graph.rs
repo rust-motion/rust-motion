@@ -581,7 +581,7 @@ impl MaterialGraph {
         // GPU shaders read cutout alpha from the base colour texture.
         let (alpha_mode, alpha_factor) = match self.cutout {
             None => (AlphaMode::Opaque, 1.0),
-            Some(c) if c.texture.is_none() || c.texture == base_color_tex => {
+            Some(c) if c.texture == base_color_tex => {
                 (AlphaMode::Mask { cutoff: c.cutoff }, c.factor)
             }
             Some(_) => return None,
