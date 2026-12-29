@@ -495,3 +495,116 @@ fn an_absolute_path_inside_the_media_root_is_read() {
         }
     }
 }
+
+/// A server with a small scene of one ball on a coloured background.
+fn ball_server(root: &std::path::Path) -> McpServer {
+    let mut server = server_in(root);
+    ok(
+        &mut server,
+        "scene3d_create",
+        json!({ "document": {
+            "viewport": { "width": 96, "height": 64 },
+            "background": "#204060",
+            "nodes": [ { "id": "ball", "shape": { "type": "sphere", "radius": 0.5 } } ]
+        } }),
+    );
+    server
+}
+
+#[test]
+fn render_with_the_path_renderer_returns_a_path_traced_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = ball_server(dir.path());
+
+    let preview = raw(&mut server, "scene3d_render", json!({}));
+    let traced = raw(
+        &mut server,
+        "scene3d_render",
+        json!({ "renderer": "path", "spp": 8 }),
+    );
+
+    assert_eq!(traced["isError"], false, "{traced}");
+    let summary = traced["content"][0]["text"].as_str().expect("text");
+    assert!(summary.contains("path traced on cpu"), "{summary}");
+    assert_eq!(image_size(&traced["content"][1]), (96, 64));
+    assert_ne!(traced["content"][1]["data"], preview["content"][1]["data"]);
+}
+
+#[test]
+fn path_options_need_the_path_renderer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = ball_server(dir.path());
+    for arguments in [json!({ "spp": 8 }), json!({ "backend": "cpu" })] {
+        let text = error(&mut server, "scene3d_render", arguments);
+        assert!(text.contains("renderer"), "{text}");
+    }
+    let text = error(
+        &mut server,
+        "scene3d_render",
+        json!({ "renderer": "raytrace" }),
+    );
+    assert!(text.contains("renderer"), "{text}");
+    let text = error(
+        &mut server,
+        "scene3d_render",
+        json!({ "renderer": "path", "spp": 0 }),
+    );
+    assert!(text.contains("spp"), "{text}");
+}
+
+#[test]
+fn export_writes_a_still_and_a_video_inside_the_media_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = ball_server(dir.path());
+
+    let still = ok(
+        &mut server,
+        "scene3d_export",
+        json!({ "output_path": "ball.png", "spp": 4 }),
+    );
+    assert_eq!(
+        (&still["width"], &still["height"]),
+        (&json!(96), &json!(64))
+    );
+    let picture = image::open(dir.path().join("ball.png")).expect("a PNG");
+    assert_eq!((picture.width(), picture.height()), (96, 64));
+
+    let video = ok(
+        &mut server,
+        "scene3d_export",
+        json!({ "output_path": "turn.mp4", "spp": 4, "duration": 0.2, "fps": 10, "max_side": 64 }),
+    );
+    assert_eq!(video["frames"], 2);
+    assert!(
+        std::fs::metadata(dir.path().join("turn.mp4"))
+            .unwrap()
+            .len()
+            > 0
+    );
+}
+
+#[test]
+fn export_never_overwrites_or_leaves_the_media_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("kept.png"), b"mine").unwrap();
+    let mut server = ball_server(&root);
+
+    for path in [
+        "kept.png",
+        "../outside.png",
+        "missing/frame.png",
+        "scene.txt",
+        "",
+    ] {
+        let text = error(
+            &mut server,
+            "scene3d_export",
+            json!({ "output_path": path, "spp": 1 }),
+        );
+        assert!(text.contains("output_path"), "{path}: {text}");
+    }
+    assert_eq!(std::fs::read(root.join("kept.png")).unwrap(), b"mine");
+    assert!(!dir.path().join("outside.png").exists());
+}

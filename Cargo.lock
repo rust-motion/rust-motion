@@ -3524,6 +3524,7 @@ dependencies = [
  "image",
  "rust-motion-project",
  "rust-motion-rasterizer",
+ "rust-motion-raytrace",
  "serde",
  "serde_json",
  "tempfile",

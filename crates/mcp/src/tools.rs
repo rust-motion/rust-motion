@@ -3,6 +3,7 @@
 use crate::args::Args;
 use crate::preview::PREVIEW_LIMITATIONS;
 use crate::session::{ColorGradeParams, McpSession};
+use crate::trace::{Backend, ExportOptions, DEFAULT_SPP};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rust_motion_project::nle::TrackKind;
 use rust_motion_project::AssetKind;
@@ -219,12 +220,32 @@ pub fn get_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "scene3d_render",
-            description: "Draw the current 3D scene and return it as a PNG, so that you can look at it. It uses the CPU preview renderer, which is rough: flat shading, no shadows and visible seams. It paints whole faces from far to near, so a floor or another large face can hide objects on it, and it leaves out a face with a corner behind the camera or outside its near and far planes. An object missing from the picture may still be in the scene: check positions and framing with scene3d_inspect.",
+            description: "Draw the current 3D scene and return it as a PNG, so that you can look at it. The preview renderer (default) is fast and draws no shadows or reflections of other objects; use it to check framing and colours. With renderer path the scene is path traced, with shadows, reflections and indirect light; it takes longer. An object missing from the picture may still be in the scene: check positions and framing with scene3d_inspect.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "max_side": { "type": "integer", "default": 1280, "minimum": 64, "maximum": 4096, "description": "Longest side of the picture in pixels. The viewport's shape is kept, and a smaller viewport is not enlarged." }
+                    "max_side": { "type": "integer", "default": 1280, "minimum": 64, "maximum": 4096, "description": "Longest side of the picture in pixels. The viewport's shape is kept, and a smaller viewport is not enlarged." },
+                    "renderer": { "type": "string", "enum": ["preview", "path"], "default": "preview" },
+                    "backend": { "type": "string", "enum": ["cpu", "gpu-bvh", "metal-rt"], "default": "cpu", "description": "Where the path tracer runs (renderer path only). The GPU backends need a server built with --features gpu or metal." },
+                    "spp": { "type": "integer", "default": 64, "minimum": 1, "maximum": 4096, "description": "Samples per pixel (renderer path only): more is less noisy and slower." }
                 }
+            }),
+        },
+        ToolDef {
+            name: "scene3d_export",
+            description: "Path trace the current 3D scene into a new file inside the media root: a .png picture, or a .mp4 video (H.264) in which the camera circles the scene. An existing file is never overwritten. A video renders every frame before the call returns, so keep duration and spp small on the CPU.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "output_path": { "type": "string", "description": "New .png or .mp4 file, relative to the media root; its folder must exist" },
+                    "backend": { "type": "string", "enum": ["cpu", "gpu-bvh", "metal-rt"], "default": "cpu" },
+                    "spp": { "type": "integer", "default": 64, "minimum": 1, "maximum": 4096 },
+                    "max_side": { "type": "integer", "default": 1280, "minimum": 64, "maximum": 4096, "description": "Longest side in pixels; a smaller viewport is not enlarged, and a video has even sides" },
+                    "duration": { "type": "number", "default": 4, "description": "Video length in seconds, up to 60" },
+                    "fps": { "type": "number", "default": 30, "minimum": 1, "maximum": 60 },
+                    "orbit_deg": { "type": "number", "default": 360, "description": "How far the camera circles the scene over the video" }
+                },
+                "required": ["output_path"]
             }),
         },
         ToolDef {
@@ -254,6 +275,10 @@ fn contained(name: &str, tool: impl FnOnce() -> Result<Value, String>) -> Result
             .unwrap_or("no message");
         Err(format!("{name} failed inside the server: {reason}"))
     })
+}
+
+fn data_url(png: &[u8]) -> String {
+    format!("data:image/png;base64,{}", BASE64.encode(png))
 }
 
 /// Execute an MCP tool call against the session.
@@ -398,12 +423,57 @@ fn run_tool(sess: &mut McpSession, name: &str, args: &Args) -> Result<Value, Str
         }
         "scene3d_render" => {
             let max_side = args.opt_u32("max_side")?.unwrap_or(1280);
-            let picture = sess.scene3d_render(max_side)?;
+            let backend = args.opt_str("backend")?;
+            let spp = args.opt_u32("spp")?;
+            match args.opt_str("renderer")?.unwrap_or("preview") {
+                "preview" => {
+                    if backend.is_some() || spp.is_some() {
+                        return Err("'backend' and 'spp' need renderer 'path'".to_string());
+                    }
+                    let picture = sess.scene3d_render(max_side)?;
+                    Ok(json!({
+                        "status": "ok",
+                        "width": picture.width,
+                        "height": picture.height,
+                        "image_data_url": data_url(&picture.png),
+                    }))
+                }
+                "path" => {
+                    let backend = backend.map(Backend::parse).transpose()?.unwrap_or_default();
+                    let picture =
+                        sess.scene3d_trace(backend, spp.unwrap_or(DEFAULT_SPP), max_side)?;
+                    Ok(json!({
+                        "status": "ok",
+                        "width": picture.width,
+                        "height": picture.height,
+                        "backend": backend.name(),
+                        "image_data_url": data_url(&picture.png),
+                    }))
+                }
+                other => Err(format!(
+                    "invalid 'renderer': '{other}' is not preview or path"
+                )),
+            }
+        }
+        "scene3d_export" => {
+            let output_path = args.str("output_path")?;
+            let mut options = ExportOptions::default();
+            if let Some(backend) = args.opt_str("backend")? {
+                options.backend = Backend::parse(backend)?;
+            }
+            options.spp = args.opt_u32("spp")?.unwrap_or(options.spp);
+            options.max_side = args.opt_u32("max_side")?.unwrap_or(options.max_side);
+            options.duration = args.opt_f64("duration")?.unwrap_or(options.duration);
+            options.fps = args.opt_f64("fps")?.unwrap_or(options.fps);
+            options.orbit_deg = args.opt_f32("orbit_deg")?.unwrap_or(options.orbit_deg);
+            let written = sess.scene3d_export(output_path, options)?;
             Ok(json!({
                 "status": "ok",
-                "width": picture.width,
-                "height": picture.height,
-                "image_data_url": format!("data:image/png;base64,{}", BASE64.encode(&picture.png)),
+                "path": written.path,
+                "width": written.width,
+                "height": written.height,
+                "frames": written.frames,
+                "backend": options.backend.name(),
             }))
         }
         "render_composition" => {
