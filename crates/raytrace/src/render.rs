@@ -66,6 +66,7 @@ impl Tier {
             seed,
             multi_ggx: false,
             shadow_terminator: 0.0,
+            caustics: false,
         }
     }
 }
@@ -84,6 +85,10 @@ pub struct Settings {
     /// Shadow terminator smoothing/offset factor in `[0, 1]` (inspired by Cycles'
     /// `shadow_terminator_geometry_offset`). 0 disables it.
     pub shadow_terminator: f32,
+    /// Lets glass solids focus light: past one, area lights, softboxes and the environment map
+    /// are found only by rays that bend through it, which is noisier. Otherwise shadow rays go
+    /// straight through glass.
+    pub caustics: bool,
 }
 
 fn fresnel(f0: f32, c: f32) -> f32 {
@@ -474,6 +479,7 @@ fn trace(
     depth: u32,
     multi_ggx: bool,
     shadow_terminator: f32,
+    caustics: bool,
 ) -> V3 {
     let mut out = V3::ZERO;
     let mut through = V3::splat(1.0);
@@ -490,6 +496,8 @@ fn trace(
     // go straight through glass with the diffuse share of the sampled lights, so only the
     // specular share of such a light is left for the bent ray to add.
     let (mut lit_vertex, mut behind_glass) = (false, false);
+    // Whether any of that glass was solid, so that it bent the ray.
+    let mut behind_solid = false;
     // The glass solids the ray is inside of, and what their indices have scaled the
     // throughput by: radiance over the index squared is what a ray keeps.
     let mut media = Media::default();
@@ -497,11 +505,17 @@ fn trace(
     let mut colour = Colour::White;
     // Light samples at the last bounce share their weight with a bounced ray, so a path goes
     // one segment further to find what they sampled, and nothing else.
-    let segments = depth + u32::from(depth > 0 && scene.bounced_rays_find_lights());
+    // With caustics, a softbox past a solid is one of those lights.
+    let found_by_rays =
+        scene.bounced_rays_find_lights() || (caustics && !scene.env.boxes.is_empty());
+    let segments = depth + u32::from(depth > 0 && found_by_rays);
     while bounce < segments && glass_events <= MAX_GLASS_EVENTS {
         let closing = bounce == depth;
         let found = scene.intersect(o, d);
-        let counted = lit_vertex && behind_glass;
+        // With caustics, nothing samples the lights past a solid, so a ray that bent there
+        // finds them in full.
+        let bent = caustics && behind_solid;
+        let counted = lit_vertex && behind_glass && !bent;
         // Area lights are found by bounced rays, never by the camera itself.
         if !scene.lights.is_empty() && bounce + glass_events > 0 {
             let path = if counted { glossy } else { through };
@@ -544,7 +558,7 @@ fn trace(
                         map.radiance(d) * w
                     }
                 };
-                let (lit, card) = if closing {
+                let (lit, card) = if closing && !(lit_vertex && bent) {
                     (V3::ZERO, V3::ZERO)
                 } else {
                     scene.env.box_radiance(d)
@@ -628,7 +642,7 @@ fn trace(
                         continue;
                     }
                     let pass = match scene.shadow(start, sample.dir, sample.distance, media) {
-                        Some(Shadow::Clear(pass) | Shadow::Glass(pass)) => pass,
+                        Some(Shadow::Clear(pass) | Shadow::Glass(pass, _)) => pass,
                         None => continue,
                     };
                     let c = through * value * pass;
@@ -663,6 +677,7 @@ fn trace(
                 squeeze *= square;
             }
             behind_glass |= !next.reflected;
+            behind_solid |= !next.reflected && !m.thin_walled;
             specular = true;
             glass_events += 1;
             if glass_events > 4 {
@@ -735,10 +750,10 @@ fn trace(
                             }
                             // Straight through glass only the diffuse share is taken; the
                             // bounced ray, which bends, finds the specular one.
-                            Some(Shadow::Glass(pass)) => {
+                            Some(Shadow::Glass(pass, solid)) if !(caustics && solid) => {
                                 out += limit(through * (diff * lit * term_w) * pass * (1.0 / lp));
                             }
-                            None => {}
+                            Some(Shadow::Glass(..)) | None => {}
                         }
                     }
                 }
@@ -758,11 +773,11 @@ fn trace(
                                 let weight = power_heuristic(lp, bp) / lp;
                                 out += limit(through * value * pass * weight);
                             }
-                            Some(Shadow::Glass(pass)) => {
+                            Some(Shadow::Glass(pass, solid)) if !(caustics && solid) => {
                                 let value = diff * map.radiance(ld) * term_w;
                                 out += limit(through * value * pass * (1.0 / lp));
                             }
-                            None => {}
+                            Some(Shadow::Glass(..)) | None => {}
                         }
                     }
                 }
@@ -792,7 +807,9 @@ fn trace(
                     let w = sample.pdf.map_or(1.0, |lp| power_heuristic(lp, bp));
                     out += limit(through * value * pass * w);
                 }
-                Some(Shadow::Glass(pass)) => {
+                Some(Shadow::Glass(pass, solid))
+                    if !(caustics && solid && sample.pdf.is_some()) =>
+                {
                     // A light that bounced rays can hit leaves its specular share to them.
                     let value = if sample.pdf.is_some() {
                         diff * sample.value * term_w
@@ -801,7 +818,7 @@ fn trace(
                     };
                     out += limit(through * value * pass);
                 }
-                None => {}
+                Some(Shadow::Glass(..)) | None => {}
             }
         }
 
@@ -852,6 +869,7 @@ fn trace(
         specular = false;
         lit_vertex = true;
         behind_glass = false;
+        behind_solid = false;
         bounce += 1;
     }
     out
@@ -918,6 +936,7 @@ pub(crate) fn render_sums(scene: &Scene, cam: &Camera, set: &Settings) -> Vec<(V
                         set.depth,
                         set.multi_ggx,
                         set.shadow_terminator,
+                        set.caustics,
                     );
                     sum += c;
                     let l = c.lum().min(4.0);

@@ -372,6 +372,7 @@ fn cpu_gpu_bvh_and_metal_rt_match_on_textured_pbr_gltf() {
         seed: 42,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let grade = rust_motion_raytrace::Grade {
         exposure: 1.0,
@@ -518,6 +519,7 @@ fn custom_non_lowerable_material_graph_is_rejected_on_gpu() {
         seed: 1,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let grade = rust_motion_raytrace::Grade {
         exposure: 1.0,
@@ -762,6 +764,7 @@ fn assert_gpu_matches_cpu(json: &str, max_mae: f64) -> Vec<Vec<u8>> {
         seed: 7,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let cpu = Tracer::new(TraceBackend::Cpu)
         .expect("cpu")
@@ -892,6 +895,7 @@ fn an_unlit_material_shows_its_base_colour_and_nothing_else() {
         seed: 3,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let camera = rust_motion_raytrace::Camera {
         eye: v3(0.0, -3.0, 0.0),
@@ -1349,6 +1353,7 @@ fn gpu_bvh_binds_textures_larger_than_the_default_limit() {
         seed: 1,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let Ok(mut tracer) = Tracer::new(TraceBackend::GpuBvh) else {
         return;

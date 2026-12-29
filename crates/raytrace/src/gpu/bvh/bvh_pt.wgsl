@@ -74,7 +74,7 @@ struct Params {
     scene: vec4<u32>,        // light_offset, light_count, has_transmission, coverage bits
     env_tables: vec4<u32>,   // texel_offset, rows_offset, columns_offset, has_light
     env_size: vec4<u32>,     // width, height, has_map, bounced_rays_find_lights
-    env_map: vec4<f32>,      // intensity, rotation, 0, 0
+    env_map: vec4<f32>,      // intensity, rotation, caustics (0/1), 0
     cam_eye: vec4<f32>,      // eye.xyz, tan_half_fov
     cam_fwd: vec4<f32>,      // fwd.xyz, aperture
     cam_right: vec4<f32>,    // right.xyz, focus
@@ -1215,6 +1215,7 @@ struct ShadowRay {
     pass_through: vec3<f32>,
     blocked: bool,
     glass: bool,
+    solid: bool, // some of that glass is a solid, which would have bent the light
 }
 
 // What a shadow ray finds before max_t. A blended surface takes its alpha's share, and glass
@@ -1233,10 +1234,11 @@ fn shadow(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
 fn shadow_walk(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
 //#if WALK
     if (p.scene.z == 0u && (p.scene.w & 2u) == 0u) {
-        return ShadowRay(vec3<f32>(1.0), occluded_scene(ro, rd, max_t), false);
+        return ShadowRay(vec3<f32>(1.0), occluded_scene(ro, rd, max_t), false, false);
     }
     var through = vec3<f32>(1.0);
     var glass = false;
+    var solid = false;
     var origin = ro;
     var left = max_t;
     for (var i = 0u; i < 16u; i++) {
@@ -1248,7 +1250,7 @@ fn shadow_walk(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
             // A light inside a solid is reached through it.
             if (left < 1.0e29) { through *= exp(-media_sigma() * left); }
 //#endif
-            return ShadowRay(through, false, glass);
+            return ShadowRay(through, false, glass, solid);
         }
 //#if GLASS
         through *= exp(-media_absorption(h) * h.t);
@@ -1269,21 +1271,22 @@ fn shadow_walk(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
             }
             past *= 1.0 - reflectance;
             glass = true;
+            if (!h.thin_walled) { solid = true; }
             media_cross(h);
 //#endif
         } else if (h.covered >= 1.0) {
-            return ShadowRay(vec3<f32>(0.0), true, false);
+            return ShadowRay(vec3<f32>(0.0), true, false, false);
         }
         through *= vec3<f32>(1.0 - h.covered) + past * h.covered;
         if (max(max(through.x, through.y), through.z) <= 1.0e-4) {
-            return ShadowRay(vec3<f32>(0.0), true, false);
+            return ShadowRay(vec3<f32>(0.0), true, false, false);
         }
         origin = h.p - h.ng * (1.0e-4 + h.t * 2.0e-6);
         left -= h.t;
     }
-    return ShadowRay(vec3<f32>(0.0), true, false);
+    return ShadowRay(vec3<f32>(0.0), true, false, false);
 //#else
-    return ShadowRay(vec3<f32>(1.0), occluded_scene(ro, rd, max_t), false);
+    return ShadowRay(vec3<f32>(1.0), occluded_scene(ro, rd, max_t), false, false);
 //#endif
 }
 
@@ -1462,6 +1465,10 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
     var specular = true;
     var lit_vertex = false;
     var behind_glass = false;
+    // Whether any of that glass was solid, so that it bent the ray. With caustics on, nothing
+    // samples the lights past a solid.
+    var behind_solid = false;
+    let caustics = p.env_map.z > 0.5;
     // What the indices of the media have scaled the throughput by: radiance over the index
     // squared is what a ray keeps.
     var squeeze = 1.0;
@@ -1479,7 +1486,8 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         let h = intersect_scene(o, d);
         // Shadow rays took the diffuse share of the sampled lights straight through glass, so
         // past glass only their specular share is left for the bent ray to add.
-        let counted = lit_vertex && behind_glass;
+        let bent = caustics && behind_solid;
+        let counted = lit_vertex && behind_glass && !bent;
 //#if LIGHTS
         if (p.scene.y > 0u && bounce + glass_events > 0u) {
             var path = through;
@@ -1521,7 +1529,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
 //#endif
             var lit = vec3<f32>(0.0);
             var card = vec3<f32>(0.0);
-            if (!closing) {
+            if (!closing || (lit_vertex && bent)) {
                 let env_lc = env_box_radiance(d);
                 lit = env_lc.lit;
                 card = env_lc.card;
@@ -1678,7 +1686,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 }
             }
             let sh = shadow(origin, ld, reach);
-            if (sh.blocked) { continue; }
+            if (sh.blocked || (caustics && sh.solid && lp > 0.0)) { continue; }
             var c = through * clear;
             if (sh.glass) { c = through * behind; }
             c *= sh.pass_through;
@@ -1697,6 +1705,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             glossy *= next.weight;
             if (!next.reflected) {
                 behind_glass = true;
+                if (!h.thin_walled) { behind_solid = true; }
                 if (!h.thin_walled) {
                     media_cross(h);
                     // A path that was white is squeezed as much as the colour it goes on with.
@@ -1752,6 +1761,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         specular = false;
         lit_vertex = true;
         behind_glass = false;
+        behind_solid = false;
         bounce += 1u;
     }
     return PathOut(out_c, g_alb, g_nrm, g_depth);

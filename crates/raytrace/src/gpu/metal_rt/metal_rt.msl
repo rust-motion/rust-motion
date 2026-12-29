@@ -56,7 +56,7 @@ struct RtParams {
     uint4  scene;        // light_offset, light_count, has_transmission, coverage bits
     uint4  env_tables;   // texel_offset, rows_offset, columns_offset, has_light
     uint4  env_size;     // width, height, has_map, bounced_rays_find_lights
-    float4 env_map;      // intensity, rotation, 0, 0
+    float4 env_map;      // intensity, rotation, caustics (0/1), 0
     float4 cam_eye;      // eye.xyz, tan_half_fov
     float4 cam_fwd;      // fwd.xyz, aperture
     float4 cam_right;    // right.xyz, focus
@@ -585,6 +585,7 @@ struct ShadowRay {
     float3 pass_through;
     bool   blocked;
     bool   glass;
+    bool   solid; // some of that glass is a solid, which would have bent the light
 };
 
 // The surface a light direction is tested against.
@@ -869,6 +870,7 @@ struct Tracer {
         out.pass_through = float3(1.0f);
         out.blocked = false;
         out.glass = false;
+        out.solid = false;
         if (p.scene.z == 0u && (p.scene.w & 2u) == 0u) {
             out.blocked = occluded_scene(ro, rd, max_t);
             return out;
@@ -901,6 +903,7 @@ struct Tracer {
                 }
                 past *= 1.0f - reflectance;
                 out.glass = true;
+                out.solid = out.solid || !h.thin_walled;
                 media.cross_at(h);
             } else if (h.covered >= 1.0f) {
                 break;
@@ -913,6 +916,7 @@ struct Tracer {
         out.pass_through = float3(0.0f);
         out.blocked = true;
         out.glass = false;
+        out.solid = false;
         return out;
     }
 
@@ -1278,6 +1282,10 @@ struct Tracer {
         bool specular = true;
         bool lit_vertex = false;
         bool behind_glass = false;
+        // Whether any of that glass was solid, so that it bent the ray. With caustics on,
+        // nothing samples the lights past a solid.
+        bool behind_solid = false;
+        bool caustics = p.env_map.z > 0.5f;
         // What the indices of the media have scaled the throughput by: radiance over the
         // index squared is what a ray keeps.
         float squeeze = 1.0f;
@@ -1292,7 +1300,8 @@ struct Tracer {
             Hit h = intersect_scene(o, d);
             // Shadow rays took the diffuse share of the sampled lights straight through glass,
             // so past glass only their specular share is left for the bent ray to add.
-            bool counted = lit_vertex && behind_glass;
+            bool bent = caustics && behind_solid;
+            bool counted = lit_vertex && behind_glass && !bent;
             if (p.scene.y > 0u && bounce + glass_events > 0u) {
                 float3 path = counted ? glossy : through;
                 float reach = h.hit ? h.t : 1.0e30f;
@@ -1320,7 +1329,7 @@ struct Tracer {
                     l = env_map_radiance(d) * w;
                 }
                 EnvSample env_lc = {float3(0.0f), float3(0.0f)};
-                if (!closing) env_lc = env_box_radiance(d);
+                if (!closing || (lit_vertex && bent)) env_lc = env_box_radiance(d);
                 float3 c = float3(0.0f);
                 if (max3v(env_lc.lit) > 0.0f || max3v(env_lc.card) > 0.0f) {
                     float w = 1.0f;
@@ -1402,6 +1411,7 @@ struct Tracer {
                 glossy *= next.weight;
                 if (!next.reflected) {
                     behind_glass = true;
+                    if (!h.thin_walled) behind_solid = true;
                     if (!h.thin_walled) {
                         media.cross_at(h);
                         // A path that was white is squeezed as much as the colour it goes on
@@ -1446,7 +1456,7 @@ struct Tracer {
                     float3 val = ((ev.diff + ev.spec) * env_lc.lit + ev.spec * env_lc.card) * f.term_w;
                     if (lp > 0.0f && max3v(val) > 1.0e-6f) {
                         ShadowRay sh = shadow(f.origin, ld, 1.0e30f);
-                        if (!sh.blocked) {
+                        if (!sh.blocked && !(caustics && sh.solid)) {
                             float3 c = through * val * (power_heuristic(lp, ev.pdf) / lp);
                             // Straight through glass only the diffuse share is taken; the
                             // bounced ray, which bends, finds the specular one.
@@ -1472,7 +1482,7 @@ struct Tracer {
                         float3 val = (ev.diff + ev.spec) * env_map_radiance(es.d) * f.term_w;
                         if (max3v(val) > 1.0e-6f) {
                             ShadowRay sh = shadow(f.origin, es.d, 1.0e30f);
-                            if (!sh.blocked) {
+                            if (!sh.blocked && !(caustics && sh.solid)) {
                                 float3 c = through * val * (power_heuristic(es.pdf, ev.pdf) / es.pdf);
                                 if (sh.glass) {
                                     float3 seen = ev.diff * env_map_radiance(es.d) * f.term_w;
@@ -1498,7 +1508,7 @@ struct Tracer {
                 float3 val = (ev.diff + ev.spec) * ls.value * f.term_w;
                 if (max3v(val) <= 1.0e-6f) continue;
                 ShadowRay sh = shadow(f.origin, ls.dir, ls.distance);
-                if (sh.blocked) continue;
+                if (sh.blocked || (caustics && sh.solid && ls.pdf > 0.0f)) continue;
                 float w = 1.0f;
                 if (ls.pdf > 0.0f && !sh.glass) w = power_heuristic(ls.pdf, ev.pdf);
                 float3 c = through * val * w;
@@ -1532,6 +1542,7 @@ struct Tracer {
             specular = false;
             lit_vertex = true;
             behind_glass = false;
+            behind_solid = false;
             bounce += 1u;
         }
         PathOut out;

@@ -185,6 +185,9 @@ pub fn resolve_overrides(
     if let Some(shadow_terminator) = overrides.shadow_terminator {
         settings.shadow_terminator = shadow_terminator.clamp(0.0, 1.0);
     }
+    if let Some(caustics) = overrides.caustics {
+        settings.caustics = caustics;
+    }
     let mut grade = Grade {
         exposure: artwork.grade.exposure,
         bloom: artwork.grade.bloom,
@@ -231,4 +234,5 @@ pub struct SampleOverrides {
     pub exposure: Option<f32>,
     pub multi_ggx: Option<bool>,
     pub shadow_terminator: Option<f32>,
+    pub caustics: Option<bool>,
 }

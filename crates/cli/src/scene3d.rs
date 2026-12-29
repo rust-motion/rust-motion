@@ -205,6 +205,7 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
         exposure: None,
         multi_ggx: args.multi_ggx.then_some(true),
         shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
+        caustics: args.caustics.then_some(true),
     };
 
     if let Some(preset) = args.preset {
@@ -727,9 +728,10 @@ fn validate_render_args(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> 
                 || args.depth.is_some()
                 || args.multi_ggx
                 || args.shadow_terminator > 0.0
+                || args.caustics
             {
                 return Err(Scene3dFailure::validation(
-                    "--noise, --depth, --multi-ggx and --shadow-terminator apply to CPU path-traced documents, hearts and quill; the GPU SDF presets have a fixed integrator",
+                    "--noise, --depth, --multi-ggx, --shadow-terminator and --caustics apply to CPU path-traced documents, hearts and quill; the GPU SDF presets have a fixed integrator",
                     "invalid_value",
                 ));
             }
@@ -1121,6 +1123,7 @@ fn manifest_fingerprint(
     tonemap: ToneMap,
     multi_ggx: bool,
     shadow_terminator: f32,
+    caustics: bool,
     shutter: Option<Shutter>,
     tl: &Timeline,
 ) -> String {
@@ -1146,6 +1149,10 @@ fn manifest_fingerprint(
         "loop": tl.loop_seamless,
         "shots": format!("{:?}", tl.shots),
     });
+    // Added only when on, so that frames from before caustics still resume.
+    if caustics {
+        payload["caustics"] = json!(true);
+    }
     // Added only with a shutter, so that frames from before motion blur still resume.
     if let Some(shutter) = shutter {
         payload["motion_blur"] = json!([shutter.open(), shutter.steps()]);
@@ -1411,9 +1418,10 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
                 || args.depth.is_some()
                 || args.multi_ggx
                 || args.shadow_terminator > 0.0
+                || args.caustics
             {
                 return Err(Scene3dFailure::validation(
-                    "--noise, --depth, --multi-ggx and --shadow-terminator apply to CPU path-traced documents, hearts and quill",
+                    "--noise, --depth, --multi-ggx, --shadow-terminator and --caustics apply to CPU path-traced documents, hearts and quill",
                     "invalid_value",
                 ));
             }
@@ -1977,6 +1985,7 @@ fn run_cpu_render_inner(
         exposure: None,
         multi_ggx: args.multi_ggx.then_some(true),
         shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
+        caustics: args.caustics.then_some(true),
     };
 
     let (resolved_w, resolved_h, _) = resolved_dimensions(
@@ -2130,6 +2139,7 @@ fn run_cpu_render_inner(
         args.tonemap.map_or(artwork.grade.tonemap, tonemap_of),
         args.multi_ggx,
         args.shadow_terminator,
+        args.caustics,
         shutter,
         &tl,
     );
@@ -2507,6 +2517,7 @@ fn run_gpu_common(
         exposure: None,
         multi_ggx: None,
         shadow_terminator: None,
+        caustics: None,
     };
     let (mut width, mut height, spp) = resolved_dimensions(base_w, base_h, tier, overrides, seed);
     let is_mp4 = timeline.is_some() && args.out.as_deref().map(is_video_ext).unwrap_or(true);
@@ -2641,6 +2652,7 @@ fn run_gpu_common(
         tonemap_or_neutral(args.tonemap),
         false,
         0.0,
+        false,
         None,
         &tl,
     );

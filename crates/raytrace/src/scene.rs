@@ -79,8 +79,9 @@ pub(crate) enum Shadow {
     /// Nothing in the way but blended surfaces, which leave this fraction. A bounced ray meets
     /// them by the same share, so it finds the light just as often.
     Clear(V3),
-    /// Glass among what is in the way, which lets this fraction through.
-    Glass(V3),
+    /// Glass among what is in the way, which lets this fraction through. The flag says that
+    /// some of it is solid, which would have bent the light.
+    Glass(V3, bool),
 }
 
 /// How a ray meets blended surfaces.
@@ -1114,7 +1115,7 @@ impl Scene {
     /// refraction and caustics.
     pub fn transmittance(&self, o: V3, d: V3, max_t: f32) -> V3 {
         match self.shadow(o, d, max_t, Media::default()) {
-            Some(Shadow::Clear(pass) | Shadow::Glass(pass)) => pass,
+            Some(Shadow::Clear(pass) | Shadow::Glass(pass, _)) => pass,
             None => V3::ZERO,
         }
     }
@@ -1127,7 +1128,8 @@ impl Scene {
             return clear.then_some(Shadow::Clear(V3::splat(1.0)));
         }
         let mut through = V3::splat(1.0);
-        let mut glass = false;
+        // Whether glass was crossed, and whether any of it was solid.
+        let (mut glass, mut solid) = (false, false);
         let (mut origin, mut left) = (o, max_t);
         for _ in 0..MAX_SHADOW_INTERFACES {
             let found = self
@@ -1139,7 +1141,7 @@ impl Scene {
                     through *= dielectric::absorb(media.sigma(), left);
                 }
                 return Some(if glass {
-                    Shadow::Glass(through)
+                    Shadow::Glass(through, solid)
                 } else {
                     Shadow::Clear(through)
                 });
@@ -1163,6 +1165,7 @@ impl Scene {
                 }
                 past *= 1.0 - reflectance;
                 glass = true;
+                solid |= !m.thin_walled;
                 media.cross(&hit);
             } else if covered >= 1.0 {
                 return None;

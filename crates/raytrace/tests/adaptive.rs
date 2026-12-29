@@ -86,6 +86,7 @@ fn settings(noise: f32) -> Settings {
         seed: 7,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     }
 }
 

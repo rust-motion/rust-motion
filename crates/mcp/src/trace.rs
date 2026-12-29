@@ -113,6 +113,7 @@ fn settings(art: &Artwork, spp: u32, max_side: u32, even: bool) -> Result<Settin
         seed: art.seed,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     })
 }
 

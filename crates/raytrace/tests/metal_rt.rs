@@ -40,6 +40,7 @@ fn metal_rt_backend_reports_available_and_matches_cpu_oracle() {
             seed: art.seed,
             multi_ggx: false,
             shadow_terminator: 0.0,
+            caustics: false,
         };
         let (cpu_lin, _) = render::render(&art.scene, &art.camera, &set);
         let cpu_rgb =
@@ -94,6 +95,7 @@ fn metal_rt_persistent_cache_reuses_blas_and_tlas_across_frames() {
         seed: art.seed,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
 
     // Frame 0: initial build (1 BLAS, 1 TLAS, 1 material upload).

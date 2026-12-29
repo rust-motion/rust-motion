@@ -131,9 +131,18 @@ files and the Rust API.
 Where glass solids overlap, the one that a ray entered last is what it travels through; the
 camera is taken to be in air until a ray leaves a solid that it never entered.
 
-Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
-taken to be closed, and a ray can be inside at most four at once; and a shadow ray that crosses
-more than 16 glass or blended surfaces counts as blocked. A glTF
+Shadows through glass are straight and tinted, which is quiet but focuses nothing. `--caustics`
+(`Settings::caustics`) lets glass solids focus light: past a solid, area lights, softboxes and the
+environment map are found only by rays that bend through it. It is noisier, so give it more
+samples, and it works best with large lights. Point, spot and directional lights without a size,
+and thin walls, keep straight shadows.
+
+```bash
+rust-motion scene3d render glass.glb --caustics --spp 2048 -o out/caustics.png
+```
+
+Limits: glass solids are taken to be closed, and a ray can be inside at most four at once; and a
+shadow ray that crosses more than 16 glass or blended surfaces counts as blocked. A glTF
 material with a `transmissionTexture` stays opaque, and a file that requires
 `KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
 on the software adapter (WARP), which cannot compile glass, environment maps, cutouts or blended
@@ -425,7 +434,8 @@ All four GPU SDF artworks now have editable coordinate-free version 2 JSON docum
 
 `scene3d render` also accepts `--tonemap neutral|agx|agx-punchy|standard` (Blender 4.x AgX;
 `standard` applies no curve, and is the default for a version 1 scene document) across all
-renderers, plus `--multi-ggx` and `--shadow-terminator <0..1>` on the CPU path tracer. Tier-scaled
+renderers, plus `--multi-ggx` and `--shadow-terminator <0..1>` on the CPU path tracer and
+`--caustics` on all three path tracers. Tier-scaled
 MP4 outputs automatically round odd dimensions up to even values for H.264 YUV420.
 
 `scene3d check` and `scene3d explain` validate all four documents on every build (even without

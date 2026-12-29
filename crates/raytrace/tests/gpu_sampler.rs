@@ -120,6 +120,7 @@ fn picture(backend: TraceBackend, spp: u32, seed: u32) -> Vec<u8> {
         seed,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let film = Tracer::new(backend)
         .expect("backend")

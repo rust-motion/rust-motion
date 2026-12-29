@@ -70,6 +70,7 @@ fn path(scene: &ResolvedScene, spp: u32) -> Vec<V3> {
         seed: artwork.seed,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     render(&artwork.scene, &artwork.camera, &settings).0
 }

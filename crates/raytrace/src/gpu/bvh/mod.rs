@@ -183,8 +183,20 @@ pub(crate) struct GpuSceneTables {
     pub env_tables: [u32; 4],
     /// width, height, has_map, bounced_rays_find_lights
     pub env_size: [u32; 4],
-    /// intensity, rotation, 0, 0
+    /// intensity, rotation, caustics (0/1), 0
     pub env_map: [f32; 4],
+}
+
+impl GpuSceneTables {
+    /// The tables for a render of `scene` with `set`, which says whether glass may focus light
+    /// and so whether bounced rays have the softboxes to find.
+    pub(crate) fn under(mut self, set: &Settings, scene: &Scene) -> Self {
+        if set.caustics {
+            self.env_map[2] = 1.0;
+            self.env_size[3] |= u32::from(!scene.env.boxes.is_empty());
+        }
+        self
+    }
 }
 
 /// Appends the scene's lights and environment tables to the texture data buffer.
@@ -854,7 +866,7 @@ impl GpuBvhSession {
                 gpu_ground_z(scene.ground.z),
                 set.noise.max(0.0),
             ],
-            tables: flat.tables,
+            tables: flat.tables.under(set, scene),
             cam_eye: [cam.eye.x, cam.eye.y, cam.eye.z, half],
             cam_fwd: [forward.x, forward.y, forward.z, cam.aperture],
             cam_right: [right.x, right.y, right.z, cam.focus],

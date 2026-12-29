@@ -22,6 +22,7 @@ fn tiny_hearts_render(c: &mut Criterion) {
         seed: 7,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let mut group = c.benchmark_group("raytrace");
     group.sample_size(10);

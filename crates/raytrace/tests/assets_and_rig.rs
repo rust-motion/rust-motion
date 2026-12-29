@@ -803,6 +803,7 @@ fn gltf_textured_material_graph_renders_spatially_varying_pixels_and_non_uniform
         seed: 3,
         multi_ggx: true,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let (img_a, _) = render(&scene, &cam, &settings);
     let (img_b, _) = render(&scene, &cam, &settings);
@@ -1105,6 +1106,7 @@ fn gpu_bvh_rejects_material_graph_scenes_explicitly() {
         seed: 1,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let grade = Grade {
         exposure: 1.0,

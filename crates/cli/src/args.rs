@@ -877,6 +877,11 @@ pub struct Scene3dRenderArgs {
     #[arg(long, default_value_t = 0.0)]
     pub shadow_terminator: f32,
 
+    /// Let glass solids focus light: lights past one are found only by rays that bend through
+    /// it, which is noisier. Otherwise shadows through glass are straight.
+    #[arg(long, default_value_t = false)]
+    pub caustics: bool,
+
     /// Animation duration in seconds (overrides document timeline or animates a preset/still).
     #[arg(long)]
     pub duration: Option<f64>,
@@ -972,6 +977,7 @@ impl Scene3dRenderArgs {
             tonemap: None,
             multi_ggx: false,
             shadow_terminator: 0.0,
+            caustics: false,
             clip: None,
             motion_blur: None,
             motion_steps: None,

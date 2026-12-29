@@ -56,6 +56,7 @@ fn gpu_bvh_matches_cpu_oracle_on_hearts_and_quill() {
             seed: art.seed,
             multi_ggx: false,
             shadow_terminator: 0.0,
+            caustics: false,
         };
         let (cpu_lin, _) = render::render(&art.scene, &art.camera, &set);
         let cpu_rgb =

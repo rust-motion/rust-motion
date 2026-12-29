@@ -86,6 +86,7 @@ fn every_sample_is_in_view_draws_on_the_cpu_and_is_taken_by_the_gpu_backends() {
         seed: 1,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     for file in SAMPLES {
         let asset = load(file);

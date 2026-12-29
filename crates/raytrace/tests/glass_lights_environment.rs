@@ -146,6 +146,7 @@ fn look_to_depth(scene: &Scene, eye: V3, target: V3, spp: u32, depth: u32) -> V3
         seed: 1,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let (pixels, _) = render(scene, &camera(eye, target), &settings);
     let count = pixels.len() as f32;
@@ -758,6 +759,7 @@ fn new_features_do_not_depend_on_thread_count() {
         seed: 9,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let cam = Camera {
         fov: 30.0,
@@ -1325,6 +1327,7 @@ fn assert_backends_agree_at(name: &str, scene: &Scene, cam: &Camera, depth: u32)
         seed: 5,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let grade = Grade {
         exposure: 1.0,
@@ -1502,6 +1505,7 @@ fn metal_rt_renders_at_the_same_time_keep_their_own_cutouts() {
         seed: 3,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let grade = Grade {
         exposure: 1.0,
@@ -1596,6 +1600,7 @@ fn a_reused_metal_rt_session_matches_a_fresh_one() {
         seed: 3,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let grade = Grade {
         exposure: 1.0,
@@ -1659,6 +1664,7 @@ fn gpu_environment_lookups_survive_a_vertical_bounce() {
         seed: 5,
         multi_ggx: false,
         shadow_terminator: 0.0,
+        caustics: false,
     };
     let grade = Grade {
         exposure: 1.0,
@@ -1933,4 +1939,202 @@ fn gpu_backends_match_the_cpu_on_dispersion() {
         &wide_camera(v3(0.0, -2.4, 2.2)),
         6,
     );
+}
+
+/// The mean radiance over a narrow view, with or without caustics.
+fn gaze(scene: &Scene, eye: V3, target: V3, spp: u32, depth: u32, caustics: bool) -> V3 {
+    let settings = Settings {
+        width: 4,
+        height: 4,
+        spp,
+        noise: 0.0,
+        depth,
+        seed: 1,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+        caustics,
+    };
+    let (pixels, _) = render(scene, &camera(eye, target), &settings);
+    let count = pixels.len() as f32;
+    pixels.into_iter().fold(V3::ZERO, |a, b| a + b) * (1.0 / count)
+}
+
+/// A glass ball whose focus lies on the matte floor under it, lit from straight above.
+fn ball_over_floor(panel: bool) -> Scene {
+    let mut b = SceneBuilder::new();
+    let ball = b.mesh(sphere(0.5, 64));
+    b.instance(
+        ball,
+        Affine::srt(1.0, 0.0, 0.0, 0.0, v3(0.0, 0.0, 0.75)),
+        vec![polished()],
+    );
+    let env = if panel {
+        b.light(Light::Area {
+            center: v3(0.0, 0.0, 8.0),
+            half_u: v3(1.0, 0.0, 0.0),
+            half_v: v3(0.0, -1.0, 0.0),
+            radiance: V3::splat(20.0),
+        });
+        sky(0.0)
+    } else {
+        let softbox = Softbox::new(v3(0.0, 0.0, 1.0), 0.12, 0.12, 0.0, V3::splat(20.0));
+        Environment::new(V3::ZERO, V3::ZERO, vec![softbox])
+    };
+    b.finish(floor(0.0, matte(0.5)), env)
+}
+
+#[test]
+fn a_glass_ball_focuses_light_only_with_caustics() {
+    // The camera sees the floor under the ball from the side, past the ball.
+    let (eye, under) = (v3(0.0, -3.0, 1.5), V3::ZERO);
+    let open = (v3(4.0, -3.0, 1.5), v3(4.0, 0.0, 0.0));
+    for panel in [true, false] {
+        for depth in [1, 6] {
+            let scene = ball_over_floor(panel);
+            let seen = |(eye, target), caustics| gaze(&scene, eye, target, 4096, depth, caustics);
+            let straight = seen((eye, under), false);
+            let focused = seen((eye, under), true);
+            assert!(
+                focused.x > 2.0 * straight.x,
+                "panel {panel}, depth {depth}: {focused:?} against {straight:?}"
+            );
+            // Away from the ball there is nothing to focus.
+            if depth == 6 {
+                assert_near(seen(open, true), seen(open, false), 0.03);
+            }
+        }
+    }
+}
+
+#[test]
+fn caustics_change_nothing_where_glass_cannot_focus() {
+    // A level slab between the floor and an even sky: bent or straight, the light is the same.
+    let (mut b, _) = place(cuboid(v3(30.0, 30.0, 0.25)), polished());
+    let card = b.mesh(quad(
+        v3(0.0, 0.0, -1.0),
+        v3(20.0, 0.0, 0.0),
+        v3(0.0, 20.0, 0.0),
+    ));
+    b.instance(card, still(), vec![matte(0.5)]);
+    let env = sky(0.0).with_map(flat_map(V3::splat(1.0)));
+    let scene = b.finish(Ground::none(), env);
+    let seen = |caustics| {
+        gaze(
+            &scene,
+            v3(0.0, -2.5, 2.5),
+            v3(0.0, 0.0, -1.0),
+            4096,
+            6,
+            caustics,
+        )
+    };
+    assert_near(seen(true), seen(false), 0.04);
+}
+
+#[test]
+fn a_thin_pane_is_lit_through_the_same_way_with_caustics() {
+    let pane = Material {
+        thin_walled: true,
+        ..polished()
+    };
+    let (b, _) = place(
+        quad(v3(0.0, 0.0, 1.0), v3(3.0, 0.0, 0.0), v3(0.0, 3.0, 0.0)),
+        pane,
+    );
+    let env = sky(0.0).with_map(flat_map(V3::splat(1.0)));
+    let scene = b.finish(floor(0.0, matte(0.5)), env);
+    let seen = |caustics| gaze(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, 256, 6, caustics);
+    assert_eq!(seen(true), seen(false));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_caustics() {
+    use rust_motion_raytrace::gpu::bvh::{AccelBackend, GpuBvhSession};
+    use rust_motion_raytrace::{develop, Grade, ToneMap};
+
+    // A panel and a softbox, both of which a glass ball focuses on the floor.
+    let mut scene = ball_over_floor(true);
+    scene.env = Environment::new(
+        V3::splat(0.05),
+        V3::splat(0.05),
+        vec![Softbox::new(
+            v3(0.6, 0.2, 1.0).norm(),
+            0.2,
+            0.2,
+            0.0,
+            v3(4.0, 3.0, 2.0),
+        )],
+    );
+    let cam = wide_camera(v3(0.0, -3.0, 2.0));
+    let settings = Settings {
+        width: 40,
+        height: 30,
+        spp: 1536,
+        noise: 0.0,
+        depth: 5,
+        seed: 5,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+        caustics: true,
+    };
+    let grade = Grade {
+        exposure: 1.0,
+        bloom: 0.0,
+        vignette: 0.0,
+        saturation: 1.0,
+        tonemap: ToneMap::Neutral,
+    };
+    let developed = |settings: &Settings| {
+        let (linear, _) = render(&scene, &cam, settings);
+        develop(&linear, settings.width, settings.height, &grade)
+    };
+    let cpu = developed(&settings);
+    // The setting changes the picture, so a backend that ignored it could not match.
+    let straight = developed(&Settings {
+        caustics: false,
+        ..settings
+    });
+    let apart = |a: &[u8], b: &[u8]| {
+        a.iter()
+            .zip(b)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs() / 255.0)
+            .sum::<f64>()
+            / a.len() as f64
+    };
+    println!(
+        "caustics against straight shadows: {:.4}",
+        apart(&cpu, &straight)
+    );
+    let check = |backend: &str, gpu: &[u8]| {
+        let count = cpu.len() as f64;
+        let bias = cpu
+            .iter()
+            .zip(gpu)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)) / 255.0)
+            .sum::<f64>()
+            / count;
+        let error = apart(&cpu, gpu);
+        println!("caustics on {backend}: mean error {error:.4}, bias {bias:.4}");
+        assert!(error < 0.025, "{backend}: mean error {error}");
+        assert!(bias.abs() < 0.006, "{backend}: bias {bias}");
+        assert!(apart(&straight, gpu) > 2.0 * error, "{backend} ignores it");
+    };
+    let made = GpuBvhSession::new(AccelBackend::GpuBvh);
+    let what = "caustics on gpu-bvh";
+    if let Some(session) = session_or_skip(what, made) {
+        if let Some(image) = gpu_bvh_render(what, &session, &scene, &cam, &settings, &grade) {
+            check("gpu-bvh", &image.rgb);
+        }
+    }
+    #[cfg(all(target_os = "macos", feature = "metal-rt"))]
+    if let Some(session) = session_or_skip(
+        "caustics on metal-rt",
+        rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new(),
+    ) {
+        let image = session
+            .try_render_scene(&scene, &cam, &settings, &grade, false)
+            .expect("metal-rt renders");
+        check("metal-rt", &image.rgb);
+    }
 }

@@ -816,3 +816,40 @@ fn a_shutter_closes_where_a_clip_starts_over() {
         assert!(left + 1 >= sharp_left, "{blurred:?} against {sharp:?}");
     }
 }
+
+#[test]
+fn caustics_are_a_choice_of_the_path_tracer() {
+    let dir = tempfile::tempdir().unwrap();
+    // The square as a glass solid, so that shadow rays to the softboxes cross it.
+    let glass = square_gltf(false).replace(
+        r#""metallicFactor": 0.0}}]"#,
+        r#""metallicFactor": 0.0}, "extensions": {
+              "KHR_materials_transmission": {"transmissionFactor": 1.0},
+              "KHR_materials_volume": {"thicknessFactor": 0.5}}}]"#,
+    );
+    assert!(glass.contains("KHR_materials_volume"));
+    let picture = |extra: &[&str]| {
+        let mut args = vec![
+            "--width", "64", "--height", "48", "--spp", "16", "-o", "out.png",
+        ];
+        args.extend_from_slice(extra);
+        let output = render_model(dir.path(), &glass, &args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        image::open(dir.path().join("out.png")).unwrap().to_rgb8()
+    };
+    assert_ne!(picture(&[]), picture(&["--caustics"]));
+
+    // The SDF presets have an integrator of their own.
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-motion"))
+        .args(["scene3d", "render", "--preset", "jelly", "--caustics"])
+        .args(["-o", "jelly.png"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--caustics"),
+        "{}",
+        stderr(&output)
+    );
+}

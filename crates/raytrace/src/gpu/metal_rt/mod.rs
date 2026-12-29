@@ -469,6 +469,7 @@ impl MetalRtSession {
         let mut tables = cache.tables;
         tables.scene[2] = u32::from(scene.has_transmission());
         tables.scene[3] = scene.coverage_bits();
+        let tables = tables.under(set, scene);
         let mut params = RtParams {
             size: [width, height, 0, spp],
             cfg: [
