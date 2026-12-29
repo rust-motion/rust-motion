@@ -130,6 +130,12 @@ material with a `transmissionTexture` stays opaque, and a file that requires
 on the software adapter (WARP), which cannot compile glass, environment maps or cutouts; use
 `--backend cpu` there.
 
+`WGPU_BACKEND` chooses the graphics API of the GPU path tracers, as it does for the rasterizer
+(for example `vulkan` or `dx12`). DirectX 12 compiles the `gpu-bvh` shader with FXC, which can
+take minutes for a scene that uses several of these features. `WGPU_DX12_COMPILER=dxc` compiles
+it with DXC, which is many times faster, where `dxcompiler.dll` and `dxil.dll` can be loaded;
+FXC is used where they cannot.
+
 `--env-map` takes an equirectangular image for `hearts`, `quill`, version 2 CPU documents and
 glTF models, up to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG
 or JPEG is decoded from sRGB. +Z is up, the top row is the zenith and the middle column looks

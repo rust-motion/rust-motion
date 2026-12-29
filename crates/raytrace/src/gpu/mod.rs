@@ -32,6 +32,18 @@ use toys::scene::{
     gloss, paint, Finish, Lens, Obj, Paint, Pattern, Scene as ToyScene, Softbox, Studio,
 };
 
+/// A wgpu instance for the path tracers. As in the rasterizer, `WGPU_BACKEND` chooses the
+/// graphics API, and only the primary ones are looked at without it.
+fn instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::util::backend_bits_from_env().unwrap_or(wgpu::Backends::PRIMARY),
+        // DirectX 12 compiles with FXC, which can take minutes on the whole of the BVH
+        // shader. `WGPU_DX12_COMPILER=dxc` asks for DXC, where its libraries can be loaded.
+        dx12_shader_compiler: wgpu::util::dx12_shader_compiler_from_env().unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
 /// Which GPU artwork preset to trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuPreset {
