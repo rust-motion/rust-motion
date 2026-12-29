@@ -311,6 +311,17 @@ struct RawMaterialExtensions {
     ior: Option<RawIor>,
     #[serde(default, rename = "KHR_materials_volume")]
     volume: Option<RawVolume>,
+    #[serde(default, rename = "KHR_materials_emissive_strength")]
+    emissive_strength: Option<RawEmissiveStrength>,
+    /// The extension has no properties; its presence is what counts.
+    #[serde(default, rename = "KHR_materials_unlit")]
+    unlit: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawEmissiveStrength {
+    #[serde(default, rename = "emissiveStrength")]
+    strength: Option<f32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -379,8 +390,10 @@ fn glass_of(ext: &RawMaterialExtensions) -> Glass {
 
 /// Extensions a document may list in `extensionsRequired`.
 const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "KHR_materials_emissive_strength",
     "KHR_materials_ior",
     "KHR_materials_transmission",
+    "KHR_materials_unlit",
     "KHR_materials_volume",
 ];
 
@@ -1362,8 +1375,21 @@ fn build_material(
         .unwrap_or(1.0)
         .clamp(0.0, 1.0);
     let roughness = roughness_factor.max(0.02);
+    // An unlit material shows its base colour and ignores everything about lighting.
+    let unlit = rm.extensions.unlit.is_some();
     let ef = rm.emissive_factor.unwrap_or([0.0, 0.0, 0.0]);
-    let emissive = v3(ef[0], ef[1], ef[2]);
+    let strength = rm
+        .extensions
+        .emissive_strength
+        .as_ref()
+        .and_then(|e| e.strength)
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(1.0);
+    let emissive = if unlit {
+        V3::ZERO
+    } else {
+        v3(ef[0], ef[1], ef[2]) * strength
+    };
     let name = rm.name.clone().unwrap_or_else(|| format!("material_{idx}"));
 
     let bc_tex = pbr
@@ -1376,7 +1402,11 @@ fn build_material(
     let occ_strength = rm.occlusion_texture.as_ref().map_or(1.0, |t| t.strength);
     let nrm_tex = rm.normal_texture.as_ref().map(|t| t.index);
     let nrm_scale = rm.normal_texture.as_ref().map_or(1.0, |t| t.scale);
-    let em_tex = rm.emissive_texture.as_ref().map(|t| t.index);
+    let em_tex = rm
+        .emissive_texture
+        .as_ref()
+        .filter(|_| !unlit)
+        .map(|t| t.index);
     let alpha_mode = match rm.alpha_mode.as_deref() {
         Some("MASK") => AlphaMode::Mask {
             cutoff: rm.alpha_cutoff.unwrap_or(0.5).clamp(0.0, 1.0),
@@ -1451,8 +1481,12 @@ fn build_material(
         }
         None => em_factor,
     };
-    let glass = glass_of(&rm.extensions);
-    let n_normal = nrm_tex.map(|ti| {
+    let glass = if unlit {
+        glass_of(&RawMaterialExtensions::default())
+    } else {
+        glass_of(&rm.extensions)
+    };
+    let n_normal = nrm_tex.filter(|_| !unlit).map(|ti| {
         graph.push(MaterialNode::NormalMap {
             texture: ti,
             strength: nrm_scale,
@@ -1489,6 +1523,7 @@ fn build_material(
         ior: glass.ior,
         absorption: glass.absorption,
         thin_walled: glass.thin_walled,
+        unlit,
         glow: 0.0,
         grain: 0.0,
         sheen: 0.0,

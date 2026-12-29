@@ -9,11 +9,12 @@
 
 use base64::Engine as _;
 use image::ImageEncoder as _;
-use rust_motion_raytrace::{apply_skinning, load_gltf_json, v3, AlphaMode, SkinVertex};
+use rust_motion_raytrace::{
+    apply_skinning, load_gltf_json, render, v3, AlphaMode, Settings, SkinVertex, V3,
+};
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::{
-    develop, render, MaterialGraph, MaterialNode, MeshData, SceneBuilder, Settings, Softbox,
-    ToneMap,
+    develop, MaterialGraph, MaterialNode, MeshData, SceneBuilder, Softbox, ToneMap,
 };
 
 fn encode_png_rgba8(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
@@ -726,13 +727,60 @@ fn metallic_and_roughness_factors_scale_their_texture() {
     assert_eq!(lowered.metallic_roughness_tex, Some(0));
 }
 
+/// Renders the asset's default view on the CPU and on every GPU backend that starts, and
+/// compares the pictures, which it returns.
+#[cfg(feature = "gpu")]
+fn assert_gpu_matches_cpu(json: &str, max_mae: f64) -> Vec<Vec<u8>> {
+    use rust_motion_raytrace::{TraceBackend, Tracer};
+
+    let asset = load_gltf_json(json).expect("loads");
+    let art = rust_motion_raytrace::Artwork {
+        scene: asset.build_scene(None, 0.0).expect("scene builds"),
+        camera: asset.default_camera(),
+        grade: rust_motion_raytrace::Grade {
+            exposure: 1.0,
+            bloom: 0.0,
+            vignette: 0.0,
+            saturation: 1.0,
+            tonemap: ToneMap::Standard,
+        },
+        width: 48,
+        height: 48,
+        seed: 7,
+    };
+    let settings = Settings {
+        width: 48,
+        height: 48,
+        spp: 128,
+        noise: 0.0,
+        depth: 4,
+        seed: 7,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let cpu = Tracer::new(TraceBackend::Cpu)
+        .expect("cpu")
+        .render(&art, &settings, false)
+        .expect("renders");
+    let mut pictures = vec![cpu];
+    for backend in [TraceBackend::GpuBvh, TraceBackend::MetalRt] {
+        let Ok(mut tracer) = Tracer::new(backend) else {
+            continue;
+        };
+        let gpu = tracer.render(&art, &settings, false).expect("renders");
+        let (mae, _) = mae_and_psnr(&pictures[0], &gpu);
+        eprintln!("{backend:?} vs CPU: MAE={mae:.4}");
+        assert!(mae < max_mae, "{backend:?} diverged: MAE={mae:.4}");
+        pictures.push(gpu);
+    }
+    pictures
+}
+
 /// The factors must reach the shaders: a texture that says "rough metal" under factors that say
 /// "smooth dielectric" renders nothing like the texture alone.
 #[cfg(feature = "gpu")]
 #[test]
 fn gpu_backends_apply_metallic_roughness_factors() {
-    use rust_motion_raytrace::{TraceBackend, Tracer};
-
     let json = textured_square(
         &format!(
             r#"{}, "materials": [{{"pbrMetallicRoughness": {{
@@ -745,44 +793,110 @@ fn gpu_backends_apply_metallic_roughness_factors() {
         ),
         "",
     );
+    assert_gpu_matches_cpu(&json, 0.012);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_draw_unlit_and_strongly_emissive_materials() {
+    let unlit = textured_square(
+        &format!(
+            r#"{}, "materials": [{{
+                 "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}},
+                 "extensions": {{"KHR_materials_unlit": {{}}}}
+               }}]"#,
+            one_texel([255, 188, 0, 255])
+        ),
+        "",
+    );
+    // The colour of an unlit surface does not depend on light or chance, so every backend
+    // develops exactly it.
+    for picture in assert_gpu_matches_cpu(&unlit, 0.012) {
+        let centre = &picture[(24 * 48 + 24) * 3..][..3];
+        for (got, want) in centre.iter().zip([255_u8, 188, 0]) {
+            assert!(got.abs_diff(want) <= 1, "{centre:?}");
+        }
+    }
+    let emissive = textured_square(
+        r#""materials": [{
+            "pbrMetallicRoughness": {"baseColorFactor": [0.0, 0.0, 0.0, 1.0]},
+            "emissiveFactor": [1.0, 0.5, 0.25],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 0.75}}
+          }]"#,
+        "",
+    );
+    assert_gpu_matches_cpu(&emissive, 0.012);
+}
+
+#[test]
+fn emissive_strength_multiplies_the_emission_and_may_exceed_one() {
+    let json = textured_square(
+        r#""materials": [{
+            "emissiveFactor": [1.0, 0.5, 0.25],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 6.0}}
+          }]"#,
+        r#""extensionsRequired": ["KHR_materials_emissive_strength"],"#,
+    );
+    let emission = hit_square(&json).emission;
+    assert!(approx(emission.x, 6.0, 1e-5), "{emission:?}");
+    assert!(approx(emission.y, 3.0, 1e-5), "{emission:?}");
+    assert!(approx(emission.z, 1.5, 1e-5), "{emission:?}");
+}
+
+#[test]
+fn an_unlit_material_shows_its_base_colour_and_nothing_else() {
+    // Unlit shows base colour times texture, whatever the PBR fields and the lights say.
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{
+                 "emissiveFactor": [1.0, 1.0, 1.0],
+                 "pbrMetallicRoughness": {{
+                   "baseColorFactor": [0.5, 1.0, 1.0, 1.0],
+                   "baseColorTexture": {{"index": 0}},
+                   "metallicFactor": 1.0
+                 }},
+                 "extensions": {{
+                   "KHR_materials_unlit": {{}},
+                   "KHR_materials_emissive_strength": {{"emissiveStrength": 9.0}}
+                 }}
+               }}]"#,
+            one_texel([255, 188, 0, 255])
+        ),
+        r#""extensionsRequired": ["KHR_materials_unlit"],"#,
+    );
+    let hit = hit_square(&json);
+    assert!(hit.material.unlit);
+    assert!(approx(hit.material.base.x, 0.5, 1e-5), "{:?}", hit.material);
+    assert!(
+        approx(hit.material.base.y, 0.5029, 2e-3),
+        "{:?}",
+        hit.material
+    );
+    assert!(approx(hit.material.base.z, 0.0, 1e-5), "{:?}", hit.material);
+    assert_eq!(hit.emission, V3::ZERO);
+
+    // Rendered, the picture is the colour itself: not the lit, rough metal it would be.
     let asset = load_gltf_json(&json).expect("loads");
     let scene = asset.build_scene(None, 0.0).expect("scene builds");
-    let cam = asset.default_camera();
     let settings = Settings {
-        width: 48,
-        height: 48,
-        spp: 128,
+        width: 1,
+        height: 1,
+        spp: 16,
         noise: 0.0,
-        depth: 4,
-        seed: 7,
+        depth: 3,
+        seed: 3,
         multi_ggx: false,
         shadow_terminator: 0.0,
     };
-    let art = rust_motion_raytrace::Artwork {
-        scene,
-        camera: cam,
-        grade: rust_motion_raytrace::Grade {
-            exposure: 1.0,
-            bloom: 0.0,
-            vignette: 0.0,
-            saturation: 1.0,
-            tonemap: ToneMap::Standard,
-        },
-        width: 48,
-        height: 48,
-        seed: 7,
+    let camera = rust_motion_raytrace::Camera {
+        eye: v3(0.0, -3.0, 0.0),
+        target: V3::ZERO,
+        up: v3(0.0, 0.0, 1.0),
+        fov: 10.0,
+        aperture: 0.0,
+        focus: 3.0,
     };
-    let cpu = Tracer::new(TraceBackend::Cpu)
-        .expect("cpu")
-        .render(&art, &settings, false)
-        .expect("renders");
-    for backend in [TraceBackend::GpuBvh, TraceBackend::MetalRt] {
-        let Ok(mut tracer) = Tracer::new(backend) else {
-            continue;
-        };
-        let gpu = tracer.render(&art, &settings, false).expect("renders");
-        let (mae, _) = mae_and_psnr(&cpu, &gpu);
-        eprintln!("factor scene {backend:?} vs CPU: MAE={mae:.4}");
-        assert!(mae < 0.012, "{backend:?} diverged: MAE={mae:.4}");
-    }
+    let (linear, _) = render(&scene, &camera, &settings);
+    assert!(approx(linear[0].x, 0.5, 1e-3), "{:?}", linear[0]);
+    assert!(approx(linear[0].y, 0.5029, 3e-3), "{:?}", linear[0]);
 }
