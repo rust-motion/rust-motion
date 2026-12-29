@@ -10,7 +10,7 @@
 use base64::Engine as _;
 use image::ImageEncoder as _;
 use rust_motion_raytrace::{
-    apply_skinning, load_gltf_json, render, v3, AlphaMode, Settings, SkinVertex, V3,
+    apply_skinning, load_gltf_json, render, v3, AlphaMode, Falloff, Light, Settings, SkinVertex, V3,
 };
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::{
@@ -534,6 +534,11 @@ fn custom_non_lowerable_material_graph_is_rejected_on_gpu() {
 /// A square in the XY plane of glTF space (facing +Z there, toward the camera side in scene
 /// space), with texture coordinates, using one material.
 fn textured_square(materials: &str, extra: &str) -> String {
+    textured_square_with_nodes(materials, extra, r#"[{"mesh": 0}]"#)
+}
+
+/// [`textured_square`] with its own nodes, of which node 0 is in the scene.
+fn textured_square_with_nodes(materials: &str, extra: &str, nodes: &str) -> String {
     let mut bin = Vec::new();
     for f in [
         -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
@@ -553,7 +558,7 @@ fn textured_square(materials: &str, extra: &str) -> String {
           {extra}
           "scene": 0,
           "scenes": [{{"nodes": [0]}}],
-          "nodes": [{{"mesh": 0}}],
+          "nodes": {nodes},
           {materials},
           "meshes": [{{"primitives": [{{
             "attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "indices": 2, "material": 0
@@ -1102,4 +1107,168 @@ fn gpu_backends_apply_texture_transforms() {
         "",
     );
     assert_gpu_matches_cpu(&json, 0.012);
+}
+
+/// A file with only nodes, carrying the lights of `KHR_lights_punctual`.
+fn lit_nodes(lights: &str, nodes: &str) -> String {
+    format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          "extensionsUsed": ["KHR_lights_punctual"],
+          "extensionsRequired": ["KHR_lights_punctual"],
+          "extensions": {{"KHR_lights_punctual": {{"lights": {lights}}}}},
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": {nodes}
+        }}"#
+    )
+}
+
+fn lights_of(json: &str) -> Vec<Light> {
+    load_gltf_json(json)
+        .expect("glTF loads")
+        .build_scene(None, 0.0)
+        .expect("scene builds")
+        .lights
+}
+
+fn close(a: V3, b: [f32; 3]) -> bool {
+    approx(a.x, b[0], 1e-5) && approx(a.y, b[1], 1e-5) && approx(a.z, b[2], 1e-5)
+}
+
+/// Units: candela and lux divided by 683, the photometric constant that Blender's exporter and
+/// importer use.
+#[test]
+fn punctual_lights_take_their_place_from_their_node() {
+    // The root is turned -90 degrees about x, so local -z points down (glTF -y).
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let json = lit_nodes(
+        r#"[
+          {"type": "directional", "intensity": 683.0, "color": [1.0, 0.5, 0.25]},
+          {"type": "point", "intensity": 1366.0, "range": 7.0},
+          {"type": "spot", "intensity": 683.0,
+           "spot": {"innerConeAngle": 0.2, "outerConeAngle": 0.5}},
+          {"type": "spot", "intensity": 683.0, "spot": {}}
+        ]"#,
+        &format!(
+            r#"[
+              {{"children": [1, 2, 3, 4]}},
+              {{"rotation": [-{s}, 0.0, 0.0, {s}], "extensions": {{"KHR_lights_punctual": {{"light": 0}}}}}},
+              {{"translation": [1.0, 2.0, 3.0], "extensions": {{"KHR_lights_punctual": {{"light": 1}}}}}},
+              {{"translation": [0.0, 4.0, 0.0], "rotation": [-{s}, 0.0, 0.0, {s}],
+                "scale": [2.0, 2.0, 2.0], "extensions": {{"KHR_lights_punctual": {{"light": 2}}}}}},
+              {{"extensions": {{"KHR_lights_punctual": {{"light": 3}}}}}}
+            ]"#
+        ),
+    );
+    let lights = lights_of(&json);
+    assert_eq!(lights.len(), 4);
+    let mut checked = 0;
+    for light in lights {
+        match light {
+            Light::Directional {
+                toward,
+                irradiance,
+                angle,
+            } => {
+                // Light travels down (-z in scene space), so it is toward +z.
+                assert!(close(toward, [0.0, 0.0, 1.0]), "{toward:?}");
+                assert!(close(irradiance, [1.0, 0.5, 0.25]), "{irradiance:?}");
+                assert_eq!(angle, 0.0);
+                checked += 1;
+            }
+            Light::Point {
+                position,
+                intensity,
+                radius,
+                falloff,
+            } => {
+                // glTF (1, 2, 3) is (1, -3, 2) in the scene.
+                assert!(close(position, [1.0, -3.0, 2.0]), "{position:?}");
+                assert!(close(intensity, [2.0; 3]), "{intensity:?}");
+                assert_eq!(radius, 0.0);
+                assert_eq!(falloff, Falloff::InverseSquare { range: Some(7.0) });
+                checked += 1;
+            }
+            Light::Spot {
+                position,
+                direction,
+                cos_inner,
+                cos_outer,
+                falloff,
+                ..
+            } => {
+                assert_eq!(falloff, Falloff::InverseSquare { range: None });
+                if approx(cos_outer, 0.5_f32.cos(), 1e-5) {
+                    assert!(approx(cos_inner, 0.2_f32.cos(), 1e-5));
+                    // Neither the scale nor the parent turns the cone anywhere else.
+                    assert!(close(position, [0.0, 0.0, 4.0]), "{position:?}");
+                    assert!(close(direction, [0.0, 0.0, -1.0]), "{direction:?}");
+                } else {
+                    // The defaults: a hard inner angle of 0 and 45 degrees outside.
+                    assert!(approx(cos_inner, 1.0, 1e-6));
+                    assert!(approx(cos_outer, std::f32::consts::FRAC_PI_4.cos(), 1e-5));
+                    // Unturned, -z in glTF is +y in the scene.
+                    assert!(close(direction, [0.0, 1.0, 0.0]), "{direction:?}");
+                }
+                checked += 1;
+            }
+            Light::Area { .. } => panic!("glTF has no area lights"),
+        }
+    }
+    assert_eq!(checked, 4);
+}
+
+#[test]
+fn only_lights_of_reachable_nodes_are_lit() {
+    let json = lit_nodes(
+        r#"[{"type": "point"}]"#,
+        r#"[{}, {"extensions": {"KHR_lights_punctual": {"light": 0}}}]"#,
+    );
+    assert!(lights_of(&json).is_empty());
+}
+
+#[test]
+fn malformed_punctual_lights_are_refused() {
+    let node = r#"[{"extensions": {"KHR_lights_punctual": {"light": 0}}}]"#;
+    for (lights, message) in [
+        (r#"[]"#, "missing light"),
+        (r#"[{"type": "laser"}]"#, "type"),
+        (r#"[{"type": "spot"}]"#, "spot"),
+        (
+            r#"[{"type": "spot", "spot": {"innerConeAngle": 0.6, "outerConeAngle": 0.5}}]"#,
+            "cone",
+        ),
+        (r#"[{"type": "point", "range": 0.0}]"#, "range"),
+        (r#"[{"type": "point", "intensity": -1.0}]"#, "intensity"),
+    ] {
+        let error = load_gltf_json(&lit_nodes(lights, node)).expect_err(lights);
+        assert!(error.to_string().contains(message), "{lights}: {error}");
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_light_the_scene_with_punctual_lights() {
+    // A spot above the square's face, pointing at it, and a warm point light beside it.
+    let json = textured_square_with_nodes(
+        r#""materials": [{"pbrMetallicRoughness": {"metallicFactor": 0.0}}]"#,
+        r#""extensions": {"KHR_lights_punctual": {"lights": [
+             {"type": "spot", "intensity": 2000.0,
+              "spot": {"innerConeAngle": 0.3, "outerConeAngle": 0.6}},
+             {"type": "point", "intensity": 700.0, "color": [1.0, 0.4, 0.1], "range": 4.0}
+           ]}},"#,
+        r#"[{"mesh": 0, "children": [1, 2]},
+            {"translation": [0.3, 0.2, 1.5], "extensions": {"KHR_lights_punctual": {"light": 0}}},
+            {"translation": [-1.2, 0.0, 0.5], "extensions": {"KHR_lights_punctual": {"light": 1}}}]"#,
+    );
+    let pictures = assert_gpu_matches_cpu(&json, 0.012);
+    // The lights are there: without them the picture is darker.
+    let dark = textured_square(
+        r#""materials": [{"pbrMetallicRoughness": {"metallicFactor": 0.0}}]"#,
+        "",
+    );
+    let unlit_mean = |rgb: &[u8]| rgb.iter().map(|&v| f64::from(v)).sum::<f64>() / rgb.len() as f64;
+    let without = assert_gpu_matches_cpu(&dark, 0.012);
+    assert!(unlit_mean(&pictures[0]) > unlit_mean(&without[0]) + 3.0);
 }

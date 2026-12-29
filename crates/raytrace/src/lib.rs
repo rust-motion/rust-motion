@@ -65,7 +65,8 @@ pub use eval::{
     EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose, NodeTransform,
 };
 pub use gltf::{
-    load_glb, load_gltf_json, GltfAsset, GltfError, GltfMaterial, GltfMesh, GltfNode, GltfPrimitive,
+    load_glb, load_gltf_json, GltfAsset, GltfError, GltfLight, GltfLightKind, GltfMaterial,
+    GltfMesh, GltfNode, GltfPrimitive,
 };
 pub use inspect::{analyze_rgb, FrameReport, InspectWarning};
 pub use lights::{Falloff, Light};

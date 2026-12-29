@@ -9,6 +9,7 @@ use crate::anim_clip::{
     validate_keyframe_times, AnimationClip, ClipSample, Interpolation, KeyframeCurve,
     MorphWeightCurve, Quat, QuatCurve, TargetId, TransformTrack, TrsPose,
 };
+use crate::lights::{Falloff, Light};
 use crate::material_graph::{
     AlphaCutout, AlphaMode, ColorChannel, MaterialGraph, MaterialNode, TextureImage, UvTransform,
     WrapMode,
@@ -41,6 +42,11 @@ const MAX_EVALUATED_VERTICES: usize = 4_000_000;
 const MAX_EVALUATED_TRIANGLES: usize = 8_000_000;
 const MAX_EVALUATED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_NODES: usize = 16_384;
+/// Every surface point samples every light, so a scene cannot have very many.
+const MAX_LIGHTS: usize = 256;
+/// The luminous efficacy that turns the file's candela and lux into the tracer's intensities,
+/// as Blender's glTF importer does.
+const LUMENS_PER_WATT: f32 = 683.0;
 const MAX_PRIMITIVES: usize = 4_096;
 const MAX_TRIANGLES: usize = 4_000_000;
 const MAX_TEXTURE_DIM: u32 = 4096;
@@ -95,6 +101,8 @@ pub enum GltfError {
     InvalidReference(String),
     #[error("scene node hierarchy contains a cycle")]
     CycleDetected,
+    #[error("invalid light {index}: {reason}")]
+    InvalidLight { index: usize, reason: &'static str },
 }
 
 /// One imported PBR material with both a typed [`MaterialGraph`] and a flat [`Material`].
@@ -144,6 +152,32 @@ pub struct GltfNode {
     pub local_rest: TrsPose,
     pub mesh: Option<usize>,
     pub skin: Option<usize>,
+    /// The `KHR_lights_punctual` light at this node, an index into [`GltfAsset::lights`].
+    pub light: Option<usize>,
+}
+
+/// A light of `KHR_lights_punctual`, in the file's photometric units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GltfLight {
+    pub kind: GltfLightKind,
+    /// Linear colour.
+    pub color: V3,
+    /// Lux for a directional light, candela for a point or spot light.
+    pub intensity: f32,
+    /// How far a point or spot light reaches; without it, without end.
+    pub range: Option<f32>,
+}
+
+/// Where a [`GltfLight`] shines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GltfLightKind {
+    Directional,
+    Point,
+    /// A cone with these half angles in radians.
+    Spot {
+        inner: f32,
+        outer: f32,
+    },
 }
 
 /// A fully parsed, self-contained glTF 2.0 / GLB asset.
@@ -163,6 +197,7 @@ pub struct GltfAsset {
     /// Inverse bind matrices matching `skin_joint_nodes`.
     pub skin_inverse_binds: Vec<Vec<[f32; 16]>>,
     pub animations: Vec<AnimationClip>,
+    pub lights: Vec<GltfLight>,
 }
 
 // --- Raw serde glTF 2.0 schema subset ---
@@ -173,6 +208,8 @@ struct RawGltf {
     asset: Option<RawAsset>,
     #[serde(default, rename = "extensionsRequired")]
     extensions_required: Vec<String>,
+    #[serde(default)]
+    extensions: RawLightsExtensions,
     #[serde(default)]
     scene: Option<usize>,
     #[serde(default)]
@@ -231,6 +268,8 @@ struct RawNode {
     rotation: Option<[f32; 4]>,
     #[serde(default)]
     scale: Option<[f32; 3]>,
+    #[serde(default)]
+    extensions: RawNodeExtensions,
 }
 
 #[derive(Deserialize, Default)]
@@ -255,6 +294,122 @@ struct RawPrimitive {
     mode: Option<u32>,
     #[serde(default)]
     targets: Vec<BTreeMap<String, usize>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawLightsExtensions {
+    #[serde(default, rename = "KHR_lights_punctual")]
+    punctual: Option<RawLights>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawLights {
+    #[serde(default)]
+    lights: Vec<RawLight>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawLight {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    color: Option<[f32; 3]>,
+    #[serde(default)]
+    intensity: Option<f32>,
+    #[serde(default)]
+    range: Option<f32>,
+    #[serde(default)]
+    spot: Option<RawSpot>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawSpot {
+    #[serde(default, rename = "innerConeAngle")]
+    inner: Option<f32>,
+    #[serde(default, rename = "outerConeAngle")]
+    outer: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawNodeExtensions {
+    #[serde(default, rename = "KHR_lights_punctual")]
+    punctual: Option<RawNodeLight>,
+}
+
+#[derive(Deserialize)]
+struct RawNodeLight {
+    light: usize,
+}
+
+fn light_of(index: usize, raw: &RawLight) -> Result<GltfLight, GltfError> {
+    let invalid = |reason| GltfError::InvalidLight { index, reason };
+    let color = raw.color.unwrap_or([1.0; 3]);
+    if !color.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return Err(invalid("color must not be negative"));
+    }
+    let intensity = raw.intensity.unwrap_or(1.0);
+    if !(intensity.is_finite() && intensity >= 0.0) {
+        return Err(invalid("intensity must not be negative"));
+    }
+    if raw.range.is_some_and(|r| !(r.is_finite() && r > 0.0)) {
+        return Err(invalid("range must be greater than zero"));
+    }
+    let kind = match raw.kind.as_str() {
+        "directional" => GltfLightKind::Directional,
+        "point" => GltfLightKind::Point,
+        "spot" => {
+            let spot = raw
+                .spot
+                .as_ref()
+                .ok_or_else(|| invalid("a spot light needs a spot object"))?;
+            let inner = spot.inner.unwrap_or(0.0);
+            let outer = spot.outer.unwrap_or(std::f32::consts::FRAC_PI_4);
+            if !(inner >= 0.0 && inner < outer && outer <= std::f32::consts::FRAC_PI_2) {
+                return Err(invalid("the cone needs 0 <= inner < outer <= pi/2"));
+            }
+            GltfLightKind::Spot { inner, outer }
+        }
+        _ => return Err(invalid("the type is not directional, point or spot")),
+    };
+    Ok(GltfLight {
+        kind,
+        color: v3(color[0], color[1], color[2]),
+        intensity,
+        range: raw.range,
+    })
+}
+
+/// The tracer's form of a light at a node with the world matrix `world`: it shines along the
+/// node's -z, whatever the node's scale.
+fn placed_light(light: &GltfLight, world: &[f32; 16]) -> Option<Light> {
+    let position = y_up_to_z_up(v3(world[12], world[13], world[14]));
+    let forward = y_up_to_z_up(v3(-world[8], -world[9], -world[10]));
+    let length = forward.len();
+    let direction = (length > 1e-12).then(|| forward * (1.0 / length));
+    let intensity = light.color * (light.intensity / LUMENS_PER_WATT);
+    let falloff = Falloff::InverseSquare { range: light.range };
+    Some(match light.kind {
+        GltfLightKind::Directional => Light::Directional {
+            toward: -direction?,
+            irradiance: intensity,
+            angle: 0.0,
+        },
+        GltfLightKind::Point => Light::Point {
+            position,
+            intensity,
+            radius: 0.0,
+            falloff,
+        },
+        GltfLightKind::Spot { inner, outer } => Light::Spot {
+            position,
+            direction: direction?,
+            intensity,
+            radius: 0.0,
+            falloff,
+            cos_inner: libm::cosf(inner),
+            cos_outer: libm::cosf(outer),
+        },
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -435,6 +590,7 @@ fn glass_of(ext: &RawMaterialExtensions) -> Glass {
 
 /// Extensions a document may list in `extensionsRequired`.
 const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "KHR_lights_punctual",
     "KHR_materials_emissive_strength",
     "KHR_materials_ior",
     "KHR_materials_transmission",
@@ -926,9 +1082,31 @@ fn parse_raw_gltf(
             local_rest,
             mesh: rn.mesh,
             skin: rn.skin,
+            light: rn.extensions.punctual.as_ref().map(|p| p.light),
         });
     }
     let topo_order = validate_and_toposort_nodes(&mut nodes)?;
+
+    let raw_lights = raw
+        .extensions
+        .punctual
+        .as_ref()
+        .map_or(&[][..], |p| &p.lights);
+    if raw_lights.len() > MAX_NODES {
+        return Err(GltfError::LimitExceeded("light count exceeds limit"));
+    }
+    let lights = raw_lights
+        .iter()
+        .enumerate()
+        .map(|(index, light)| light_of(index, light))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(light) = node.light.filter(|&l| l >= lights.len()) {
+            return Err(GltfError::InvalidReference(format!(
+                "node {idx} references missing light {light}"
+            )));
+        }
+    }
 
     let roots = if let Some(scene_idx) = raw.scene {
         raw.scenes
@@ -1405,6 +1583,7 @@ fn parse_raw_gltf(
         skin_joint_nodes,
         skin_inverse_binds,
         animations,
+        lights,
     })
 }
 
@@ -1845,8 +2024,17 @@ impl GltfAsset {
         let mut eval_bytes = 0usize;
         let mut min_z = f32::MAX;
 
+        let mut lit = 0usize;
         for ni in self.reachable_nodes() {
             let node = &self.nodes[ni];
+            let light = node.light.and_then(|l| self.lights.get(l));
+            if let Some(light) = light.and_then(|l| placed_light(l, &globals[ni])) {
+                lit += 1;
+                if lit > MAX_LIGHTS {
+                    return Err(GltfError::LimitExceeded("light count exceeds limit"));
+                }
+                builder.light(light);
+            }
             let Some(mi) = node.mesh else { continue };
             let mesh = self.meshes.get(mi).ok_or_else(|| {
                 GltfError::InvalidReference(format!("node {ni} references missing mesh {mi}"))
