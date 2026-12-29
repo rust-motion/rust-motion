@@ -3758,6 +3758,7 @@ dependencies = [
  "naga",
  "pollster",
  "rayon",
+ "rust-motion-rasterizer",
  "rust-motion-typeface",
  "serde",
  "serde_json",

@@ -36,6 +36,8 @@ pub mod post;
 pub mod render;
 pub mod rig;
 pub mod scene;
+#[cfg(feature = "scene-document")]
+pub mod scene_document;
 pub mod timeline;
 pub mod volume;
 
