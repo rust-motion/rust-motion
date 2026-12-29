@@ -11,6 +11,7 @@
 //! - transform-only change -> update instance buffers and TLAS only (BLAS stays resident)
 //! - geometry change -> rebuild affected BLAS and TLAS
 
+use crate::material_graph::MaterialGraph;
 use crate::math::V3;
 use crate::scene::{Material, Scene};
 use std::ops::{BitOr, BitOrAssign};
@@ -114,6 +115,43 @@ fn fnv_material(hash: &mut u64, m: &Material) {
     fnv_u64(hash, u64::from(m.thin_walled) | (u64::from(m.unlit) << 1));
 }
 
+/// The parts of a material graph that reach the backends: the cutout and what the graph lowers
+/// to. A graph that does not lower is only traced by the CPU, which keeps no cache.
+fn fnv_graph(hash: &mut u64, graph: &MaterialGraph) {
+    if let Some(cutout) = graph.cutout {
+        fnv_f32(hash, cutout.cutoff);
+        fnv_f32(hash, cutout.factor);
+        fnv_u64(hash, cutout.texture.map_or(0, |t| t as u64 + 1));
+    }
+    let Some(lowered) = graph.lower_principled() else {
+        fnv_u64(hash, 0);
+        return;
+    };
+    fnv_v3(hash, lowered.base_color);
+    fnv_v3(hash, lowered.emission);
+    for value in [
+        lowered.roughness,
+        lowered.metallic,
+        lowered.f0,
+        lowered.transmission,
+        lowered.ior,
+        lowered.normal_scale,
+        lowered.sheen,
+        lowered.sss,
+        lowered.sss_radius,
+    ] {
+        fnv_f32(hash, value);
+    }
+    for texture in [
+        lowered.base_color_tex,
+        lowered.metallic_roughness_tex,
+        lowered.normal_tex,
+        lowered.emissive_tex,
+    ] {
+        fnv_u64(hash, texture.map_or(0, |t| t as u64 + 1));
+    }
+}
+
 #[inline]
 fn fnv_v3(hash: &mut u64, v: V3) {
     fnv_f32(hash, v.x);
@@ -159,6 +197,12 @@ impl SceneSignature {
             fnv_u64(&mut mat_h, inst.materials.len() as u64);
             for m in &inst.materials {
                 fnv_material(&mut mat_h, m);
+            }
+            for graph in &inst.material_graphs {
+                match graph.and_then(|g| scene.material_graphs.get(g)) {
+                    Some(graph) => fnv_graph(&mut mat_h, graph),
+                    None => fnv_u64(&mut mat_h, 0),
+                }
             }
         }
 
@@ -282,7 +326,25 @@ impl SceneDepsGraph {
 mod tests {
     use super::*;
     use crate::art;
+    use crate::material_graph::AlphaCutout;
     use crate::math::{v3, Affine};
+
+    #[test]
+    fn a_change_inside_a_material_graph_marks_materials_dirty() {
+        let mut scene = art::hearts().scene;
+        scene.material_graphs.push(MaterialGraph::default());
+        scene.instances[0].material_graphs = vec![Some(scene.material_graphs.len() - 1)];
+        let mut dg = SceneDepsGraph::new();
+        dg.evaluate(&scene);
+        assert!(dg.evaluate(&scene).is_empty());
+
+        scene.material_graphs.last_mut().expect("graph").cutout = Some(AlphaCutout {
+            cutoff: 0.5,
+            factor: 1.0,
+            texture: None,
+        });
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::MATERIALS));
+    }
 
     #[test]
     fn depsgraph_classifies_camera_material_transform_and_geometry_changes() {
