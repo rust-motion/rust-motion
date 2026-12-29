@@ -10,6 +10,7 @@
 
 ### Added
 
+- **The 3D path tracer can compile with DXC on DirectX 12** (`rust-motion-raytrace`): `WGPU_DX12_COMPILER=dxc` asks for it where `dxcompiler.dll` and `dxil.dll` can be loaded. The default, FXC, can take minutes for a scene that uses several of the optional features of the `gpu-bvh` shader.
 - **Motion blur for path-traced animations**: `scene3d render --motion-blur <SHUTTER>` traces each frame at `--motion-steps` moments of an open shutter, on `cpu`, `gpu-bvh` and `metal-rt`, blurring the camera, timeline actions and skinned or morphed models. `rust-motion-raytrace` adds `Shutter`, `compile_timeline_at` and `Timeline::sample_time_at`, and `Settings` is `Clone` and `Copy`.
 - **`scene3d render` draws glTF models**: `rust-motion scene3d render model.glb -o model.png` path traces a `.glb` or self-contained `.gltf` file from a view that frames it, on `cpu`, `gpu-bvh` or `metal-rt`, and `--clip` with a video output plays an animation over a floor that stays where the model stands at the start of the clip. See [glTF models](docs/user-guide/scene3d-render.md#gltf-models).
 - **More of glTF in the 3D importer** (`rust-motion-raytrace`): `KHR_materials_emissive_strength`, `KHR_materials_unlit`, `KHR_texture_transform` (per texture and for the alpha cutout, on the `cpu`, `gpu-bvh` and `metal-rt` backends) and `KHR_lights_punctual`, whose candela and lux are divided by 683 as Blender's importer does. A scene has at most 256 lights, a light is added to the default studio environment rather than replacing it, and a texture transform onto a third texture coordinate set or higher, which is not read, is skipped, or refused when the file requires the extension. `scripts/samples/fetch_khronos.py` downloads a pinned set of Khronos sample models to try the importer with.
@@ -59,6 +60,7 @@
 
 ### Fixed
 
+- **The 3D GPU path tracers ignored `WGPU_BACKEND`** (`rust-motion-raytrace`): they chose among Metal, Vulkan and Direct3D 12 by themselves, so a run could not be pinned to one API or kept off the GPU. They now follow the variable, as the rasterizer does.
 - **Metals turned black where a smooth or mapped normal bends far from the surface**, because the view was mirrored into the surface and the path ended there. All three path tracers now tilt such a normal back as far as it takes for the reflection to leave the surface: on a flat metal tile with normals bent by 52 to 69 degrees, a mirror under an even sky shows 0.99 of the light instead of 0.00, and a metal of roughness 0.3 shows 0.91 instead of 0.02 to 0.18.
 - **`gpu-bvh` animations kept a node where an action had left it** once no action moved it any more, for example after its shot ended; the `cpu` and `metal-rt` backends drew it at rest.
 - **`metal-rt` sessions kept every scene that they had built**, so an animation of a skinned model, or a long live-editing session, used more and more memory.

@@ -772,7 +772,15 @@ fn assert_gpu_matches_cpu(json: &str, max_mae: f64) -> Vec<Vec<u8>> {
         let Ok(mut tracer) = Tracer::new(backend) else {
             continue;
         };
-        let gpu = tracer.render(&art, &settings, false).expect("renders");
+        let gpu = match tracer.render(&art, &settings, false) {
+            Ok(picture) => picture,
+            // The Windows software adapter refuses glass, environment maps and cutouts.
+            Err(error) if error.contains("(WARP)") => {
+                println!("SKIPPED {backend:?}: {error}");
+                continue;
+            }
+            Err(error) => panic!("{backend:?}: {error}"),
+        };
         let (mae, _) = mae_and_psnr(&pictures[0], &gpu);
         eprintln!("{backend:?} vs CPU: MAE={mae:.4}");
         assert!(mae < max_mae, "{backend:?} diverged: MAE={mae:.4}");
