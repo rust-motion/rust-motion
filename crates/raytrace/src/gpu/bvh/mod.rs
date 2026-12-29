@@ -15,7 +15,12 @@ use crate::post::{develop, Grade};
 use crate::render::{Camera, Settings};
 use crate::scene::{Material, Scene};
 use bytemuck::{Pod, Zeroable};
+use shader::Features;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
+
+mod shader;
 
 /// Samples traced per compute dispatch batch for progressive accumulation and responsive scheduling.
 const BVH_BATCH: u32 = 16;
@@ -512,11 +517,14 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
     }
 }
 
-/// Reusable GPU BVH ray-tracing session (compiles `bvh_pt.wgsl` once).
+/// Reusable GPU BVH ray-tracing session. It compiles `bvh_pt.wgsl` once for each set of
+/// features that its scenes use, when a scene first needs it.
 pub struct GpuBvhSession {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
+    pipelines: Mutex<HashMap<Features, Arc<wgpu::ComputePipeline>>>,
+    /// The Windows software adapter, whose shader compiler crashes on some optional parts.
+    warp: bool,
     pub adapter: String,
     pub backend: AccelBackend,
 }
@@ -550,32 +558,57 @@ impl GpuBvhSession {
         ))
         .map_err(|e| GpuError::Device(e.to_string()))?;
 
-        device.push_error_scope(wgpu::ErrorFilter::Internal);
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bvh_pt"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("bvh_pt.wgsl").into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("bvh_pt_pipeline"),
-            layout: None,
-            module: &module,
-            entry_point: "main",
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let val_err = pollster::block_on(device.pop_error_scope());
-        let int_err = pollster::block_on(device.pop_error_scope());
-        if let Some(err) = val_err.or(int_err) {
-            return Err(GpuError::Device(format!("bvh_pt pipeline error: {err}")));
-        }
         Ok(Self {
             device,
             queue,
-            pipeline,
+            pipelines: Mutex::default(),
+            warp: info.backend == wgpu::Backend::Dx12 && info.device_type == wgpu::DeviceType::Cpu,
             adapter: format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type),
             backend,
         })
+    }
+
+    /// The pipeline with these features, compiled on first use.
+    fn pipeline(&self, features: Features) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
+        if self.warp && !features.compiles_on_warp() {
+            return Err(GpuError::Unsupported(
+                "gpu-bvh cannot render glass, environment maps or cutouts on the Windows \
+                 software adapter (WARP); use --backend cpu",
+            ));
+        }
+        let mut pipelines = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pipeline) = pipelines.get(&features) {
+            return Ok(Arc::clone(pipeline));
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("bvh_pt"),
+                source: wgpu::ShaderSource::Wgsl(features.source().into()),
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("bvh_pt_pipeline"),
+                layout: None,
+                module: &module,
+                entry_point: "main",
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let val_err = pollster::block_on(self.device.pop_error_scope());
+        let int_err = pollster::block_on(self.device.pop_error_scope());
+        if let Some(err) = val_err.or(int_err) {
+            return Err(GpuError::Device(format!("bvh_pt pipeline error: {err}")));
+        }
+        let pipeline = Arc::new(pipeline);
+        pipelines.insert(features, Arc::clone(&pipeline));
+        Ok(pipeline)
     }
 
     /// Traces a CPU [`Scene`] on the GPU BVH path tracer, returning an explicit error when the
@@ -587,14 +620,9 @@ impl GpuBvhSession {
         set: &Settings,
         grade: &Grade,
         denoise: bool,
-    ) -> Result<GpuRendered, &'static str> {
-        if scene.has_unsupported_gpu_materials() {
-            return Err(
-                "gpu-bvh backend does not support this custom MaterialGraph topology; use --backend cpu",
-            );
-        }
-        #[allow(deprecated)]
-        Ok(self.render_scene(scene, cam, set, grade, denoise))
+    ) -> Result<GpuRendered, GpuError> {
+        let flat = flatten_scene(scene);
+        self.try_render_flattened(scene, &flat, cam, set, grade, denoise)
     }
 
     /// Traces a pre-flattened scene, failing explicitly on unsupported custom [`crate::MaterialGraph`].
@@ -606,14 +634,14 @@ impl GpuBvhSession {
         set: &Settings,
         grade: &Grade,
         denoise: bool,
-    ) -> Result<GpuRendered, &'static str> {
+    ) -> Result<GpuRendered, GpuError> {
         if scene.has_unsupported_gpu_materials() {
-            return Err(
+            return Err(GpuError::Unsupported(
                 "gpu-bvh backend does not support this custom MaterialGraph topology; use --backend cpu",
-            );
+            ));
         }
-        #[allow(deprecated)]
-        Ok(self.render_flattened(scene, flat, cam, set, grade, denoise))
+        let pipeline = self.pipeline(Features::of(&flat.tables))?;
+        Ok(self.trace(&pipeline, scene, flat, cam, set, grade, denoise))
     }
 
     /// Traces a CPU [`Scene`] on the GPU BVH path tracer and applies the exact same CPU
@@ -629,16 +657,16 @@ impl GpuBvhSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
-        assert!(
-            !scene.has_unsupported_gpu_materials(),
-            "gpu-bvh backend does not support this custom MaterialGraph topology; call try_render_scene or use --backend cpu"
-        );
         let flat = flatten_scene(scene);
         #[allow(deprecated)]
         self.render_flattened(scene, &flat, cam, set, grade, denoise)
     }
 
     /// Traces a pre-flattened scene (avoids re-uploading static geometry across camera frames).
+    ///
+    /// # Panics
+    ///
+    /// When [`Self::try_render_flattened`] would fail.
     #[deprecated(
         note = "use try_render_flattened to fail explicitly on unsupported MaterialGraph scenes"
     )]
@@ -651,10 +679,21 @@ impl GpuBvhSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
-        assert!(
-            !scene.has_unsupported_gpu_materials(),
-            "gpu-bvh backend does not support this custom MaterialGraph topology; call try_render_flattened or use --backend cpu"
-        );
+        self.try_render_flattened(scene, flat, cam, set, grade, denoise)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trace(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        scene: &Scene,
+        flat: &FlattenedScene,
+        cam: &Camera,
+        set: &Settings,
+        grade: &Grade,
+        denoise: bool,
+    ) -> GpuRendered {
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
         let spp = set.spp.max(1);
@@ -781,7 +820,7 @@ impl GpuBvhSession {
 
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.pipeline.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -831,7 +870,7 @@ impl GpuBvhSession {
             let mut enc = self.device.create_command_encoder(&Default::default());
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &bind, &[]);
                 pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
             }

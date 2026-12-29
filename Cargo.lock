@@ -3755,6 +3755,7 @@ dependencies = [
  "image",
  "libm",
  "metal 0.33.0",
+ "naga",
  "pollster",
  "rayon",
  "rust-motion-typeface",

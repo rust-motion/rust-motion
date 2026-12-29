@@ -1528,11 +1528,7 @@ impl AnimBackendSession {
                         &grade,
                         *denoise,
                     )
-                    .map_err(|msg| Scene3dFailure {
-                        exit_code: EXIT_GENERAL_ERROR,
-                        message: msg.to_string(),
-                        code: Some("material_graph_unsupported"),
-                    })?;
+                    .map_err(gpu_render_failure)?;
                 Ok(rust_motion_raytrace::Rendered {
                     rgb: out.rgb,
                     width: out.width,
@@ -1677,21 +1673,13 @@ fn render_scene_gpu_bvh(
             let session = GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?;
             session
                 .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
-                .map_err(|msg| Scene3dFailure {
-                    exit_code: EXIT_GENERAL_ERROR,
-                    message: msg.to_string(),
-                    code: Some("material_graph_unsupported"),
-                })?
+                .map_err(gpu_render_failure)?
         }
         Scene3dBackend::Optix => {
             let session = GpuBvhSession::new(AccelBackend::Optix).map_err(gpu_failure)?;
             session
                 .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
-                .map_err(|msg| Scene3dFailure {
-                    exit_code: EXIT_GENERAL_ERROR,
-                    message: msg.to_string(),
-                    code: Some("material_graph_unsupported"),
-                })?
+                .map_err(gpu_render_failure)?
         }
         Scene3dBackend::Cpu => unreachable!(),
     };
@@ -2179,6 +2167,19 @@ fn gpu_failure(error: GpuError) -> Scene3dFailure {
             code: Some("gpu_error"),
         },
         GpuError::Unsupported(_) => Scene3dFailure::validation(error.to_string(), "invalid_value"),
+    }
+}
+
+/// A scene that `gpu-bvh` cannot draw keeps the code it had; other failures are GPU failures.
+#[cfg(feature = "gpu")]
+fn gpu_render_failure(error: GpuError) -> Scene3dFailure {
+    match error {
+        GpuError::Unsupported(message) => Scene3dFailure {
+            exit_code: EXIT_GENERAL_ERROR,
+            message: message.to_string(),
+            code: Some("material_graph_unsupported"),
+        },
+        other => gpu_failure(other),
     }
 }
 

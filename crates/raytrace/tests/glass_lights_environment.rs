@@ -1053,6 +1053,27 @@ fn session_or_skip<T>(what: &str, made: Result<T, GpuError>) -> Option<T> {
     }
 }
 
+/// A `gpu-bvh` render, or `None` where it refuses the features of the scene: the Windows
+/// software adapter (WARP).
+#[cfg(feature = "gpu")]
+fn gpu_bvh_render(
+    what: &str,
+    session: &rust_motion_raytrace::gpu::bvh::GpuBvhSession,
+    scene: &Scene,
+    cam: &Camera,
+    settings: &Settings,
+    grade: &rust_motion_raytrace::Grade,
+) -> Option<rust_motion_raytrace::gpu::GpuRendered> {
+    match session.try_render_scene(scene, cam, settings, grade, false) {
+        Ok(image) => Some(image),
+        Err(GpuError::Unsupported(why)) if session.adapter.ends_with("(Dx12, Cpu)") => {
+            println!("SKIPPED {what}: {why}");
+            None
+        }
+        Err(error) => panic!("{what}: {error}"),
+    }
+}
+
 #[cfg(feature = "gpu")]
 fn assert_backends_agree(name: &str, scene: &Scene, cam: &Camera) {
     assert_backends_agree_at(name, scene, cam, 5);
@@ -1100,11 +1121,11 @@ fn assert_backends_agree_at(name: &str, scene: &Scene, cam: &Camera, depth: u32)
         );
     };
     let made = GpuBvhSession::new(AccelBackend::GpuBvh);
-    if let Some(session) = session_or_skip(&format!("{name} on gpu-bvh"), made) {
-        let image = session
-            .try_render_scene(scene, cam, &settings, &grade, false)
-            .expect("gpu-bvh renders");
-        check("gpu-bvh", &image.rgb);
+    let what = format!("{name} on gpu-bvh");
+    if let Some(session) = session_or_skip(&what, made) {
+        if let Some(image) = gpu_bvh_render(&what, &session, scene, cam, &settings, &grade) {
+            check("gpu-bvh", &image.rgb);
+        }
     }
     #[cfg(all(target_os = "macos", feature = "metal-rt"))]
     if let Some(session) = session_or_skip(
@@ -1382,11 +1403,11 @@ fn gpu_environment_lookups_survive_a_vertical_bounce() {
         assert_eq!(dead, 0, "black pixels on a lit floor ({backend})");
     };
     let made = GpuBvhSession::new(AccelBackend::GpuBvh);
-    if let Some(session) = session_or_skip("the vertical bounce test on gpu-bvh", made) {
-        let image = session
-            .try_render_scene(&scene, &cam, &settings, &grade, false)
-            .expect("gpu-bvh renders");
-        check("gpu-bvh", &image.rgb);
+    let what = "the vertical bounce test on gpu-bvh";
+    if let Some(session) = session_or_skip(what, made) {
+        if let Some(image) = gpu_bvh_render(what, &session, &scene, &cam, &settings, &grade) {
+            check("gpu-bvh", &image.rgb);
+        }
     }
     #[cfg(all(target_os = "macos", feature = "metal-rt"))]
     if let Some(session) = session_or_skip(

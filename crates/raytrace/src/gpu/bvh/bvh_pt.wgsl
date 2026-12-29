@@ -10,6 +10,9 @@
 //    (lights and environment tables follow the texels in `tex_data`)
 //  - Same thin-lens camera + tent pixel filter + progressive batch accumulation
 //  - Auxiliary bounce-0 guiding passes (albedo, normal, depth, luma_sq) for `denoise.rs`
+//
+// Blocks between `#if` and `#endif` comments are optional parts: the host compiles only those
+// that a scene uses (see `shader.rs`).
 
 const PI: f32 = 3.14159265;
 const TAU: f32 = 6.28318531;
@@ -260,6 +263,7 @@ struct BlasResult {
 
 // Whether the alpha cutout of a triangle's material keeps the point (u, v).
 fn keeps(mat_offset: u32, tri: Tri, u: f32, v: f32) -> bool {
+//#if CUTOUT
     if (p.scene.w == 0u) {
         return true;
     }
@@ -274,6 +278,9 @@ fn keeps(mat_offset: u32, tri: Tri, u: f32, v: f32) -> bool {
         alpha *= sample_tex(m.tex_ids.x, uv).w;
     }
     return alpha >= cutoff;
+//#else
+    return true;
+//#endif
 }
 
 fn intersect_blas(
@@ -650,6 +657,7 @@ fn env_sample(pick: f32, u: f32, v: f32) -> vec3<f32> {
 
 // ---- Environment map -------------------------------------------------------------------------
 
+//#if ENVMAP
 fn table_at(off: u32, i: u32) -> f32 {
     return tex_data[off + (i >> 2u)][i & 3u];
 }
@@ -743,17 +751,21 @@ fn env_map_sample(u1: f32, u2: f32) -> DirPdf {
     let st = sin(theta);
     return DirPdf(vec3<f32>(st * sin(around), st * cos(around), cos(theta)), env_density(x, y, v));
 }
+//#endif
 
 fn sky_radiance(w: vec3<f32>) -> vec3<f32> {
+//#if ENVMAP
     if (p.env_size.z != 0u) {
         return env_map_radiance(w);
     }
+//#endif
     return mix(p.sky_horizon.xyz, p.sky_zenith.xyz, clamp(w.z, 0.0, 1.0));
 }
 
 // ---- Local lights ----------------------------------------------------------------------------
 // Each light is four vec4s, laid out by `Light::words`.
 
+//#if LIGHTS
 struct LightSample {
     dir: vec3<f32>,
     distance: f32,
@@ -887,9 +899,11 @@ fn hit_light(i: u32, o: vec3<f32>, d: vec3<f32>) -> LightHit {
     if (abs(qa) > 1.0 || abs(qb) > 1.0) { return none; }
     return LightHit(radiance, t, t * t / (area * cos_light));
 }
+//#endif
 
 // ---- Glass -----------------------------------------------------------------------------------
 
+//#if GLASS
 fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     let c = clamp(cos_i, 0.0, 1.0);
     let sin2_t = eta * eta * (1.0 - c * c);
@@ -956,6 +970,7 @@ fn sample_glass(h: Hit, v: vec3<f32>) -> GlassBounce {
     }
     return GlassBounce(l, tint * g1(abs(l.z), a * a), reflected, true);
 }
+//#endif
 
 // ---- Shadow rays -----------------------------------------------------------------------------
 
@@ -967,6 +982,7 @@ struct ShadowRay {
 
 // What a shadow ray finds before max_t. Glass lets light straight through, tinted.
 fn shadow(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
+//#if GLASS
     if (p.scene.z == 0u) {
         return ShadowRay(vec3<f32>(1.0), occluded_scene(ro, rd, max_t), false);
     }
@@ -1000,6 +1016,9 @@ fn shadow(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
         left -= h.t;
     }
     return ShadowRay(vec3<f32>(0.0), true, false);
+//#else
+    return ShadowRay(vec3<f32>(1.0), occluded_scene(ro, rd, max_t), false);
+//#endif
 }
 
 fn fresnel_s(f0: f32, c: f32) -> f32 {
@@ -1168,6 +1187,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         // Shadow rays took the diffuse share of the sampled lights straight through glass, so
         // past glass only their specular share is left for the bent ray to add.
         let counted = lit_vertex && behind_glass;
+//#if LIGHTS
         if (p.scene.y > 0u && bounce + glass_events > 0u) {
             var path = through;
             if (counted) { path = glossy; }
@@ -1182,8 +1202,10 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 out_c += select(c, clamp_lum(c, 6.0), bounce > 1u);
             }
         }
+//#endif
         if (!h.hit) {
             var l = vec3<f32>(0.0);
+//#if ENVMAP
             if (p.env_size.z == 0u) {
                 if (!closing) { l = sky_radiance(d); }
             } else {
@@ -1193,6 +1215,9 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 }
                 l = env_map_radiance(d) * w;
             }
+//#else
+            if (!closing) { l = sky_radiance(d); }
+//#endif
             var lit = vec3<f32>(0.0);
             var card = vec3<f32>(0.0);
             if (!closing) {
@@ -1219,11 +1244,13 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             break;
         }
         // A back face of glass means the ray has just crossed the inside of the solid.
+//#if GLASS
         if (h.transmission > 0.0 && !h.thin_walled && !h.front_face) {
             let left = exp(-h.absorption * h.t);
             through *= left;
             glossy *= left;
         }
+//#endif
         let n = h.ns;
         let tx = basis_t(n);
         let ty = cross(n, tx);
@@ -1247,7 +1274,11 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             let rim = 1.0 - v.z;
             out_c += through * h.base * (h.glow * (0.25 + rim * rim));
         }
+//#if GLASS
         let glass_event = h.transmission > 0.0 && (h.transmission >= 1.0 || rand() < h.transmission);
+//#else
+        let glass_event = false;
+//#endif
         if (closing && !glass_event) { break; }
         let spec_p = specular_probability(h, v);
         let start = h.p + h.ng * (1.0e-4 + h.t * 2.0e-6);
@@ -1278,6 +1309,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 card = env_lc.card;
                 share = 1.0 / lp;
             } else if (turn == 1u) {
+//#if ENVMAP
                 if (glass_event || p.env_tables.w == 0u) { continue; }
                 let ul = rand();
                 let vl = rand();
@@ -1287,7 +1319,11 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 lp = es.pdf;
                 share = 1.0 / lp;
                 lit = env_map_radiance(ld);
+//#else
+                continue;
+//#endif
             } else {
+//#if LIGHTS
                 let i = turn - 2u;
                 if (glass_event && light_hittable(i)) { continue; }
                 var u1 = 0.0;
@@ -1302,12 +1338,16 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 reach = ls.distance;
                 lit = ls.value;
                 lp = ls.pdf;
+//#else
+                continue;
+//#endif
             }
 
             // What the light adds along a clear shadow ray, and along one through glass.
             var clear = vec3<f32>(0.0);
             var behind = vec3<f32>(0.0);
             var origin = start;
+//#if GLASS
             if (glass_event) {
                 let l = vec3<f32>(dot(ld, tx), dot(ld, ty), dot(ld, n));
                 if (l.z <= 0.0 || dot(ld, h.ng) <= 0.0) { continue; }
@@ -1315,6 +1355,9 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 if (max3(clear) <= 1.0e-6) { continue; }
                 behind = clear;
             } else {
+//#else
+            {
+//#endif
                 let f = facing(h, tx, ty, start, ld);
                 if (!f.ok) { continue; }
                 let ev = eval_bsdf(h, spec_p, v, f.l);
@@ -1337,6 +1380,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
         }
 
+//#if GLASS
         if (glass_event) {
             let next = sample_glass(h, v);
             if (!next.ok) { break; }
@@ -1357,6 +1401,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             }
             continue;
         }
+//#endif
         if (!guided) {
             guided = true;
             g_alb = h.base;

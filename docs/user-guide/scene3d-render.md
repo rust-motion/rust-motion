@@ -135,7 +135,9 @@ cargo run --release -p rust-motion-cli -- scene3d render --preset hearts \
 Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
 taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced. A glTF
 material with a `transmissionTexture` stays opaque, and a file that requires
-`KHR_materials_transmission` for one is refused.
+`KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
+on the software adapter (WARP), which cannot compile glass, environment maps or cutouts; use
+`--backend cpu` there.
 
 ## Quick start
 
