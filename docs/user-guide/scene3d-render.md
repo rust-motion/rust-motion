@@ -184,7 +184,8 @@ cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset
 (`sketch`, `preview`, `final`) is a host setting; it is never stored in a document.
 
 These options apply to version 2 documents and presets. The same command also draws version 1
-[scene documents](scene3d-documents.md) with the CPU rasterizer, and those take only `--out`.
+[scene documents](scene3d-documents.md) with the CPU rasterizer, which takes only `--out`; with
+`--renderer path` they are [path traced](scene3d-documents.md#path-tracing) and take these options.
 
 ### Tiers and measured speed
 

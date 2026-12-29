@@ -21,6 +21,7 @@ after it is accepted; a later decision that changes it gets a new record that su
 | [0014](0014-cpu-ray-tracer-is-the-3d-oracle.md) | The CPU path tracer defines 3D frames | Accepted |
 | [0015](0015-maturity-levels-and-3d-preview.md) | Maturity levels: stable, preview, experimental; 3D is a preview | Accepted |
 | [0016](0016-command-maturity-levels.md) | Every `rust-motion` command has a maturity level | Accepted |
+| [0017](0017-scene-documents-are-path-traced-through-an-adapter.md) | Version 1 scene documents are path traced through an adapter | Accepted |
 
 New records are numbered in order and use the sections of the existing ones: Context, Decision,
 Consequences.
