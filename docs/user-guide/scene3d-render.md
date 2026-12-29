@@ -113,6 +113,7 @@ GPU backends with the CPU reference.
 | Feature | What it does | How a scene gets it |
 |---|---|---|
 | Glass | Rough dielectric with refraction, total internal reflection, highlights from the lights and absorption inside a solid; solids can sit inside one another, such as a core in a ball or a drink in a glass; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
+| Dispersion | A glass solid bends red, green and blue by their own index, which splits white light at edges | `Material::dispersion`; glTF `KHR_materials_dispersion` |
 | Metal | Reflects its own colour, without a diffuse layer; opaque whatever its transmission | `Material::metallic`; glTF `metallicFactor` |
 | Cutout | Points whose alpha is below the cutoff are not there, for camera and shadow rays | `MaterialGraph::cutout`; glTF `alphaMode: MASK` |
 | Blend | A surface is there for a share of the rays equal to its alpha, and light reaches it through what it does not cover, without tint or bending | `MaterialGraph::cutout` with `cutoff: None`; glTF `alphaMode: BLEND` |

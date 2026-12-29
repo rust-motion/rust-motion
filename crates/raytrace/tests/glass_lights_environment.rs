@@ -1810,3 +1810,127 @@ fn gpu_backends_match_the_cpu_on_nested_glass() {
     };
     assert_backends_agree_at("inside glass", &scene, &inside, 6);
 }
+
+#[test]
+fn a_dispersive_solid_has_an_index_for_each_colour() {
+    // `KHR_materials_dispersion` puts red and blue 0.025 (ior - 1) dispersion either side of
+    // the index: 1.45, 1.5 and 1.55 here. The sky seen from inside shows each, squared.
+    let dispersive = Material {
+        dispersion: 4.0,
+        ..polished()
+    };
+    let (b, _) = place(sphere(1.0, 96), dispersive);
+    let got = look(&evenly_lit(b, 0.5), V3::ZERO, v3(1.0, 0.0, 0.0), 8192);
+    let squares = v3(1.45 * 1.45, 1.5 * 1.5, 1.55 * 1.55);
+    assert_near(got, squares * 0.5, 0.02);
+}
+
+#[test]
+fn dispersion_adds_no_colour_to_an_even_surrounding() {
+    let dispersive = Material {
+        dispersion: 4.0,
+        ..polished()
+    };
+    let (b, _) = place(sphere(1.0, 96), dispersive);
+    let scene = evenly_lit(b, 0.5);
+    for x in [0.0f32, 0.8] {
+        let got = look(&scene, v3(x, -6.0, 0.0), v3(x, 0.0, 0.0), 8192);
+        assert_near(got, V3::splat(0.5), 0.02);
+    }
+}
+
+/// A prism under the camera, thicker toward +x, whose top is level and whose bottom slopes.
+fn wedge() -> MeshData {
+    let mut data = MeshData::default();
+    let (y, up) = (v3(0.0, 2.0, 0.0), v3(0.0, 0.0, 1.0));
+    let mut add = |face: MeshData| {
+        let base = data.pos.len() as u32;
+        for i in 0..face.pos.len() {
+            data.push_uv(face.pos[i], face.nrm[i], face.uv[i]);
+        }
+        for (t, slot) in face.tris {
+            data.tri(base + t[0], base + t[1], base + t[2], slot);
+        }
+    };
+    add(quad(v3(0.0, 0.0, 1.2), v3(1.0, 0.0, 0.0), y));
+    add(quad(v3(0.0, 0.0, 0.9), y, v3(1.0, 0.0, -0.3)));
+    add(quad(v3(1.0, 0.0, 0.9), y, up * 0.3));
+    // The two triangular ends.
+    for (end, order) in [(-2.0f32, [0, 2, 1]), (2.0, [0, 1, 2])] {
+        let corners = [v3(-1.0, end, 1.2), v3(1.0, end, 1.2), v3(1.0, end, 0.6)];
+        let n = v3(0.0, end.signum(), 0.0);
+        let ids = order.map(|i: usize| data.push_uv(corners[i], n, [0.0, 0.0]));
+        data.tri(ids[0], ids[1], ids[2], 0);
+    }
+    data
+}
+
+/// The wedge over an unlit floor that brightens toward +x.
+fn over_a_wedge(dispersion: f32) -> Scene {
+    let material = Material {
+        dispersion,
+        ..polished()
+    };
+    let (b, _) = place(wedge(), material);
+    let ramp = Ground {
+        z: -4.0,
+        material: Material {
+            unlit: true,
+            ..matte(0.0)
+        },
+        other: V3::splat(1.0),
+        gradient: v3(0.25, 0.0, 0.0),
+    };
+    b.finish(ramp, sky(0.5))
+}
+
+#[test]
+fn a_dispersive_prism_bends_blue_further_than_red() {
+    let seen = |dispersion| look(&over_a_wedge(dispersion), v3(0.0, 0.0, 6.0), V3::ZERO, 4096);
+    let plain = seen(0.0);
+    assert!((plain.x - plain.z).abs() < 1e-4, "{plain:?}");
+    // Blue lands about 0.16 further up the floor than red.
+    let split = seen(4.0);
+    assert!(split.z - split.x > 0.03, "{split:?}");
+}
+
+/// A dispersive ball and prism over a bright ramp under a patch of sky.
+#[cfg(feature = "gpu")]
+fn dispersive_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let gem = Material {
+        dispersion: 6.0,
+        ior: 1.8,
+        ..glass()
+    };
+    let ball = b.mesh(sphere(0.55, 48));
+    b.instance(
+        ball,
+        Affine::srt(1.0, 0.0, 0.0, 0.0, v3(-0.6, 0.0, 0.0)),
+        vec![gem],
+    );
+    let prism = b.mesh(wedge());
+    b.instance(
+        prism,
+        Affine::srt(0.4, 0.0, 0.0, 0.0, v3(0.6, 0.0, -0.3)),
+        vec![gem],
+    );
+    let ramp = Ground {
+        z: -0.56,
+        material: matte(0.05),
+        other: V3::splat(0.9),
+        gradient: v3(0.5, 0.0, 0.0),
+    };
+    b.finish(ramp, sky(0.0).with_map(patch_map()))
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_dispersion() {
+    assert_backends_agree_at(
+        "dispersion",
+        &dispersive_scene(),
+        &wide_camera(v3(0.0, -2.4, 2.2)),
+        6,
+    );
+}

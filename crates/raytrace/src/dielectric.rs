@@ -5,17 +5,38 @@
 //! Walter et al., "Microfacet Models for Refraction through Rough Surfaces" (2007).
 
 use crate::math::{v3, V3};
-use crate::scene::Hit;
+use crate::scene::{Hit, Material};
 
 /// Glass solids that a ray can be inside of at once. A ray that enters a further one stays in
 /// the medium that it was in.
 const MAX_MEDIA: usize = 4;
 
+/// The index of refraction of a material for red, green and blue, never below one. A
+/// dispersive solid puts red and blue either side of `ior`, as `KHR_materials_dispersion`
+/// does; a thin wall bends nothing and so disperses nothing.
+pub(crate) fn indices(m: &Material) -> V3 {
+    let spread = if m.thin_walled {
+        0.0
+    } else {
+        (m.ior - 1.0).max(0.0) * 0.025 * m.dispersion.max(0.0)
+    };
+    v3(
+        (m.ior - spread).max(1.0),
+        m.ior.max(1.0),
+        (m.ior + spread).max(1.0),
+    )
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Medium {
     instance: u32,
-    ior: f32,
+    ior: V3,
     absorption: V3,
+}
+
+/// `a / b`, channel by channel.
+fn ratio(a: V3, b: V3) -> V3 {
+    v3(a.x / b.x, a.y / b.y, a.z / b.z)
 }
 
 /// The glass solids that a ray is inside of, in the order it entered them. The one entered
@@ -31,9 +52,9 @@ impl Media {
         self.list[..self.len].last()
     }
 
-    /// The index that the ray travels in.
-    fn ior(&self) -> f32 {
-        self.innermost().map_or(1.0, |m| m.ior)
+    /// The index of each colour that the ray travels in.
+    fn ior(&self) -> V3 {
+        self.innermost().map_or(V3::splat(1.0), |m| m.ior)
     }
 
     /// What the medium of the ray absorbs.
@@ -63,19 +84,20 @@ impl Media {
         }
     }
 
-    /// The index on the side of `hit` that the ray arrives from over the index on the far side.
-    pub(crate) fn eta(&self, hit: &Hit) -> f32 {
-        let own = hit.material.ior.max(1.0);
+    /// The index on the side of `hit` that the ray arrives from over the index on the far side,
+    /// for red, green and blue.
+    pub(crate) fn eta(&self, hit: &Hit) -> V3 {
+        let own = indices(&hit.material);
         if hit.material.thin_walled || hit.front_face {
-            return self.ior() / own;
+            return ratio(self.ior(), own);
         }
         match self.find(hit.instance) {
             Some(at) => {
                 let mut outside = *self;
                 outside.remove(at);
-                self.ior() / outside.ior()
+                ratio(self.ior(), outside.ior())
             }
-            None => own / self.ior(),
+            None => ratio(own, self.ior()),
         }
     }
 
@@ -91,7 +113,7 @@ impl Media {
         } else if self.len < MAX_MEDIA {
             self.list[self.len] = Medium {
                 instance: hit.instance,
-                ior: hit.material.ior.max(1.0),
+                ior: indices(&hit.material),
                 absorption: hit.material.absorption,
             };
             self.len += 1;

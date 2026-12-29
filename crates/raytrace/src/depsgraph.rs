@@ -109,6 +109,7 @@ fn fnv_material(hash: &mut u64, m: &Material) {
         m.metallic,
         m.transmission,
         m.ior,
+        m.dispersion,
     ] {
         fnv_f32(hash, value);
     }
@@ -408,6 +409,15 @@ mod tests {
         assert!(dg.evaluate(&scene).contains(DirtyFlags::GEOMETRY));
         scene.meshes[0].data.uv1 = vec![[0.5, 0.5]; count];
         assert!(dg.evaluate(&scene).contains(DirtyFlags::GEOMETRY));
+    }
+
+    #[test]
+    fn a_change_of_dispersion_marks_materials_dirty() {
+        let mut scene = art::hearts().scene;
+        let mut dg = SceneDepsGraph::new();
+        dg.evaluate(&scene);
+        scene.instances[0].materials[0].dispersion = 0.5;
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::MATERIALS));
     }
 
     #[test]

@@ -33,7 +33,7 @@ struct RtMaterial {
     float4 props;          // f0, glow, grain, sheen
     float4 emission_metal; // emission.rgb, metallic
     int4   tex_ids;        // base_color, metallic_roughness, normal, emissive (-1 = none)
-    float4 tex_params;     // normal_scale, alpha_factor, bit i = slot i reads set 1, 0
+    float4 tex_params;     // normal_scale, alpha_factor, bit i = slot i reads set 1, dispersion
     float4 extra;          // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
     float4 absorb_cutoff;  // absorption.rgb, alpha cutoff (0 = opaque, -1 = blend)
     // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
@@ -411,17 +411,25 @@ struct Hit {
     bool   front_face;
     float  covered; // how much of the surface is there: the alpha of a blended one
     uint   instance; // the instance that was hit, or all ones for the ground
+    float  dispersion;
 };
+
+// The index of refraction of a hit's material for red, green and blue.
+static inline float3 indices(thread const Hit& h) {
+    float spread = h.thin_walled ? 0.0f : max(h.ior - 1.0f, 0.0f) * 0.025f * max(h.dispersion, 0.0f);
+    return max(float3(h.ior - spread, h.ior, h.ior + spread), float3(1.0f));
+}
 
 // The glass solids that a ray is inside of, in the order it entered them. The one entered last
 // is what the ray travels through.
 struct Media {
-    float4 list[4]; // absorption.rgb, ior
+    float4 absorbs[4];
+    float4 iors[4]; // of red, green and blue
     uint   instance[4];
     uint   len;
 
-    float ior() const { return len == 0u ? 1.0f : list[len - 1u].w; }
-    float3 sigma() const { return len == 0u ? float3(0.0f) : list[len - 1u].xyz; }
+    float3 ior() const { return len == 0u ? float3(1.0f) : iors[len - 1u].xyz; }
+    float3 sigma() const { return len == 0u ? float3(0.0f) : absorbs[len - 1u].xyz; }
 
     // Where `id` was entered last, or 4.
     uint find(uint id) const {
@@ -440,15 +448,16 @@ struct Media {
         return float3(0.0f);
     }
 
-    // The index on the side of a hit that the ray arrives from over the index on the far side.
-    float eta(thread const Hit& h) const {
-        float own = max(h.ior, 1.0f);
+    // The index on the side of a hit that the ray arrives from over the index on the far side,
+    // for red, green and blue.
+    float3 eta(thread const Hit& h) const {
+        float3 own = indices(h);
         if (h.thin_walled || h.front_face) return ior() / own;
         uint at = find(h.instance);
         if (at == 4u) return own / ior();
         // The far side is what is left once this solid is gone.
-        float outside = ior();
-        if (at == len - 1u) outside = at > 0u ? list[at - 1u].w : 1.0f;
+        float3 outside = ior();
+        if (at == len - 1u) outside = at > 0u ? iors[at - 1u].xyz : float3(1.0f);
         return ior() / outside;
     }
 
@@ -459,12 +468,14 @@ struct Media {
             uint at = find(h.instance);
             if (at == 4u) return;
             for (uint i = at; i < 3u; i++) {
-                list[i] = list[i + 1u];
+                absorbs[i] = absorbs[i + 1u];
+                iors[i] = iors[i + 1u];
                 instance[i] = instance[i + 1u];
             }
             len -= 1u;
         } else if (len < 4u) {
-            list[len] = float4(h.absorption, max(h.ior, 1.0f));
+            absorbs[len] = float4(h.absorption, 0.0f);
+            iors[len] = float4(indices(h), 0.0f);
             instance[len] = h.instance;
             len += 1u;
         }
@@ -567,6 +578,7 @@ struct GlassBounce {
     float3 weight;
     bool   reflected;
     bool   ok;
+    int    colour; // the one colour the path follows from here, or -1 for all three
 };
 
 struct ShadowRay {
@@ -696,6 +708,7 @@ struct Tracer {
         hit.front_face = true;
         hit.covered = 1.0f;
         hit.instance = 0xffffffffu;
+        hit.dispersion = 0.0f;
 
         if (p.cfg.w > 0u) {
             intersector<triangle_data, instancing> inter;
@@ -825,6 +838,7 @@ struct Tracer {
         hit.unlit = (bits & 2u) != 0u;
         hit.hit = true;
         hit.instance = inst_id;
+        hit.dispersion = m.tex_params.w;
     }
 
     bool occluded_scene(float3 ro, float3 rd, float max_t) {
@@ -875,7 +889,7 @@ struct Tracer {
             float3 past = float3(0.0f);
             if (h.transmission > 0.0f) {
                 // A straight line takes its angle to be the one on the rarer side.
-                float eta = media.eta(h);
+                float eta = media.eta(h).y;
                 float reflectance =
                     fresnel_dielectric(fabs(dot(rd, h.ns)), min(eta, 1.0f / eta));
                 past = float3(min(h.transmission, 1.0f));
@@ -1146,42 +1160,69 @@ struct Tracer {
     // ---- Glass -------------------------------------------------------------------------------
 
     // Light that a rough glass surface reflects from `l` toward `v`, times the cosine.
-    float glass_reflection(Hit h, float eta, float3 v, float3 l) {
+    // Reflectance of a rough glass interface for red, green and blue, whose indices `eta` gives.
+    float3 glass_fresnel(thread const Hit& h, float3 eta, float cos_i) {
+        float3 r = float3(fresnel_dielectric(cos_i, eta.x), fresnel_dielectric(cos_i, eta.y), fresnel_dielectric(cos_i, eta.z));
+        if (h.thin_walled) r = 2.0f * r / (float3(1.0f) + r);
+        return r;
+    }
+
+    float3 glass_reflection(thread const Hit& h, float3 eta, float3 v, float3 l) {
         float a = max(h.roughness * h.roughness, 0.002f);
         float a2 = a * a;
         float3 m = safe_norm(v + l);
-        float reflectance = fresnel_dielectric(dot(v, m), eta);
-        if (h.thin_walled) reflectance = 2.0f * reflectance / (1.0f + reflectance);
-        return d_ggx(m.z, a2) * reflectance * g1(v.z, a2) * g1(l.z, a2) / (4.0f * v.z);
+        float shape = d_ggx(m.z, a2) * g1(v.z, a2) * g1(l.z, a2) / (4.0f * v.z);
+        return glass_fresnel(h, eta, dot(v, m)) * shape;
     }
 
-    // `eta` is the index on the incoming side over the index on the far side.
-    GlassBounce sample_glass(thread const Hit& h, float eta, float3 v) {
+    // `eta` is the index on the incoming side over the index on the far side, for red, green
+    // and blue. Reflection keeps every colour. Refraction by a dispersive interface bends each
+    // its own way, so a white path goes on with one of them, three times as strong.
+    GlassBounce sample_glass(thread const Hit& h, float3 eta, float3 v, int colour) {
         GlassBounce none;
         none.l = float3(0.0f);
         none.weight = float3(0.0f);
         none.reflected = false;
         none.ok = false;
+        none.colour = colour;
         float a = max(h.roughness * h.roughness, 0.002f);
         float2 xy = rand2();
         float3 m = visible_normal(v, a, xy.x, xy.y);
-        float reflectance = fresnel_dielectric(dot(v, m), eta);
-        if (h.thin_walled) reflectance = 2.0f * reflectance / (1.0f + reflectance);
-        bool reflected = rand() < reflectance;
+        bool dispersive = eta.x != eta.z;
+        int at = 1;
+        if (colour >= 0) {
+            at = colour;
+        } else if (dispersive) {
+            at = min(int(rand() * 3.0f), 2);
+        }
+        float3 reflectance = glass_fresnel(h, eta, dot(v, m));
+        // A white path reflects as often as its three colours do on average.
+        float chance = reflectance[at];
+        if (colour < 0 && dispersive) chance = (reflectance.x + reflectance.y + reflectance.z) / 3.0f;
+        bool reflected = rand() < chance;
+        int next_colour = colour;
         float3 mirror = m * (2.0f * dot(v, m)) - v;
         float3 l = mirror;
         float3 tint = float3(1.0f);
-        if (!reflected) {
+        if (reflected) {
+            tint = reflectance / chance;
+        } else {
             if (h.thin_walled) {
                 l = float3(mirror.x, mirror.y, -mirror.z);
                 tint = h.base;
             } else {
                 float c = dot(v, m);
-                float sin2_t = eta * eta * max(1.0f - c * c, 0.0f);
+                float ratio = eta[at];
+                float sin2_t = ratio * ratio * max(1.0f - c * c, 0.0f);
                 if (sin2_t >= 1.0f) return none;
-                l = safe_norm(m * (eta * c - sqrt(1.0f - sin2_t)) - v * eta);
+                l = safe_norm(m * (ratio * c - sqrt(1.0f - sin2_t)) - v * ratio);
                 // The colour tints light once, on its way into the solid.
                 if (h.front_face) tint = h.base;
+                tint *= (1.0f - reflectance[at]) / (1.0f - chance);
+                if (dispersive && colour < 0) {
+                    next_colour = at;
+                    tint *= select(float3(0.0f), float3(3.0f), bool3(at == 0, at == 1, at == 2));
+                }
             }
         }
         if (reflected != (l.z > 0.0f) || l.z == 0.0f) return none;
@@ -1190,6 +1231,7 @@ struct Tracer {
         out.weight = tint * g1(fabs(l.z), a * a);
         out.reflected = reflected;
         out.ok = true;
+        out.colour = next_colour;
         return out;
     }
 
@@ -1239,6 +1281,8 @@ struct Tracer {
         // What the indices of the media have scaled the throughput by: radiance over the
         // index squared is what a ray keeps.
         float squeeze = 1.0f;
+        // The one colour a dispersed path follows, or -1 for all three.
+        int colour = -1;
         media.len = 0u;
         // Light samples at the last bounce share their weight with a bounced ray, so a path
         // goes one segment further to find what they sampled, and nothing else.
@@ -1328,7 +1372,7 @@ struct Tracer {
                 out_c += through * h.base * (h.glow * (0.25f + rim * rim));
             }
             if (h.transmission > 0.0f && (h.transmission >= 1.0f || rand() < h.transmission)) {
-                float eta = media.eta(h);
+                float3 eta = media.eta(h);
                 // The outside of glass also shines with the lights no reflected ray can hit.
                 if (!closing && (h.thin_walled || h.front_face)) {
                     float3 from = h.p + h.ng * (1.0e-4f + h.t * 2.0e-6f);
@@ -1348,7 +1392,7 @@ struct Tracer {
                         out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
                     }
                 }
-                GlassBounce next = sample_glass(h, eta, v);
+                GlassBounce next = sample_glass(h, eta, v, colour);
                 if (!next.ok) break;
                 d = safe_norm(tx * next.l.x + ty * next.l.y + n * next.l.z);
                 if (next.reflected != (dot(d, h.ng) > 0.0f)) break;
@@ -1360,9 +1404,13 @@ struct Tracer {
                     behind_glass = true;
                     if (!h.thin_walled) {
                         media.cross_at(h);
-                        through *= eta * eta;
-                        glossy *= eta * eta;
-                        squeeze *= eta * eta;
+                        // A path that was white is squeezed as much as the colour it goes on
+                        // with.
+                        colour = next.colour;
+                        float square = eta[colour >= 0 ? colour : 1] * eta[colour >= 0 ? colour : 1];
+                        through *= square;
+                        glossy *= square;
+                        squeeze *= square;
                     }
                 }
                 specular = true;

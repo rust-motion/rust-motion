@@ -109,7 +109,7 @@ pub(crate) struct GpuMaterial {
     props: [f32; 4],                    // f0, glow, grain, sheen
     emission_metal: [f32; 4],           // emission.rgb, metallic
     tex_ids: [i32; 4], // base_color, metallic_roughness, normal, emissive (-1 = none)
-    tex_params: [f32; 4], // normal_scale, alpha_factor, bit i = slot i reads set 1, 0
+    tex_params: [f32; 4], // normal_scale, alpha_factor, bit i = slot i reads set 1, dispersion
     pub(crate) extra: [f32; 4], // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
     pub(crate) absorb_cutoff: [f32; 4], // absorption.rgb, alpha cutoff (0 = opaque, -1 = blend)
     // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
@@ -128,7 +128,7 @@ pub(crate) fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> Gp
             props: [m.f0, m.glow, m.grain, m.sheen],
             emission_metal: [0.0, 0.0, 0.0, m.metallic],
             tex_ids: [-1; 4],
-            tex_params: [1.0, 1.0, 0.0, 0.0],
+            tex_params: [1.0, 1.0, 0.0, m.dispersion],
             extra: [m.metallic, m.transmission, m.ior, flags],
             absorb_cutoff: [absorption[0], absorption[1], absorption[2], 0.0],
             uv_mat: [UvTransform::IDENTITY.matrix(); 4],
@@ -159,7 +159,7 @@ pub(crate) fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> Gp
             lm.normal_tex.map_or(-1, |i| i as i32),
             lm.emissive_tex.map_or(-1, |i| i as i32),
         ],
-        tex_params: [lm.normal_scale, lm.alpha_factor, sets as f32, 0.0],
+        tex_params: [lm.normal_scale, lm.alpha_factor, sets as f32, m.dispersion],
         extra: [lm.metallic, lm.transmission, lm.ior, flags],
         absorb_cutoff: [absorption[0], absorption[1], absorption[2], cutoff],
         uv_mat: lm.uv_transforms.map(|t| t.matrix()),

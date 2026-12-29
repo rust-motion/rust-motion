@@ -38,6 +38,10 @@ pub struct Material {
     pub transmission: f32,
     /// Index of refraction used by the glass part.
     pub ior: f32,
+    /// How much the index of a glass solid differs between colours, as glTF's
+    /// `KHR_materials_dispersion` gives it: 20 over the Abbe number, so that red and blue lie
+    /// `(ior - 1) * 0.025 * dispersion` either side of `ior`. Zero bends every colour alike.
+    pub dispersion: f32,
     /// Absorption coefficient per metre inside a glass solid (Beer-Lambert); zero is clear.
     pub absorption: V3,
     /// A glass surface with no volume behind it, such as a window pane: light passes straight
@@ -61,6 +65,7 @@ impl Default for Material {
             metallic: 0.0,
             transmission: 0.0,
             ior: 1.5,
+            dispersion: 0.0,
             absorption: V3::ZERO,
             thin_walled: false,
             unlit: false,
@@ -1051,6 +1056,8 @@ impl Scene {
             let p = o + d * t_ground;
             let n = v3(0.0, 0.0, 1.0);
             let mut material = self.ground.material;
+            // A plane is not a solid that colours could spread in.
+            material.dispersion = 0.0;
             let k = (p.dot(self.ground.gradient) + 0.5).clamp(0.0, 1.0);
             material.base = material
                 .base
@@ -1143,8 +1150,9 @@ impl Scene {
             let mut past = V3::ZERO;
             if m.transmission > 0.0 {
                 let cos = d.dot(hit.ns).abs();
-                // A straight line takes its angle to be the one on the rarer side.
-                let eta = media.eta(&hit);
+                // A straight line takes its angle to be the one on the rarer side, and
+                // every colour to bend as green does.
+                let eta = media.eta(&hit).y;
                 let mut reflectance = dielectric::fresnel(cos, eta.min(1.0 / eta));
                 past = V3::splat(m.transmission.min(1.0));
                 if m.thin_walled {

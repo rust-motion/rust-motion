@@ -376,24 +376,51 @@ struct GlassBounce {
     reflected: bool,
 }
 
+/// Reflectance of a rough glass interface for red, green and blue, whose indices `eta` gives.
+fn glass_fresnel(m: &Material, eta: V3, cos: f32) -> V3 {
+    let one = |eta| {
+        let reflectance = dielectric::fresnel(cos, eta);
+        if m.thin_walled {
+            dielectric::thin_pane_fresnel(reflectance)
+        } else {
+            reflectance
+        }
+    };
+    v3(one(eta.x), one(eta.y), one(eta.z))
+}
+
 /// Light that a rough glass surface reflects from `l` toward `v`, times the cosine, for
 /// directions in the local frame: the integral of what [`sample_glass`] samples.
-fn glass_reflection(m: &Material, eta: f32, v: V3, l: V3) -> f32 {
+fn glass_reflection(m: &Material, eta: V3, v: V3, l: V3) -> V3 {
     let a = (m.roughness * m.roughness).max(0.002);
     let a2 = a * a;
     let h = (v + l).norm();
-    let mut reflectance = dielectric::fresnel(v.dot(h), eta);
-    if m.thin_walled {
-        reflectance = dielectric::thin_pane_fresnel(reflectance);
-    }
-    d_ggx(h.z, a2) * reflectance * g1(v.z, a2) * g1(l.z, a2) / (4.0 * v.z)
+    let shape = d_ggx(h.z, a2) * g1(v.z, a2) * g1(l.z, a2) / (4.0 * v.z);
+    glass_fresnel(m, eta, v.dot(h)) * shape
+}
+
+/// Which colours a path still carries, as far as refraction is concerned.
+#[derive(Clone, Copy, PartialEq)]
+enum Colour {
+    /// All three, which have met no dispersive interface.
+    White,
+    /// One, chosen where the path first bent by colour.
+    Only(usize),
+}
+
+fn channel(v: V3, at: usize) -> f32 {
+    [v.x, v.y, v.z][at]
 }
 
 /// Reflects or refracts at a rough glass interface, chosen by its Fresnel reflectance. `eta` is
-/// the index on the incoming side over the index on the far side.
+/// the index on the incoming side over the index on the far side, for red, green and blue.
+///
+/// Reflection keeps every colour. Refraction by a dispersive interface bends each its own way,
+/// so a white path goes on with one of them, three times as strong.
 fn sample_glass(
     m: &Material,
-    eta: f32,
+    eta: V3,
+    colour: &mut Colour,
     front_face: bool,
     v: V3,
     s: &mut Sampler,
@@ -401,19 +428,33 @@ fn sample_glass(
     let a = (m.roughness * m.roughness).max(0.002);
     let (x, y) = s.next2();
     let h = visible_normal(v, a, x, y);
-    let mut reflectance = dielectric::fresnel(v.dot(h), eta);
-    if m.thin_walled {
-        reflectance = dielectric::thin_pane_fresnel(reflectance);
-    }
-    let reflected = s.next1() < reflectance;
+    let dispersive = eta.x != eta.z;
+    let at = match *colour {
+        Colour::Only(at) => at,
+        Colour::White if dispersive => ((s.next1() * 3.0) as usize).min(2),
+        Colour::White => 1,
+    };
+    let reflectance = glass_fresnel(m, eta, v.dot(h));
+    // A white path reflects as often as its three colours do on average.
+    let chance = match *colour {
+        Colour::White if dispersive => (reflectance.x + reflectance.y + reflectance.z) / 3.0,
+        _ => channel(reflectance, at),
+    };
+    let reflected = s.next1() < chance;
     let (l, tint) = if reflected {
-        (dielectric::reflect(v, h), V3::splat(1.0))
+        (dielectric::reflect(v, h), reflectance / chance)
     } else if m.thin_walled {
         (dielectric::through_pane(dielectric::reflect(v, h)), m.base)
     } else {
         // The colour tints light once, on its way into the solid.
-        let tint = if front_face { m.base } else { V3::splat(1.0) };
-        (dielectric::refract(v, h, eta)?, tint)
+        let mut tint = if front_face { m.base } else { V3::splat(1.0) };
+        tint *= (1.0 - channel(reflectance, at)) / (1.0 - chance);
+        if dispersive && *colour == Colour::White {
+            *colour = Colour::Only(at);
+            let only = |k| if k == at { 3.0 } else { 0.0 };
+            tint *= v3(only(0), only(1), only(2));
+        }
+        (dielectric::refract(v, h, channel(eta, at))?, tint)
     };
     if reflected != (l.z > 0.0) || l.z == 0.0 {
         return None;
@@ -453,6 +494,7 @@ fn trace(
     // throughput by: radiance over the index squared is what a ray keeps.
     let mut media = Media::default();
     let mut squeeze = 1.0f32;
+    let mut colour = Colour::White;
     // Light samples at the last bounce share their weight with a bounced ray, so a path goes
     // one segment further to find what they sampled, and nothing else.
     let segments = depth + u32::from(depth > 0 && scene.bounced_rays_find_lights());
@@ -593,7 +635,7 @@ fn trace(
                     out += if bounce > 0 { clamp_lum(c, 6.0) } else { c };
                 }
             }
-            let Some(next) = sample_glass(&m, eta, hit.front_face, v, s) else {
+            let Some(next) = sample_glass(&m, eta, &mut colour, hit.front_face, v, s) else {
                 break;
             };
             d = (tx * next.l.x + ty * next.l.y + n * next.l.z).norm();
@@ -610,9 +652,15 @@ fn trace(
             glossy *= next.weight;
             if !next.reflected && !m.thin_walled {
                 media.cross(&hit);
-                through *= eta * eta;
-                glossy *= eta * eta;
-                squeeze *= eta * eta;
+                // A path that was white is squeezed as much as the colour it goes on with.
+                let at = match colour {
+                    Colour::Only(at) => at,
+                    Colour::White => 1,
+                };
+                let square = channel(eta, at) * channel(eta, at);
+                through *= square;
+                glossy *= square;
+                squeeze *= square;
             }
             behind_glass |= !next.reflected;
             specular = true;

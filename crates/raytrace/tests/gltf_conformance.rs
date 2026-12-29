@@ -1801,3 +1801,26 @@ fn a_blended_material_covers_by_its_alpha() {
     let share = met as f32 / rays as f32;
     assert!((share - 0.25).abs() < 0.025, "{share}");
 }
+
+#[test]
+fn the_dispersion_extension_reaches_solid_glass() {
+    let glass = |volume: &str| {
+        let materials = format!(
+            r#""materials": [{{
+                 "extensions": {{
+                   "KHR_materials_transmission": {{"transmissionFactor": 1.0}},
+                   "KHR_materials_dispersion": {{"dispersion": 0.4}}{volume}
+                 }}
+               }}]"#
+        );
+        let json = textured_square(
+            &materials,
+            r#""extensionsRequired": ["KHR_materials_dispersion"],"#,
+        );
+        load_gltf_json(&json).expect("glTF loads").materials[0].flat
+    };
+    let solid = glass(r#", "KHR_materials_volume": {"thicknessFactor": 0.2}"#);
+    assert_eq!(solid.dispersion, 0.4);
+    // A pane has no inside to disperse in.
+    assert_eq!(glass("").dispersion, 0.0);
+}

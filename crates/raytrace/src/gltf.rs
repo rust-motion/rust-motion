@@ -528,6 +528,8 @@ struct RawMaterialExtensions {
     ior: Option<RawIor>,
     #[serde(default, rename = "KHR_materials_volume")]
     volume: Option<RawVolume>,
+    #[serde(default, rename = "KHR_materials_dispersion")]
+    dispersion: Option<RawDispersion>,
     #[serde(default, rename = "KHR_materials_emissive_strength")]
     emissive_strength: Option<RawEmissiveStrength>,
     /// The extension has no properties; its presence is what counts.
@@ -556,6 +558,12 @@ struct RawIor {
 }
 
 #[derive(Deserialize, Default)]
+struct RawDispersion {
+    #[serde(default)]
+    dispersion: f32,
+}
+
+#[derive(Deserialize, Default)]
 struct RawVolume {
     #[serde(default, rename = "thicknessFactor")]
     thickness: f32,
@@ -565,10 +573,12 @@ struct RawVolume {
     attenuation_color: Option<[f32; 3]>,
 }
 
-/// The glass part of a material: what `KHR_materials_transmission`, `_ior` and `_volume` say.
+/// The glass part of a material: what `KHR_materials_transmission`, `_ior`, `_volume` and
+/// `_dispersion` say.
 struct Glass {
     transmission: f32,
     ior: f32,
+    dispersion: f32,
     absorption: V3,
     thin_walled: bool,
 }
@@ -597,9 +607,15 @@ fn glass_of(ext: &RawMaterialExtensions) -> Glass {
             Some(v3(sigma(r), sigma(g), sigma(b)))
         })
         .unwrap_or(V3::ZERO);
+    let dispersion = solid
+        .and(ext.dispersion.as_ref())
+        .map(|d| d.dispersion)
+        .filter(|d| d.is_finite())
+        .map_or(0.0, |d| d.max(0.0));
     Glass {
         transmission,
         ior,
+        dispersion,
         absorption,
         thin_walled: solid.is_none(),
     }
@@ -608,6 +624,7 @@ fn glass_of(ext: &RawMaterialExtensions) -> Glass {
 /// Extensions a document may list in `extensionsRequired`.
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     "KHR_lights_punctual",
+    "KHR_materials_dispersion",
     "KHR_materials_emissive_strength",
     "KHR_materials_ior",
     "KHR_materials_transmission",
@@ -1818,6 +1835,7 @@ fn build_material(
         transmission: glass.transmission,
         ior: glass.ior,
         absorption: glass.absorption,
+        dispersion: glass.dispersion,
         thin_walled: glass.thin_walled,
         unlit,
         glow: 0.0,
