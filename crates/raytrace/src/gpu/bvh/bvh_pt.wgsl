@@ -1126,6 +1126,8 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
     var d = d_in;
     var out_c = vec3<f32>(0.0);
     var through = vec3<f32>(1.0);
+    // Specular share of the last surface bounce: what reflection-only cards light, and what
+    // a sampled light found past glass may still add.
     var glossy = vec3<f32>(1.0);
     var last_pdf = 0.0;
     var g_alb = sky_radiance(d_in);
@@ -1142,9 +1144,12 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
     loop {
         if (bounce >= max_depth || glass_events > 16u) { break; }
         let h = intersect_scene(o, d);
-        // Sampled lights found along a path that has crossed glass are already counted.
+        // Shadow rays took the diffuse share of the sampled lights straight through glass, so
+        // past glass only their specular share is left for the bent ray to add.
         let counted = lit_vertex && behind_glass;
-        if (p.scene.y > 0u && bounce + glass_events > 0u && !counted) {
+        if (p.scene.y > 0u && bounce + glass_events > 0u) {
+            var path = through;
+            if (counted) { path = glossy; }
             var reach = 1.0e30;
             if (h.hit) { reach = h.t; }
             for (var i = 0u; i < p.scene.y; i++) {
@@ -1152,7 +1157,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 if (lh.t < 0.0 || lh.t >= reach) { continue; }
                 var w = 1.0;
                 if (!specular) { w = power_heuristic(last_pdf, lh.pdf); }
-                let c = through * lh.radiance * w;
+                let c = path * lh.radiance * w;
                 out_c += select(c, clamp_lum(c, 6.0), bounce > 1u);
             }
         }
@@ -1160,7 +1165,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             var l = vec3<f32>(0.0);
             if (p.env_size.z == 0u) {
                 l = sky_radiance(d);
-            } else if (!counted) {
+            } else {
                 var w = 1.0;
                 if (!specular && p.env_tables.w != 0u) {
                     w = power_heuristic(last_pdf, env_map_pdf(d));
@@ -1171,13 +1176,20 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             let lit = env_lc.lit;
             let card = env_lc.card;
             var c = vec3<f32>(0.0);
-            if (!counted && (max3(lit) > 0.0 || max3(card) > 0.0)) {
+            if (max3(lit) > 0.0 || max3(card) > 0.0) {
                 var w = 1.0;
                 if (!specular) { w = power_heuristic(last_pdf, env_pdf(d)); }
-                l += lit * w;
+                if (counted) {
+                    c += glossy * (lit * w);
+                } else {
+                    l += lit * w;
+                }
                 c += glossy * (card * w);
             }
-            c += through * l;
+            // Nothing samples the gradient sky, so glass does not change what it adds.
+            var path = through;
+            if (counted && p.env_size.z != 0u) { path = glossy; }
+            c += path * l;
             out_c += select(c, clamp_lum(c, 6.0), bounce > 1u);
             break;
         }
@@ -1216,12 +1228,8 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             let step = h.ng * (1.0e-4 + h.t * 2.0e-6);
             o = select(h.p - step, h.p + step, next.reflected);
             through *= next.weight;
-            if (next.reflected) {
-                glossy = through;
-            } else {
-                glossy *= next.weight;
-                behind_glass = true;
-            }
+            glossy *= next.weight;
+            if (!next.reflected) { behind_glass = true; }
             specular = true;
             glass_events += 1u;
             if (glass_events > 4u) {
@@ -1257,7 +1265,12 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                     let sh = shadow(f.origin, ld, 1.0e30);
                     if (!sh.blocked) {
                         var c = through * val * (power_heuristic(lp, ev.pdf) / lp);
-                        if (sh.glass) { c = through * val * sh.pass_through * (1.0 / lp); }
+                        // Straight through glass only the diffuse share is taken; the bounced
+                        // ray, which bends, finds the specular one.
+                        if (sh.glass) {
+                            let seen = ev.diff * env_lc.lit * f.term_w;
+                            c = through * seen * sh.pass_through * (1.0 / lp);
+                        }
                         out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
                     }
                 }
@@ -1278,7 +1291,10 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                         let sh = shadow(f.origin, es.d, 1.0e30);
                         if (!sh.blocked) {
                             var c = through * val * (power_heuristic(es.pdf, ev.pdf) / es.pdf);
-                            if (sh.glass) { c = through * val * sh.pass_through * (1.0 / es.pdf); }
+                            if (sh.glass) {
+                                let seen = ev.diff * env_map_radiance(es.d) * f.term_w;
+                                c = through * seen * sh.pass_through * (1.0 / es.pdf);
+                            }
                             out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
                         }
                     }
@@ -1306,7 +1322,12 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             var w = 1.0;
             if (ls.pdf > 0.0 && !sh.glass) { w = power_heuristic(ls.pdf, ev.pdf); }
             var c = through * val * w;
-            if (sh.glass) { c = through * val * sh.pass_through; }
+            if (sh.glass) {
+                // A light that bounced rays can hit leaves its specular share to them.
+                var seen = val;
+                if (ls.pdf > 0.0) { seen = ev.diff * ls.value * f.term_w; }
+                c = through * seen * sh.pass_through;
+            }
             out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
         }
 

@@ -395,7 +395,8 @@ fn trace(
 ) -> V3 {
     let mut out = V3::ZERO;
     let mut through = V3::splat(1.0);
-    // Throughput through the specular lobe of the last bounce, for reflection-only cards.
+    // Throughput through the specular lobe of the last surface bounce: what reflection-only
+    // cards light, and what a sampled light found past glass may still add.
     let mut glossy = V3::splat(1.0);
     let mut last_pdf = 0.0;
     // Surface bounces taken, which `depth` limits, and glass interfaces met.
@@ -404,13 +405,15 @@ fn trace(
     // with what it finds.
     let mut specular = true;
     // Whether the ray left a lit surface, and whether it has crossed glass since. Shadow rays
-    // go straight through glass, so sampled lights found along such a path are already counted.
+    // go straight through glass with the diffuse share of the sampled lights, so only the
+    // specular share of such a light is left for the bent ray to add.
     let (mut lit_vertex, mut behind_glass) = (false, false);
     while bounce < depth && glass_events <= MAX_GLASS_EVENTS {
         let found = scene.intersect(o, d);
         let counted = lit_vertex && behind_glass;
         // Area lights are found by bounced rays, never by the camera itself.
-        if !scene.lights.is_empty() && bounce + glass_events > 0 && !counted {
+        if !scene.lights.is_empty() && bounce + glass_events > 0 {
+            let path = if counted { glossy } else { through };
             let reach = found.as_ref().map_or(f32::MAX, |h| h.t);
             for light in &scene.lights {
                 let Some((t, radiance, pdf)) = light.hit(o, d) else {
@@ -424,7 +427,7 @@ fn trace(
                 } else {
                     power_heuristic(last_pdf, pdf)
                 };
-                let c = through * radiance * w;
+                let c = path * radiance * w;
                 out += if bounce > 1 { clamp_lum(c, 6.0) } else { c };
             }
         }
@@ -433,7 +436,6 @@ fn trace(
             None => {
                 let mut l = match &scene.env.map {
                     None => scene.env.sky_radiance(d),
-                    Some(_) if counted => V3::ZERO,
                     Some(map) => {
                         let w = if specular || !map.has_light() {
                             1.0
@@ -445,16 +447,26 @@ fn trace(
                 };
                 let (lit, card) = scene.env.box_radiance(d);
                 let mut c = V3::ZERO;
-                if !counted && (lit.max_comp() > 0.0 || card.max_comp() > 0.0) {
+                if lit.max_comp() > 0.0 || card.max_comp() > 0.0 {
                     let w = if specular {
                         1.0
                     } else {
                         power_heuristic(last_pdf, scene.env.pdf(d))
                     };
-                    l += lit * w;
+                    if counted {
+                        c += glossy * (lit * w);
+                    } else {
+                        l += lit * w;
+                    }
                     c += glossy * (card * w);
                 }
-                c += through * l;
+                // Nothing samples the gradient sky, so glass does not change what it adds.
+                let path = if counted && scene.env.map.is_some() {
+                    glossy
+                } else {
+                    through
+                };
+                c += path * l;
                 out += if bounce > 1 { clamp_lum(c, 6.0) } else { c };
                 break;
             }
@@ -501,12 +513,8 @@ fn trace(
                 hit.p - step
             };
             through *= next.weight;
-            if next.reflected {
-                glossy = through;
-            } else {
-                glossy *= next.weight;
-                behind_glass = true;
-            }
+            glossy *= next.weight;
+            behind_glass |= !next.reflected;
             specular = true;
             glass_events += 1;
             if glass_events > 4 {
@@ -573,9 +581,10 @@ fn trace(
                             Some(Shadow::Clear) => {
                                 out += limit(through * value * (power_heuristic(lp, bp) / lp));
                             }
-                            // Only this sample finds light through glass.
+                            // Straight through glass only the diffuse share is taken; the
+                            // bounced ray, which bends, finds the specular one.
                             Some(Shadow::Glass(pass)) => {
-                                out += limit(through * value * pass * (1.0 / lp));
+                                out += limit(through * (diff * lit * term_w) * pass * (1.0 / lp));
                             }
                             None => {}
                         }
@@ -597,6 +606,7 @@ fn trace(
                                 out += limit(through * value * (power_heuristic(lp, bp) / lp));
                             }
                             Some(Shadow::Glass(pass)) => {
+                                let value = diff * map.radiance(ld) * term_w;
                                 out += limit(through * value * pass * (1.0 / lp));
                             }
                             None => {}
@@ -629,7 +639,15 @@ fn trace(
                     let w = sample.pdf.map_or(1.0, |lp| power_heuristic(lp, bp));
                     out += limit(through * value * w);
                 }
-                Some(Shadow::Glass(pass)) => out += limit(through * value * pass),
+                Some(Shadow::Glass(pass)) => {
+                    // A light that bounced rays can hit leaves its specular share to them.
+                    let value = if sample.pdf.is_some() {
+                        diff * sample.value * term_w
+                    } else {
+                        value
+                    };
+                    out += limit(through * value * pass);
+                }
                 None => {}
             }
         }

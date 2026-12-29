@@ -1,6 +1,7 @@
 //! Glass, metals, cutouts, local lights and environment maps, each against a value that can be
 //! worked out by hand.
 
+use rust_motion_raytrace::scene::Softbox;
 use rust_motion_raytrace::{
     render, v3, Affine, AlphaCutout, Camera, EnvMap, Environment, Ground, Light, Material,
     MaterialGraph, MaterialNode, MeshData, Scene, SceneBuilder, Settings, TextureImage, V3,
@@ -450,6 +451,77 @@ fn light_through_glass_is_counted_once() {
     assert_near(got, tint * (0.5 * matte_under_sky()), 0.01);
 }
 
+/// A mirror floor under `env` and `lights`, with or without a pane, which neither bends nor
+/// reflects, between it and whatever it reflects.
+fn mirror_floor(pane: bool, lights: &[Light], env: Environment) -> V3 {
+    let clear = Material {
+        ior: 1.0,
+        thin_walled: true,
+        ..glass()
+    };
+    let mirror = Material {
+        base: V3::splat(0.8),
+        metallic: 1.0,
+        roughness: 0.02,
+        ..Material::default()
+    };
+    let mut b = SceneBuilder::new();
+    if pane {
+        let mesh = b.mesh(quad(
+            v3(0.0, 0.0, 1.0),
+            v3(1000.0, 0.0, 0.0),
+            v3(0.0, 1000.0, 0.0),
+        ));
+        b.instance(mesh, Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO), vec![clear]);
+    }
+    for &light in lights {
+        b.light(light);
+    }
+    let scene = b.finish(floor(0.0, mirror), env);
+    look(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, 1024)
+}
+
+fn assert_a_pane_changes_no_reflection(lights: &[Light], env: impl Fn() -> Environment) {
+    let open = mirror_floor(false, lights, env());
+    assert!(
+        open.max_comp() > 0.5,
+        "the mirror must see the light: {open:?}"
+    );
+    assert_near(mirror_floor(true, lights, env()), open, 0.02);
+}
+
+fn card(reflect_only: bool) -> Environment {
+    let card = Softbox::new(v3(0.0, 1.0, 1.0), 0.5, 0.5, 0.0, V3::splat(2.0));
+    let card = if reflect_only {
+        card.reflection_only()
+    } else {
+        card
+    };
+    Environment::new(V3::ZERO, V3::ZERO, vec![card])
+}
+
+#[test]
+fn a_mirror_keeps_the_environment_map_it_reflects_through_glass() {
+    assert_a_pane_changes_no_reflection(&[], || sky(0.0).with_map(flat_map(V3::splat(1.0))));
+}
+
+#[test]
+fn a_mirror_keeps_the_area_light_it_reflects_through_glass() {
+    let panel = Light::Area {
+        center: v3(0.0, 3.0, 3.0),
+        half_u: v3(2.0, 0.0, 0.0),
+        half_v: v3(0.0, -1.4, 1.4),
+        radiance: V3::splat(2.0),
+    };
+    assert_a_pane_changes_no_reflection(&[panel], || sky(0.0));
+}
+
+#[test]
+fn a_mirror_keeps_the_softbox_and_card_it_reflects_through_glass() {
+    assert_a_pane_changes_no_reflection(&[], || card(false));
+    assert_a_pane_changes_no_reflection(&[], || card(true));
+}
+
 #[test]
 fn new_features_do_not_depend_on_thread_count() {
     let mut b = SceneBuilder::new();
@@ -684,6 +756,45 @@ fn cutout_shadow_scene() -> Scene {
     b.finish(floor(0.0, matte(0.7)), sky(0.15))
 }
 
+/// A mirror floor seen from under a pane that covers it, with every kind of light that
+/// bounced rays can find on the far side of the pane.
+#[cfg(feature = "gpu")]
+fn mirror_under_glass_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let block = b.mesh(cuboid(v3(0.25, 0.25, 0.25)));
+    b.instance(block, still(), vec![matte(0.7)]);
+    let pane = b.mesh(quad(
+        v3(0.0, 0.0, 1.0),
+        v3(8.0, 0.0, 0.0),
+        v3(0.0, 8.0, 0.0),
+    ));
+    b.instance(
+        pane,
+        still(),
+        vec![Material {
+            base: v3(0.9, 1.0, 0.9),
+            thin_walled: true,
+            ..glass()
+        }],
+    );
+    b.light(Light::facing(
+        v3(-0.8, 2.2, 2.2),
+        V3::ZERO,
+        1.6,
+        1.0,
+        v3(2.5, 1.2, 0.6),
+    ));
+    let card = Softbox::new(v3(0.6, 0.7, 0.6), 0.3, 0.3, 0.0, v3(0.5, 1.0, 2.0));
+    let env = Environment::new(V3::ZERO, V3::ZERO, vec![card]).with_map(patch_map());
+    let mirror = Material {
+        base: V3::splat(0.85),
+        metallic: 1.0,
+        roughness: 0.08,
+        ..Material::default()
+    };
+    b.finish(floor(-0.25, mirror), env)
+}
+
 /// Skips a GPU test, unless `RUST_MOTION_REQUIRE_GPU` says this run must have an adapter.
 #[cfg(feature = "gpu")]
 fn skip_gpu(what: &str, error: impl std::fmt::Display) {
@@ -783,6 +894,16 @@ fn gpu_backends_match_the_cpu_on_cutout_and_glass_shadows() {
         "cutout",
         &cutout_shadow_scene(),
         &wide_camera(v3(0.0, -2.4, 2.4)),
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_mirrors_under_glass() {
+    assert_backends_agree(
+        "mirror",
+        &mirror_under_glass_scene(),
+        &wide_camera(v3(0.0, -1.6, 0.8)),
     );
 }
 
