@@ -215,7 +215,8 @@ pub struct MetalRtSession {
     /// Holds `cutout_intersection`; its buffers are bound before every render.
     cutout_table: IntersectionFunctionTable,
     depsgraph: SceneDepsGraph,
-    cache: Option<MetalRtCache>,
+    /// Boxed to keep the session small for callers that hold it in an enum.
+    cache: Option<Box<MetalRtCache>>,
     pub adapter: String,
 }
 
@@ -589,7 +590,7 @@ impl MetalRtSession {
             .as_ref()
             .is_some_and(|c| c.texture_shapes != texture_shapes(scene));
         if self.cache.is_none() || flags.needs_blas_rebuild() || stale_atlas {
-            self.cache = Some(self.build_full_cache(scene, n_pixels, out_bytes));
+            self.cache = Some(Box::new(self.build_full_cache(scene, n_pixels, out_bytes)));
             return;
         }
         let cache = self.cache.as_mut().expect("cache exists");
