@@ -14,6 +14,9 @@ use std::path::Path;
 const MAX_WIDTH: usize = 2048;
 const MAX_HEIGHT: usize = 1024;
 
+/// Brighter texels are clamped to this, which is above the sun and keeps every sum finite.
+const MAX_TEXEL: f32 = 1e10;
+
 /// Why an environment map could not be loaded.
 #[derive(Debug, thiserror::Error)]
 pub enum EnvMapError {
@@ -99,6 +102,10 @@ impl EnvMap {
         {
             return Err(EnvMapError::Texel(bad));
         }
+        let texels = texels
+            .into_iter()
+            .map(|t| v3(t.x.min(MAX_TEXEL), t.y.min(MAX_TEXEL), t.z.min(MAX_TEXEL)))
+            .collect();
         let (width, height, texels) = shrink(width, height, texels);
         let mut columns = Vec::with_capacity(height * (width + 1));
         let mut row_weights = Vec::with_capacity(height);

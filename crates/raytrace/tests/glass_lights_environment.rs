@@ -462,6 +462,13 @@ fn a_uniform_environment_map_lights_a_matte_floor_by_its_albedo() {
 }
 
 #[test]
+fn an_absurdly_bright_environment_map_stays_finite() {
+    let got = lit_floor(&[], None, sky(0.0).with_map(flat_map(V3::splat(1e38))));
+    assert!(got.max_comp().is_finite(), "{got:?}");
+    assert!(got.max_comp() > 1.0, "{got:?}");
+}
+
+#[test]
 fn light_through_glass_is_counted_once() {
     // A pane covering the whole sky above the floor and the camera's view of it.
     let tint = v3(0.8, 0.6, 0.4);
