@@ -1247,30 +1247,97 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             let rim = 1.0 - v.z;
             out_c += through * h.base * (h.glow * (0.25 + rim * rim));
         }
-        if (h.transmission > 0.0 && (h.transmission >= 1.0 || rand() < h.transmission)) {
-            // The outside of glass also shines with the lights no reflected ray can hit.
-            if (!closing && (h.thin_walled || h.front_face)) {
-                let lifted = h.p + h.ng * (1.0e-4 + h.t * 2.0e-6);
-                for (var i = 0u; i < p.scene.y; i++) {
-                    if (light_hittable(i)) { continue; }
-                    var u1 = 0.0;
-                    var u2 = 0.0;
-                    if (light_needs_random(i)) {
-                        u1 = rand();
-                        u2 = rand();
-                    }
-                    let ls = sample_light(i, lifted, u1, u2);
-                    if (!ls.ok) { continue; }
-                    let l = vec3<f32>(dot(ls.dir, tx), dot(ls.dir, ty), dot(ls.dir, n));
-                    if (l.z <= 0.0 || dot(ls.dir, h.ng) <= 0.0) { continue; }
-                    let val = ls.value * glass_reflection(h, v, l);
-                    if (max3(val) <= 1.0e-6) { continue; }
-                    let sh = shadow(lifted, ls.dir, ls.distance);
-                    if (sh.blocked) { continue; }
-                    let c = through * val * sh.pass_through;
-                    out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
+        let glass_event = h.transmission > 0.0 && (h.transmission >= 1.0 || rand() < h.transmission);
+        if (closing && !glass_event) { break; }
+        let spec_p = specular_probability(h, v);
+        let start = h.p + h.ng * (1.0e-4 + h.t * 2.0e-6);
+
+        // Next-event estimation, one light at a time so that the shader holds a single shadow
+        // ray: FXC cannot compile a copy of the traversal for every kind of light. Turn 0 is
+        // the softboxes, turn 1 the environment map and the rest the local lights. The outside
+        // of glass only takes the lights that no reflected ray can hit.
+        var turns = 0u;
+        if (!closing && (!glass_event || h.thin_walled || h.front_face)) { turns = 2u + p.scene.y; }
+        for (var turn = 0u; turn < turns; turn++) {
+            var ld = vec3<f32>(0.0);
+            var reach = 1.0e30;
+            var lit = vec3<f32>(0.0);
+            var card = vec3<f32>(0.0);
+            var lp = 0.0;    // density of the sample, if a bounced ray can also hit the light
+            var share = 1.0; // what is left to divide by
+            if (turn == 0u) {
+                if (glass_event || p.cfg.z == 0u) { continue; }
+                let pick_l = rand();
+                let ul = rand();
+                let vl = rand();
+                ld = env_sample(pick_l, ul, vl);
+                lp = env_pdf(ld);
+                if (lp <= 0.0) { continue; }
+                let env_lc = env_box_radiance(ld);
+                lit = env_lc.lit;
+                card = env_lc.card;
+                share = 1.0 / lp;
+            } else if (turn == 1u) {
+                if (glass_event || p.env_tables.w == 0u) { continue; }
+                let ul = rand();
+                let vl = rand();
+                let es = env_map_sample(ul, vl);
+                if (es.pdf <= 0.0) { continue; }
+                ld = es.d;
+                lp = es.pdf;
+                share = 1.0 / lp;
+                lit = env_map_radiance(ld);
+            } else {
+                let i = turn - 2u;
+                if (glass_event && light_hittable(i)) { continue; }
+                var u1 = 0.0;
+                var u2 = 0.0;
+                if (light_needs_random(i)) {
+                    u1 = rand();
+                    u2 = rand();
+                }
+                let ls = sample_light(i, start, u1, u2);
+                if (!ls.ok) { continue; }
+                ld = ls.dir;
+                reach = ls.distance;
+                lit = ls.value;
+                lp = ls.pdf;
+            }
+
+            // What the light adds along a clear shadow ray, and along one through glass.
+            var clear = vec3<f32>(0.0);
+            var behind = vec3<f32>(0.0);
+            var origin = start;
+            if (glass_event) {
+                let l = vec3<f32>(dot(ld, tx), dot(ld, ty), dot(ld, n));
+                if (l.z <= 0.0 || dot(ld, h.ng) <= 0.0) { continue; }
+                clear = lit * glass_reflection(h, v, l);
+                if (max3(clear) <= 1.0e-6) { continue; }
+                behind = clear;
+            } else {
+                let f = facing(h, tx, ty, start, ld);
+                if (!f.ok) { continue; }
+                let ev = eval_bsdf(h, spec_p, v, f.l);
+                let value = ((ev.diff + ev.spec) * lit + ev.spec * card) * f.term_w;
+                if (max3(value) <= 1.0e-6) { continue; }
+                origin = f.origin;
+                clear = value * share;
+                behind = clear;
+                if (lp > 0.0) {
+                    // A bounced ray can hit this light too: share the work with it, and past
+                    // glass take only the diffuse part; the ray, which bends, finds the rest.
+                    clear *= power_heuristic(lp, ev.pdf);
+                    behind = ev.diff * lit * f.term_w * share;
                 }
             }
+            let sh = shadow(origin, ld, reach);
+            if (sh.blocked) { continue; }
+            var c = through * clear;
+            if (sh.glass) { c = through * behind * sh.pass_through; }
+            out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
+        }
+
+        if (glass_event) {
             let next = sample_glass(h, v);
             if (!next.ok) { break; }
             d = safe_norm(tx * next.l.x + ty * next.l.y + n * next.l.z);
@@ -1290,98 +1357,12 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             }
             continue;
         }
-        if (closing) { break; }
         if (!guided) {
             guided = true;
             g_alb = h.base;
             g_nrm = n;
             g_depth = h.t;
         }
-        let spec_p = specular_probability(h, v);
-        let start = h.p + h.ng * (1.0e-4 + h.t * 2.0e-6);
-
-        // Next-event estimation on softboxes.
-        if (p.cfg.z > 0u) {
-            let pick_l = rand();
-            let ul = rand();
-            let vl = rand();
-            let ld = env_sample(pick_l, ul, vl);
-            let f = facing(h, tx, ty, start, ld);
-            if (f.ok) {
-                let ev = eval_bsdf(h, spec_p, v, f.l);
-                let lp = env_pdf(ld);
-                let env_lc = env_box_radiance(ld);
-                let val = ((ev.diff + ev.spec) * env_lc.lit + ev.spec * env_lc.card) * f.term_w;
-                if (lp > 0.0 && max3(val) > 1.0e-6) {
-                    let sh = shadow(f.origin, ld, 1.0e30);
-                    if (!sh.blocked) {
-                        var c = through * val * (power_heuristic(lp, ev.pdf) / lp);
-                        // Straight through glass only the diffuse share is taken; the bounced
-                        // ray, which bends, finds the specular one.
-                        if (sh.glass) {
-                            let seen = ev.diff * env_lc.lit * f.term_w;
-                            c = through * seen * sh.pass_through * (1.0 / lp);
-                        }
-                        out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
-                    }
-                }
-            }
-        }
-
-        // Direct light from the environment map.
-        if (p.env_tables.w != 0u) {
-            let ul = rand();
-            let vl = rand();
-            let es = env_map_sample(ul, vl);
-            if (es.pdf > 0.0) {
-                let f = facing(h, tx, ty, start, es.d);
-                if (f.ok) {
-                    let ev = eval_bsdf(h, spec_p, v, f.l);
-                    let val = (ev.diff + ev.spec) * env_map_radiance(es.d) * f.term_w;
-                    if (max3(val) > 1.0e-6) {
-                        let sh = shadow(f.origin, es.d, 1.0e30);
-                        if (!sh.blocked) {
-                            var c = through * val * (power_heuristic(es.pdf, ev.pdf) / es.pdf);
-                            if (sh.glass) {
-                                let seen = ev.diff * env_map_radiance(es.d) * f.term_w;
-                                c = through * seen * sh.pass_through * (1.0 / es.pdf);
-                            }
-                            out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Direct light from the local lights.
-        for (var i = 0u; i < p.scene.y; i++) {
-            var u1 = 0.0;
-            var u2 = 0.0;
-            if (light_needs_random(i)) {
-                u1 = rand();
-                u2 = rand();
-            }
-            let ls = sample_light(i, start, u1, u2);
-            if (!ls.ok) { continue; }
-            let f = facing(h, tx, ty, start, ls.dir);
-            if (!f.ok) { continue; }
-            let ev = eval_bsdf(h, spec_p, v, f.l);
-            let val = (ev.diff + ev.spec) * ls.value * f.term_w;
-            if (max3(val) <= 1.0e-6) { continue; }
-            let sh = shadow(f.origin, ls.dir, ls.distance);
-            if (sh.blocked) { continue; }
-            var w = 1.0;
-            if (ls.pdf > 0.0 && !sh.glass) { w = power_heuristic(ls.pdf, ev.pdf); }
-            var c = through * val * w;
-            if (sh.glass) {
-                // A light that bounced rays can hit leaves its specular share to them.
-                var seen = val;
-                if (ls.pdf > 0.0) { seen = ev.diff * ls.value * f.term_w; }
-                c = through * seen * sh.pass_through;
-            }
-            out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
-        }
-
         let pick_b = rand();
         let ub = rand();
         let vb = rand();
