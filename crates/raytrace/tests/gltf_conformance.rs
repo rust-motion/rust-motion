@@ -1272,3 +1272,71 @@ fn gpu_backends_light_the_scene_with_punctual_lights() {
     let without = assert_gpu_matches_cpu(&dark, 0.012);
     assert!(unlit_mean(&pictures[0]) > unlit_mean(&without[0]) + 3.0);
 }
+
+/// Models ship 4K textures: DamagedHelmet alone has five 2048x2048 images.
+#[test]
+fn a_4096_square_texture_loads() {
+    let png = encode_png_rgba8(4096, 4096, &vec![128; 4096 * 4096 * 4]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let json = textured_square(
+        &format!(
+            r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+               "textures": [{{"source": 0}}],
+               "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}]"#
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("a 4K texture fits");
+    assert_eq!(asset.textures[0].width, 4096);
+}
+
+/// Textures past wgpu's default storage binding (128 MiB) still render, or are refused by name
+/// on an adapter that cannot bind them.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_bvh_binds_textures_larger_than_the_default_limit() {
+    use rust_motion_raytrace::{TraceBackend, Tracer};
+
+    let png = encode_png_rgba8(3000, 3000, &vec![200; 3000 * 3000 * 4]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let json = textured_square(
+        &format!(
+            r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+               "textures": [{{"source": 0}}],
+               "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}]"#
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("loads");
+    let art = rust_motion_raytrace::Artwork {
+        scene: asset.build_scene(None, 0.0).expect("scene builds"),
+        camera: asset.default_camera(),
+        grade: rust_motion_raytrace::Grade {
+            exposure: 1.0,
+            bloom: 0.0,
+            vignette: 0.0,
+            saturation: 1.0,
+            tonemap: ToneMap::Standard,
+        },
+        width: 16,
+        height: 16,
+        seed: 1,
+    };
+    let settings = Settings {
+        width: 16,
+        height: 16,
+        spp: 4,
+        noise: 0.0,
+        depth: 2,
+        seed: 1,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let Ok(mut tracer) = Tracer::new(TraceBackend::GpuBvh) else {
+        return;
+    };
+    match tracer.render(&art, &settings, false) {
+        Ok(picture) => assert_eq!(picture.len(), 16 * 16 * 3),
+        Err(error) => assert!(error.contains("binding"), "{error}"),
+    }
+}

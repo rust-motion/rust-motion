@@ -57,6 +57,7 @@
 
 - **Camera moves keep small and top-down scenes framed** in the path tracer: an animated camera closer than half a metre was pushed back out to it, and a view from above was tilted to 77 degrees. An orbit of such a view turns the picture.
 - **glTF metals render as coloured metal** in the 3D path tracer: they reflect their base colour and have no diffuse layer.
+- **glTF models with large textures** were refused: texture memory was capped at 256 MiB, less than one 4096×4096 image, and `gpu-bvh` could not bind more than 128 MiB. The importer now allows 1 GiB of assets, and `gpu-bvh` uses the adapter's own binding limit, refusing what exceeds it instead of panicking.
 - **Normal maps on glTF meshes without `TANGENT`** were upside down: the computed bitangent pointed down the image instead of up. `MeshData::compute_tangents` now follows the glTF `TANGENT` convention.
 - **glTF material factors**: `metallicFactor` and `roughnessFactor` were ignored when the material had a `metallicRoughnessTexture`, and a material without `baseColorFactor` was drawn grey (0.8) instead of white.
 - **The CPU path tracer overflowed its stack** on a scene without any instance.

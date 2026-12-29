@@ -35,6 +35,9 @@ const GLB_CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
 
 const MAX_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_DECODED_BYTES: usize = 256 * 1024 * 1024;
+/// Buffers, textures and morph targets together. Texels are kept as four floats, so this holds
+/// sixteen 2048x2048 textures.
+const MAX_TOTAL_ASSET_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_ACCESSOR_COUNT: usize = 2_000_000;
 const MAX_TOTAL_VERTICES: usize = 2_000_000;
 const MAX_TOTAL_INDICES: usize = 12_000_000;
@@ -896,10 +899,10 @@ fn decode_image_bytes(
     wrap_v: WrapMode,
     total_decoded_bytes: &mut usize,
 ) -> Result<Arc<TextureImage>, GltfError> {
-    let remaining_budget = MAX_TOTAL_DECODED_BYTES.saturating_sub(*total_decoded_bytes);
+    let remaining_budget = MAX_TOTAL_ASSET_BYTES.saturating_sub(*total_decoded_bytes);
     if remaining_budget == 0 {
         return Err(GltfError::LimitExceeded(
-            "cumulative asset memory exceeds 256 MiB cap",
+            "cumulative asset memory exceeds 1 GiB cap",
         ));
     }
     let mut limits = image::Limits::default();
@@ -933,9 +936,9 @@ fn decode_image_bytes(
     let next_total = total_decoded_bytes
         .checked_add(float_rgba_bytes)
         .ok_or(GltfError::LimitExceeded("cumulative asset memory overflow"))?;
-    if next_total > MAX_TOTAL_DECODED_BYTES {
+    if next_total > MAX_TOTAL_ASSET_BYTES {
         return Err(GltfError::LimitExceeded(
-            "cumulative asset memory exceeds 256 MiB cap",
+            "cumulative asset memory exceeds 1 GiB cap",
         ));
     }
 
@@ -1357,9 +1360,9 @@ fn parse_raw_gltf(
                 total_decoded_bytes = total_decoded_bytes
                     .checked_add((pos_deltas.len() + nrm_deltas.len()) * std::mem::size_of::<V3>())
                     .ok_or(GltfError::LimitExceeded("morph target memory overflow"))?;
-                if total_decoded_bytes > MAX_TOTAL_DECODED_BYTES {
+                if total_decoded_bytes > MAX_TOTAL_ASSET_BYTES {
                     return Err(GltfError::LimitExceeded(
-                        "cumulative asset memory exceeds 256 MiB cap",
+                        "cumulative asset memory exceeds 1 GiB cap",
                     ));
                 }
                 morph_targets.push(MorphTarget {

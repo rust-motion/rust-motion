@@ -569,11 +569,18 @@ impl GpuBvhSession {
         }))
         .ok_or(GpuError::NoAdapter)?;
         let info = adapter.get_info();
+        // Geometry and textures go in storage buffers, which the defaults cap at 128 MiB.
+        let available = adapter.limits();
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: available.max_storage_buffer_binding_size,
+            max_buffer_size: available.max_buffer_size,
+            ..wgpu::Limits::default()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("raytrace_bvh_device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -660,6 +667,25 @@ impl GpuBvhSession {
         if scene.has_unsupported_gpu_materials() {
             return Err(GpuError::Unsupported(
                 "gpu-bvh backend does not support this custom MaterialGraph topology; use --backend cpu",
+            ));
+        }
+        let limits = self.device.limits();
+        let largest = [
+            std::mem::size_of_val(flat.nodes.as_slice()),
+            std::mem::size_of_val(flat.tris.as_slice()),
+            std::mem::size_of_val(flat.instances.as_slice()),
+            std::mem::size_of_val(flat.materials.as_slice()),
+            std::mem::size_of_val(flat.tex_combined.as_slice()),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0) as u64;
+        if largest > u64::from(limits.max_storage_buffer_binding_size)
+            || largest > limits.max_buffer_size
+        {
+            return Err(GpuError::Unsupported(
+                "gpu-bvh: the scene is larger than the adapter's storage buffer binding size; \
+                 use --backend cpu or metal-rt",
             ));
         }
         let pipeline = self.pipeline(Features::of(&flat.tables))?;
