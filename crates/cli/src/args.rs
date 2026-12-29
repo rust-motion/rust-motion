@@ -779,6 +779,17 @@ pub enum Scene3dToneMap {
     Agx,
     /// Blender 4.x AgX with the Punchy contrast/saturation look.
     AgxPunchy,
+    /// No curve: brighter than the screen shows is clipped, as in the preview renderer.
+    Standard,
+}
+
+/// Which renderer draws a version 1 scene document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Scene3dRenderer {
+    /// The CPU rasterizer that the studio and the MCP server show.
+    Preview,
+    /// The path tracer.
+    Path,
 }
 
 /// Path-tracing backend selection for CPU-oracle scenes (`hearts`, `quill`, v2 CPU documents).
@@ -790,7 +801,7 @@ pub enum Scene3dBackend {
     /// Unified cross-vendor WGSL TLAS+BLAS SAH-BVH path tracer (`--features gpu`).
     #[value(name = "gpu-bvh", alias = "gpu")]
     GpuBvh,
-    /// Reserved for native Apple Silicon MetalRT hardware acceleration (not yet implemented).
+    /// Apple Silicon hardware ray tracing with MetalRT (`--features metal`).
     #[value(name = "metal-rt")]
     MetalRt,
     /// Reserved for NVIDIA OptiX hardware acceleration (not yet implemented).
@@ -800,7 +811,8 @@ pub enum Scene3dBackend {
 /// Arguments for `rust-motion scene3d render`.
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct Scene3dRenderArgs {
-    /// Path to a scene document JSON (version 1 or 2). Omit when using --preset.
+    /// Path to a scene document JSON (version 1 or 2), or to a `.glb` or self-contained `.gltf`
+    /// model, which is path traced. Omit when using --preset.
     #[arg(required_unless_present = "preset", conflicts_with = "preset")]
     pub document: Option<PathBuf>,
 
@@ -852,9 +864,10 @@ pub struct Scene3dRenderArgs {
     #[arg(long)]
     pub denoise: bool,
 
-    /// Tone-mapping curve: neutral (default), agx or agx-punchy (Blender 4.x AgX).
-    #[arg(long, value_enum, default_value_t = Scene3dToneMap::Neutral)]
-    pub tonemap: Scene3dToneMap,
+    /// Tone-mapping curve: neutral (default), agx, agx-punchy (Blender 4.x AgX) or standard (no
+    /// curve, the default for a version 1 scene document).
+    #[arg(long, value_enum)]
+    pub tonemap: Option<Scene3dToneMap>,
 
     /// Enable multi-scattering GGX energy compensation on the CPU path tracer (Cycles `multi_ggx`).
     #[arg(long, default_value_t = false)]
@@ -896,9 +909,43 @@ pub struct Scene3dRenderArgs {
     #[arg(long, default_value_t = 18)]
     pub crf: u32,
 
-    /// Path-tracing backend for CPU-oracle scenes: cpu (default), gpu-bvh (wgpu compute BVH).
+    /// Equirectangular image (Radiance .hdr, PNG or JPEG) that replaces the sky and lights a
+    /// path-traced scene. The up axis is +Z and the middle column looks along +Y.
+    #[arg(long, value_name = "PATH")]
+    pub env_map: Option<PathBuf>,
+
+    /// Factor on every texel of the environment map (default 1).
+    #[arg(long, requires = "env_map")]
+    pub env_intensity: Option<f32>,
+
+    /// Turns the environment map counter-clockwise about the up axis, in degrees.
+    #[arg(long, requires = "env_map", allow_negative_numbers = true)]
+    pub env_rotation: Option<f32>,
+
+    /// Renderer of a version 1 scene document: preview (default, the CPU rasterizer of the studio)
+    /// or path (the path tracer, which takes the options of this command). Version 2 documents and
+    /// presets are always path traced.
+    #[arg(long, value_enum)]
+    pub renderer: Option<Scene3dRenderer>,
+
+    /// Path-tracing backend for CPU-oracle scenes: cpu (default), gpu-bvh (wgpu compute BVH)
+    /// or metal-rt (Apple ray-tracing hardware).
     #[arg(long, value_enum, default_value_t = Scene3dBackend::Cpu)]
     pub backend: Scene3dBackend,
+
+    /// Animation clip of a glTF model to pose or play (default 0, when it has one).
+    #[arg(long, value_name = "INDEX")]
+    pub clip: Option<usize>,
+
+    /// Motion blur of a path-traced animation: the part of a frame's time that the shutter is
+    /// open, over 0 and at most 1 (0.5 is the 180 degrees of a film camera).
+    #[arg(long, value_name = "SHUTTER")]
+    pub motion_blur: Option<f32>,
+
+    /// The moments that an open shutter is traced at, 2 to 64, which share the samples
+    /// (default 8).
+    #[arg(long, value_name = "N", requires = "motion_blur")]
+    pub motion_steps: Option<u32>,
 
     /// Output path: `.png` for a still, `.mp4`/`.m4v`/`.mov` for video, or a directory/`frame_%04d.png` for a frame sequence.
     #[arg(long, short, alias = "output")]
@@ -922,9 +969,12 @@ impl Scene3dRenderArgs {
             exposure: 1.0,
             aperture: 1.0,
             denoise: false,
-            tonemap: Scene3dToneMap::Neutral,
+            tonemap: None,
             multi_ggx: false,
             shadow_terminator: 0.0,
+            clip: None,
+            motion_blur: None,
+            motion_steps: None,
             duration: None,
             fps: None,
             loop_seamless: false,
@@ -933,6 +983,10 @@ impl Scene3dRenderArgs {
             keep_frames: false,
             resume: false,
             crf: 18,
+            env_map: None,
+            env_intensity: None,
+            env_rotation: None,
+            renderer: None,
             backend: Scene3dBackend::Cpu,
             out,
         }

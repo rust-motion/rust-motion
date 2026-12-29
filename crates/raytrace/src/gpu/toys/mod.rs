@@ -59,6 +59,7 @@ pub(super) fn render_with_session(
         width: width as usize,
         height: height as usize,
         max_spp: spp,
+        mean_spp: f64::from(spp),
         seed,
         adapter: session.adapter.clone(),
         denoised: denoise,

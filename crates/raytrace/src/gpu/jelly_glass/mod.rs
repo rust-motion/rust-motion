@@ -34,10 +34,7 @@ pub(super) struct JellyGlassSession {
 
 impl JellyGlassSession {
     pub fn new(shader_body: &str) -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
+        let instance = crate::gpu::instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
@@ -198,6 +195,7 @@ impl JellyGlassSession {
             width: width as usize,
             height: height as usize,
             max_spp: spp,
+            mean_spp: f64::from(spp),
             seed,
             adapter: self.adapter.clone(),
             denoised: false,
