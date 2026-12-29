@@ -56,6 +56,7 @@
 
 ### Fixed
 
+- **`gpu-bvh` animations kept a node where an action had left it** once no action moved it any more, for example after its shot ended; the `cpu` and `metal-rt` backends drew it at rest.
 - **Camera moves keep small and top-down scenes framed** in the path tracer: an animated camera closer than half a metre was pushed back out to it, and a view from above was tilted to 77 degrees. An orbit of such a view turns the picture.
 - **glTF metals render as coloured metal** in the 3D path tracer: they reflect their base colour and have no diffuse layer.
 - **glTF models with large textures** were refused: texture memory was capped at 256 MiB, less than one 4096×4096 image, and `gpu-bvh` could not bind more than 128 MiB. The importer now allows 1 GiB of assets, and `gpu-bvh` uses the adapter's own binding limit, refusing what exceeds it instead of panicking.

@@ -578,3 +578,43 @@ fn a_noise_threshold_stops_the_gpu_backends_early() {
         }
     }
 }
+
+#[test]
+fn a_node_that_comes_to_rest_is_drawn_at_rest_by_gpu_bvh() {
+    let dir = tempfile::tempdir().unwrap();
+    // Frames at 0, 1/3, 2/3 and 1 s: the heart floats in the second one only.
+    let scene = json!({
+        "version": 2,
+        "viewport": { "width": 64, "height": 48 },
+        "nodes": [ { "id": "a", "shape": { "type": "inflate", "outline": { "name": "heart" } } } ],
+        "timeline": {
+            "duration": 1.0,
+            "fps": 4,
+            "loop": false,
+            "shots": [
+                { "from": 0.0, "to": 0.5,
+                  "actions": [ { "target": "a", "verb": "float", "amount": 0.6 } ] }
+            ]
+        }
+    });
+    std::fs::write(dir.path().join("scene.json"), scene.to_string()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-motion"))
+        .args(["scene3d", "render", "scene.json", "-o", "frames"])
+        .args(["--backend", "gpu-bvh", "--spp", "4"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    if stderr(&output).contains("no GPU adapter") {
+        return;
+    }
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let frame = |n: u32| {
+        image::open(dir.path().join(format!("frames/frame_{n:04}.png")))
+            .unwrap()
+            .into_rgb8()
+    };
+    assert_ne!(frame(0), frame(1), "the heart floats");
+    assert!(frame(0) == frame(3), "the heart is back where it began");
+}

@@ -17,9 +17,9 @@ use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
 use rust_motion_raytrace::FrameState;
 use rust_motion_raytrace::{
     analyze_rgb, art, load_glb, load_gltf_json, parse_any_document, render_artwork,
-    resolve_overrides, Artwork, CameraMotion, CameraMove, DocumentError, DocumentFamily, EnvMap,
-    ExtDocument, FrameReport, Grade, ParsedDocument, SampleOverrides, Scene, Shot, Tier, Timeline,
-    ToneMap,
+    resolve_overrides, Affine, Artwork, CameraMotion, CameraMove, DocumentError, DocumentFamily,
+    EnvMap, ExtDocument, Film, FrameReport, Grade, ParsedDocument, SampleOverrides, Scene,
+    Settings, Shot, Tier, Timeline, ToneMap, TraceBackend, Tracer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -56,6 +56,14 @@ impl Scene3dFailure {
             exit_code: EXIT_GENERAL_ERROR,
             message: message.into(),
             code: Some("io"),
+        }
+    }
+
+    fn render(message: String) -> Self {
+        Self {
+            exit_code: EXIT_GENERAL_ERROR,
+            message,
+            code: None,
         }
     }
 
@@ -1647,146 +1655,114 @@ fn backend_label(backend: Scene3dBackend) -> &'static str {
     }
 }
 
-/// Reusable backend session for multi-frame CPU-oracle animations (`cpu`, `gpu-bvh`, `metal-rt`).
-/// Compiles shaders, initializes the GPU device and flattens static BVH geometry once per run.
 enum AnimBackendSession {
-    Cpu,
+    Cpu(Tracer),
     #[cfg(feature = "gpu")]
     GpuBvh {
         session: Box<GpuBvhSession>,
-        flattened: Box<rust_motion_raytrace::gpu::FlattenedScene>,
-        denoise: bool,
+        /// The flattened scene, and the instance transforms it was made from.
+        flattened: Option<(Vec<Affine>, Box<rust_motion_raytrace::gpu::FlattenedScene>)>,
     },
     #[cfg(all(target_os = "macos", feature = "metal"))]
     MetalRt {
         session: rust_motion_raytrace::gpu::MetalRtSession,
-        denoise: bool,
     },
 }
 
+fn instance_transforms(scene: &Scene) -> Vec<Affine> {
+    (0..scene.instance_count())
+        .filter_map(|i| scene.instance_transform(i))
+        .collect()
+}
+
 impl AnimBackendSession {
-    fn new(
-        backend: Scene3dBackend,
-        artwork: &Artwork,
-        denoise: bool,
-    ) -> Result<Self, Scene3dFailure> {
+    fn new(backend: Scene3dBackend) -> Result<Self, Scene3dFailure> {
         match backend {
-            Scene3dBackend::Cpu => Ok(Self::Cpu),
+            Scene3dBackend::Cpu => Ok(Self::Cpu(
+                Tracer::new(TraceBackend::Cpu).map_err(Scene3dFailure::render)?,
+            )),
             #[cfg(feature = "gpu")]
-            Scene3dBackend::GpuBvh => {
-                let session =
-                    Box::new(GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?);
-                let flattened = Box::new(rust_motion_raytrace::gpu::flatten_scene(&artwork.scene));
-                Ok(Self::GpuBvh {
-                    session,
-                    flattened,
-                    denoise,
-                })
-            }
+            Scene3dBackend::GpuBvh => Ok(Self::GpuBvh {
+                session: Box::new(GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?),
+                flattened: None,
+            }),
             #[cfg(all(target_os = "macos", feature = "metal"))]
             Scene3dBackend::MetalRt => {
                 let session =
                     rust_motion_raytrace::gpu::MetalRtSession::new().map_err(gpu_failure)?;
-                Ok(Self::MetalRt { session, denoise })
+                Ok(Self::MetalRt { session })
             }
             #[cfg(not(all(target_os = "macos", feature = "metal")))]
-            Scene3dBackend::MetalRt => {
-                let _ = (artwork, denoise);
-                Err(Scene3dFailure {
-                    exit_code: EXIT_GENERAL_ERROR,
-                    message: "backend `metal-rt` requires macOS and --features metal".to_string(),
-                    code: Some("metal_rt_unavailable"),
-                })
-            }
+            Scene3dBackend::MetalRt => Err(Scene3dFailure {
+                exit_code: EXIT_GENERAL_ERROR,
+                message: "backend `metal-rt` requires macOS and --features metal".to_string(),
+                code: Some("metal_rt_unavailable"),
+            }),
             #[cfg(feature = "gpu")]
             Scene3dBackend::Optix => {
                 let _ = GpuBvhSession::new(AccelBackend::Optix).map_err(gpu_failure)?;
                 unreachable!()
             }
             #[cfg(not(feature = "gpu"))]
-            Scene3dBackend::GpuBvh | Scene3dBackend::Optix => {
-                let _ = (artwork, denoise);
-                Err(Scene3dFailure {
-                    exit_code: EXIT_GENERAL_ERROR,
-                    message: format!(
-                        "backend `{backend:?}` needs a GPU build: rebuild with --features gpu"
-                    ),
-                    code: Some("gpu_unavailable"),
-                })
-            }
+            Scene3dBackend::GpuBvh | Scene3dBackend::Optix => Err(Scene3dFailure {
+                exit_code: EXIT_GENERAL_ERROR,
+                message: format!(
+                    "backend `{backend:?}` needs a GPU build: rebuild with --features gpu"
+                ),
+                code: Some("gpu_unavailable"),
+            }),
+        }
+    }
+
+    /// Forgets what was built for a scene that has been replaced by another one.
+    fn scene_replaced(&mut self) {
+        #[cfg(feature = "gpu")]
+        if let Self::GpuBvh { flattened, .. } = self {
+            *flattened = None;
         }
     }
 
     fn adapter(&self) -> Option<&str> {
         match self {
-            Self::Cpu => None,
+            Self::Cpu(_) => None,
             #[cfg(feature = "gpu")]
             Self::GpuBvh { session, .. } => Some(&session.adapter),
             #[cfg(all(target_os = "macos", feature = "metal"))]
-            Self::MetalRt { session, .. } => Some(&session.adapter),
+            Self::MetalRt { session } => Some(&session.adapter),
         }
     }
 
-    fn render_frame(
+    /// Path traces the scene as it stands. `guides` keeps what the denoiser needs.
+    fn trace(
         &mut self,
         artwork: &Artwork,
-        tier: Tier,
-        seed: u32,
-        overrides: SampleOverrides,
-    ) -> Result<rust_motion_raytrace::Rendered, Scene3dFailure> {
+        settings: &Settings,
+        guides: bool,
+    ) -> Result<Film, Scene3dFailure> {
         match self {
-            Self::Cpu => Ok(render_artwork(artwork, tier, Some(seed), overrides)),
+            Self::Cpu(tracer) => tracer
+                .trace(artwork, settings, guides)
+                .map_err(Scene3dFailure::render),
             #[cfg(feature = "gpu")]
-            Self::GpuBvh {
-                session,
-                flattened,
-                denoise,
-            } => {
-                let (settings, grade) = resolve_overrides(artwork, tier, Some(seed), overrides);
-                let out = session
-                    .try_render_flattened(
-                        &artwork.scene,
-                        flattened,
-                        &artwork.camera,
-                        &settings,
-                        &grade,
-                        *denoise,
-                    )
-                    .map_err(gpu_render_failure)?;
-                Ok(rust_motion_raytrace::Rendered {
-                    rgb: out.rgb,
-                    width: out.width,
-                    height: out.height,
-                    max_spp: out.max_spp,
-                    mean_spp: out.mean_spp,
-                    depth: settings.depth,
-                })
+            Self::GpuBvh { session, flattened } => {
+                let transforms = instance_transforms(&artwork.scene);
+                if !matches!(flattened, Some((built_for, _)) if *built_for == transforms) {
+                    let scene = rust_motion_raytrace::gpu::flatten_scene(&artwork.scene);
+                    *flattened = Some((transforms, Box::new(scene)));
+                }
+                let (_, scene) = flattened.as_ref().expect("flattened above");
+                session
+                    .try_trace_flattened(&artwork.scene, scene, &artwork.camera, settings, guides)
+                    .map_err(gpu_render_failure)
             }
             #[cfg(all(target_os = "macos", feature = "metal"))]
-            Self::MetalRt { session, denoise } => {
-                let (settings, grade) = resolve_overrides(artwork, tier, Some(seed), overrides);
-                let out = session
-                    .try_render_scene_cached(
-                        &artwork.scene,
-                        &artwork.camera,
-                        &settings,
-                        &grade,
-                        *denoise,
-                    )
-                    .map_err(|msg| Scene3dFailure {
-                        exit_code: EXIT_GENERAL_ERROR,
-                        message: msg.to_string(),
-                        code: Some("material_graph_unsupported"),
-                    })?;
-                Ok(rust_motion_raytrace::Rendered {
-                    rgb: out.rgb,
-                    width: out.width,
-                    height: out.height,
-                    max_spp: out.max_spp,
-                    mean_spp: out.mean_spp,
-                    depth: settings.depth,
-                })
-            }
+            Self::MetalRt { session } => session
+                .try_trace_cached(&artwork.scene, &artwork.camera, settings, guides)
+                .map_err(|msg| Scene3dFailure {
+                    exit_code: EXIT_GENERAL_ERROR,
+                    message: msg.to_string(),
+                    code: Some("material_graph_unsupported"),
+                }),
         }
     }
 }
@@ -2123,15 +2099,11 @@ fn run_cpu_render_inner(
     let node_names: Vec<&str> = node_names_owned.iter().map(String::as_str).collect();
     rust_motion_raytrace::validate_timeline_targets(&tl, &node_names)
         .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
-    let transforms_of = |scene: &Scene| -> Vec<rust_motion_raytrace::Affine> {
-        (0..scene.instance_count())
-            .filter_map(|i| scene.instance_transform(i))
-            .collect()
-    };
-    let mut base_transforms = transforms_of(&artwork.scene);
+    let mut base_transforms = instance_transforms(&artwork.scene);
 
-    // Build reusable backend session (and pre-flattened BVH for gpu-bvh) ONCE per animation.
-    let mut anim_session = AnimBackendSession::new(args.backend, &artwork, use_denoise)?;
+    // Start the backend ONCE per animation.
+    let mut anim_session = AnimBackendSession::new(args.backend)?;
+    let (settings, grade) = resolve_overrides(&artwork, tier, Some(seed), overrides);
 
     let base_cam = match world_up {
         WorldUp::Camera => artwork.camera,
@@ -2160,11 +2132,8 @@ fn run_cpu_render_inner(
             // The environment may have been replaced by --env-map.
             std::mem::swap(&mut scene.env, &mut artwork.scene.env);
             artwork.scene = scene;
-            base_transforms = transforms_of(&artwork.scene);
-            #[cfg(feature = "gpu")]
-            if let AnimBackendSession::GpuBvh { flattened, .. } = &mut anim_session {
-                **flattened = rust_motion_raytrace::gpu::flatten_scene(&artwork.scene);
-            }
+            base_transforms = instance_transforms(&artwork.scene);
+            anim_session.scene_replaced();
         }
         let evaluated =
             rust_motion_raytrace::compile_timeline_frame(&tl, frame, base_cam, &node_names)
@@ -2174,27 +2143,24 @@ fn run_cpu_render_inner(
             WorldUp::Camera => camera,
             WorldUp::Z => rust_motion_raytrace::scene_document::from_timeline_camera(camera),
         };
-        let moved = rust_motion_raytrace::apply_evaluated_nodes(
+        rust_motion_raytrace::apply_evaluated_nodes(
             &mut artwork.scene,
             &base_transforms,
             &evaluated,
         );
-        // Re-flatten TLAS for gpu-bvh only when object transforms actually moved.
-        #[cfg(feature = "gpu")]
-        if moved > 0 {
-            if let AnimBackendSession::GpuBvh { flattened, .. } = &mut anim_session {
-                **flattened = rust_motion_raytrace::gpu::flatten_scene(&artwork.scene);
-            }
-        }
-        let _ = moved;
-        let rendered = anim_session.render_frame(&artwork, tier, seed, overrides)?;
-        write_png_atomic(&frame_path, &rendered.rgb, rendered.width, rendered.height)?;
+        let film = anim_session.trace(&artwork, &settings, use_denoise)?;
+        write_png_atomic(
+            &frame_path,
+            &film.develop(&grade, use_denoise),
+            film.width(),
+            film.height(),
+        )?;
         record_completed_frame(
             &mut manifest,
             frame,
             &frame_path,
-            rendered.width,
-            rendered.height,
+            film.width(),
+            film.height(),
             device_label,
         )?;
         save_manifest(frames_dir, &manifest)?;
