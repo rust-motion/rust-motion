@@ -40,8 +40,9 @@ importing `.blend` files, binary assets in the repository.
   block light.
 - **Environment maps**: equirectangular HDR, +Z up, importance sampled from luminance times
   `sin(theta)`, combined with BSDF sampling by multiple importance sampling.
-- **GPU** stays within eight storage buffers; lights and the environment share the texture
-  data buffer.
+- **GPU**: `gpu-bvh` stays within eight storage buffers, so lights and the environment share
+  its texture data buffer; `metal-rt` gives them a buffer of their own and applies cutouts in
+  an intersection function.
 
 ## B. One scene path
 

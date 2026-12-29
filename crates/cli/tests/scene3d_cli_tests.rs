@@ -700,3 +700,99 @@ fn scene3d_inspect_reports_quantitative_critique_json() {
     assert!(v["center_to_border_focus"].as_f64().is_some());
     assert!(v["warnings"].is_array());
 }
+
+#[test]
+fn scene3d_env_map_lights_the_path_traced_scene() {
+    let dir = tmp_dir("env_map");
+    let doc = tiny_document(&dir);
+    let map = dir.join("sky.png");
+    image::RgbImage::from_fn(16, 8, |_, y| {
+        if y < 4 {
+            image::Rgb([20, 60, 255])
+        } else {
+            image::Rgb([10, 10, 10])
+        }
+    })
+    .save(&map)
+    .unwrap();
+    let render = |name: &str, extra: &[&str]| {
+        let out = dir.join(name);
+        let mut args = vec![
+            "scene3d",
+            "render",
+            doc.to_str().unwrap(),
+            "--tier",
+            "sketch",
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+        image::open(&out).unwrap().to_rgb8().into_raw()
+    };
+
+    let plain = render("plain.png", &[]);
+    let lit = render("lit.png", &["--env-map", map.to_str().unwrap()]);
+    let dimmed = render(
+        "dimmed.png",
+        &[
+            "--env-map",
+            map.to_str().unwrap(),
+            "--env-intensity",
+            "0.2",
+            "--env-rotation",
+            "-90",
+        ],
+    );
+    assert_ne!(plain, lit, "the map changes the picture");
+    let sum = |pixels: &[u8]| pixels.iter().map(|&v| u64::from(v)).sum::<u64>();
+    assert!(sum(&dimmed) < sum(&lit), "a dimmer map gives less light");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn scene3d_env_map_rejects_what_it_cannot_use() {
+    let dir = tmp_dir("env_map_errors");
+    let doc = tiny_document(&dir);
+    let doc = doc.to_str().unwrap();
+    let out = dir.join("never.png");
+    let out = out.to_str().unwrap();
+    let broken = dir.join("broken.hdr");
+    fs::write(&broken, "not an image").unwrap();
+    let broken = broken.to_str().unwrap();
+    let missing = dir.join("missing.hdr");
+    let missing = missing.to_str().unwrap();
+    let v1 = repo_root().join("examples/scene3d/cup-table-lamp.json");
+    let v1 = v1.to_str().unwrap();
+
+    for args in [
+        vec!["scene3d", "render", doc, "--out", out, "--env-map", broken],
+        vec!["scene3d", "render", doc, "--out", out, "--env-map", missing],
+        vec![
+            "scene3d",
+            "render",
+            doc,
+            "--out",
+            out,
+            "--env-intensity",
+            "2",
+        ],
+        vec!["scene3d", "render", v1, "--out", out, "--env-map", broken],
+        vec![
+            "scene3d",
+            "render",
+            "--preset",
+            "glass",
+            "--out",
+            out,
+            "--env-map",
+            broken,
+        ],
+    ] {
+        let output = run(&args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+    }
+    assert!(!PathBuf::from(out).exists());
+    fs::remove_dir_all(&dir).unwrap();
+}

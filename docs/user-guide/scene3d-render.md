@@ -104,6 +104,37 @@ cargo run -p rust-motion-cli --features gpu -- scene3d render examples/3d/dioram
   --spp 32 --denoise --tonemap agx-punchy -o out/diorama-v4.png
 ```
 
+## Materials, lights and environment
+
+The path tracer draws the same scene on `cpu`, `gpu-bvh` and `metal-rt`, and tests compare the
+GPU backends with the CPU reference.
+
+| Feature | What it does | How a scene gets it |
+|---|---|---|
+| Glass | Rough dielectric with refraction, total internal reflection and absorption inside a solid; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
+| Metal | Reflects its own colour, without a diffuse layer | `Material::metallic`; glTF `metallicFactor` |
+| Cutout | Points whose alpha is below the cutoff are not there, for camera and shadow rays | `MaterialGraph::cutout`; glTF `alphaMode: MASK` |
+| Unlit | Shows the base colour as it is | `Material::unlit` |
+| Local lights | Point, spot, directional and rectangular area lights | `SceneBuilder::light` |
+| Environment map | Replaces the gradient sky and is importance sampled | `--env-map`, or `Environment::with_map` |
+
+Version 2 documents do not have words for glass, cutouts or local lights yet. They come from glTF
+files and the Rust API.
+
+`--env-map` takes an equirectangular image for `hearts`, `quill` and version 2 CPU documents. A
+Radiance `.hdr` file is read as linear light; a PNG or JPEG is decoded from sRGB. +Z is up, the
+top row is the zenith and the middle column looks along +Y. `--env-intensity` multiplies the map
+and `--env-rotation` turns it about the up axis, in degrees. The softboxes of the look stay in
+the scene.
+
+```bash
+cargo run --release -p rust-motion-cli -- scene3d render --preset hearts \
+  --env-map sky.hdr --env-intensity 0.6 --env-rotation 90 -o out/hearts-sky.png
+```
+
+Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
+taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced.
+
 ## Quick start
 
 From the repository root:
@@ -290,6 +321,9 @@ Other typed codes: `missing_field`, `invalid_value`, `invalid_color`, `duplicate
 ## Status
 
 Implemented:
+
+- Glass, metals, cutouts, local lights and environment maps on all three path-tracing backends
+  (see [Materials, lights and environment](#materials-lights-and-environment)).
 
 - `rust-motion-raytrace`: CPU reference path tracer (GGX coat + Lambert, softbox NEE/MIS,
   thin-lens camera), post, M1 document parser, `hearts`/`quill` artworks, and behind the optional

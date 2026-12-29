@@ -514,6 +514,8 @@ A failed call has `isError` set and a text that starts with `Error: [code]`, wit
 
 `check`, `explain` and `inspect` read version 2 documents only.
 
+A path-traced render can take its sky from an image with `--env-map`, adjusted by `--env-intensity` and `--env-rotation` (degrees); see [materials, lights and environment](scene3d-render.md#materials-lights-and-environment).
+
 ```bash
 rust-motion scene3d render scene.json -o scene.png
 ```
