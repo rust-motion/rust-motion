@@ -663,6 +663,37 @@ fn glass_shines_with_lights_no_ray_can_hit() {
 }
 
 #[test]
+fn a_backdrop_is_seen_by_the_camera_and_lights_nothing() {
+    let backdrop = v3(0.2, 0.0, 0.8);
+    let env = || sky(0.5).with_backdrop(backdrop);
+
+    let empty = SceneBuilder::new().finish(Ground::none(), env());
+    let miss = look(&empty, v3(0.0, -2.0, 1.0), v3(0.0, 0.0, 0.0), 16);
+    assert_near(miss, backdrop, 1e-6);
+
+    // The floor is lit by the sky, not by the colour behind the scene.
+    let floored = SceneBuilder::new().finish(floor(0.0, matte(0.6)), env());
+    let lit = look(&floored, v3(0.0, -2.0, 2.0), v3(0.0, 0.0, 0.0), 512);
+    assert_near(lit, V3::splat(0.5 * 0.6 * matte_under_sky()), 0.004);
+
+    // A mirror reflects the sky that surrounds it.
+    let mirror = Material {
+        base: V3::splat(1.0),
+        metallic: 1.0,
+        roughness: 0.02,
+        ..Material::default()
+    };
+    let (b, _) = place(quad(V3::ZERO, v3(9.0, 0.0, 0.0), v3(0.0, 9.0, 0.0)), mirror);
+    let reflection = look(
+        &b.finish(Ground::none(), env()),
+        v3(0.0, -2.0, 2.0),
+        v3(0.0, 0.0, 0.0),
+        128,
+    );
+    assert_near(reflection, V3::splat(0.5), 0.02);
+}
+
+#[test]
 fn new_features_do_not_depend_on_thread_count() {
     let mut b = SceneBuilder::new();
     let still = Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO);
@@ -1151,6 +1182,23 @@ fn wide_camera(eye: V3) -> Camera {
 #[test]
 fn gpu_backends_match_the_cpu_on_glass_and_environment_maps() {
     assert_backends_agree("glass", &glass_scene(), &wide_camera(v3(0.0, -3.6, 1.0)));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_a_backdrop() {
+    let paint = Material {
+        base: v3(0.7, 0.3, 0.2),
+        roughness: 0.4,
+        ..Material::default()
+    };
+    let (b, _) = place(sphere(0.6, 48), paint);
+    let env = sky(0.6).with_backdrop(v3(0.05, 0.3, 0.6));
+    assert_backends_agree(
+        "backdrop",
+        &b.finish(Ground::none(), env),
+        &wide_camera(v3(0.0, -3.0, 1.0)),
+    );
 }
 
 #[cfg(feature = "gpu")]

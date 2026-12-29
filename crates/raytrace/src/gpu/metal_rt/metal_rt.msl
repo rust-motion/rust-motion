@@ -59,6 +59,7 @@ struct RtParams {
     float4 cam_up;       // up.xyz, aspect
     float4 sky_zenith;
     float4 sky_horizon;
+    float4 backdrop;     // rgb, present (0/1)
     float4 ground_other;
     float4 ground_grad;
     float4 ground_base;  // base.rgb, roughness
@@ -984,6 +985,7 @@ struct Tracer {
         float3 glossy = float3(1.0f);
         float last_pdf = 0.0f;
         float3 g_alb = sky_radiance(d);
+        if (p.backdrop.w > 0.5f) g_alb = p.backdrop.xyz;
         float3 g_nrm = float3(0.0f);
         float g_depth = 100.0f;
         bool guided = false;
@@ -1016,6 +1018,11 @@ struct Tracer {
                 }
             }
             if (!h.hit) {
+                // A camera ray that hits nothing shows the colour behind the scene.
+                if (bounce + glass_events == 0u && p.backdrop.w > 0.5f) {
+                    out_c += p.backdrop.xyz;
+                    break;
+                }
                 float3 l = float3(0.0f);
                 if (p.env_size.z == 0u) {
                     if (!closing) l = sky_radiance(d);

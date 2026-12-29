@@ -287,6 +287,7 @@ struct GpuParams {
     cam_up: [f32; 4],
     sky_zenith: [f32; 4],
     sky_horizon: [f32; 4],
+    backdrop: [f32; 4],
     ground_other: [f32; 4],
     ground_grad: [f32; 4],
     ground_base: [f32; 4],
@@ -294,6 +295,14 @@ struct GpuParams {
     ground_extra: [f32; 4],
     ground_absorb_cutoff: [f32; 4],
     boxes: [GpuSoftbox; MAX_SOFTBOXES],
+}
+
+/// The backdrop as the shaders take it: its colour, and whether there is one.
+pub(super) fn backdrop_uniform(colour: Option<V3>) -> [f32; 4] {
+    match colour {
+        Some(c) => [c.x, c.y, c.z, 1.0],
+        None => [0.0; 4],
+    }
 }
 
 /// Flattened CPU representation of a [`Scene`] ready for GPU upload.
@@ -736,6 +745,7 @@ impl GpuBvhSession {
                 scene.env.horizon.z,
                 0.0,
             ],
+            backdrop: backdrop_uniform(scene.env.backdrop),
             ground_other: [
                 scene.ground.other.x,
                 scene.ground.other.y,

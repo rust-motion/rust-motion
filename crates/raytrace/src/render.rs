@@ -451,6 +451,13 @@ fn trace(
         let hit: Hit = match found {
             Some(h) => h,
             None => {
+                // A camera ray that hits nothing shows the colour behind the scene.
+                if bounce + glass_events == 0 {
+                    if let Some(backdrop) = scene.env.backdrop {
+                        out += backdrop;
+                        break;
+                    }
+                }
                 let mut l = match &scene.env.map {
                     None if closing => V3::ZERO,
                     None => scene.env.sky_radiance(d),

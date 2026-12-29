@@ -436,6 +436,9 @@ pub struct Environment {
     pub(crate) weights: Vec<f32>,
     /// An environment map that replaces the gradient sky.
     pub map: Option<Arc<EnvMap>>,
+    /// The colour behind the scene: what a camera ray sees when it hits nothing. It lights
+    /// nothing and no surface reflects it. `None` shows the sky.
+    pub backdrop: Option<V3>,
 }
 
 impl Environment {
@@ -451,6 +454,15 @@ impl Environment {
             weights: power.iter().map(|p| p / total).collect(),
             boxes,
             map: None,
+            backdrop: None,
+        }
+    }
+
+    /// Shows a flat colour behind the scene without changing how it is lit.
+    pub fn with_backdrop(self, colour: V3) -> Environment {
+        Environment {
+            backdrop: Some(colour),
+            ..self
         }
     }
 

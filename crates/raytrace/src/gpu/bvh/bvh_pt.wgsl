@@ -77,6 +77,7 @@ struct Params {
     cam_up: vec4<f32>,       // up.xyz, aspect
     sky_zenith: vec4<f32>,   // zenith.rgb, 0
     sky_horizon: vec4<f32>,  // horizon.rgb, 0
+    backdrop: vec4<f32>,     // rgb, present (0/1)
     ground_other: vec4<f32>, // other.rgb, 0
     ground_grad: vec4<f32>,  // grad.xyz, 0
     ground_base: vec4<f32>,  // base.rgb, roughness
@@ -1167,6 +1168,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
     var glossy = vec3<f32>(1.0);
     var last_pdf = 0.0;
     var g_alb = sky_radiance(d_in);
+    if (p.backdrop.w > 0.5) { g_alb = p.backdrop.xyz; }
     var g_nrm = vec3<f32>(0.0);
     var g_depth = 100.0;
     var guided = false;
@@ -1204,6 +1206,11 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         }
 //#endif
         if (!h.hit) {
+            // A camera ray that hits nothing shows the colour behind the scene.
+            if (bounce + glass_events == 0u && p.backdrop.w > 0.5) {
+                out_c += p.backdrop.xyz;
+                break;
+            }
             var l = vec3<f32>(0.0);
 //#if ENVMAP
             if (p.env_size.z == 0u) {

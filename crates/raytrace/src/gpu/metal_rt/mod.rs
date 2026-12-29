@@ -16,8 +16,8 @@
 
 use crate::depsgraph::{DepsGraphStats, DirtyFlags, SceneDepsGraph};
 use crate::gpu::bvh::{
-    append_scene_tables, gpu_ground_z, gpu_material, pack_texture_atlas, GpuMaterial,
-    GpuSceneTables,
+    append_scene_tables, backdrop_uniform, gpu_ground_z, gpu_material, pack_texture_atlas,
+    GpuMaterial, GpuSceneTables,
 };
 use crate::gpu::{GpuError, GpuRendered};
 use crate::material_graph::TextureImage;
@@ -72,6 +72,7 @@ struct RtParams {
     cam_up: [f32; 4],
     sky_zenith: [f32; 4],
     sky_horizon: [f32; 4],
+    backdrop: [f32; 4],
     ground_other: [f32; 4],
     ground_grad: [f32; 4],
     ground_base: [f32; 4],
@@ -448,6 +449,7 @@ impl MetalRtSession {
                 scene.env.horizon.z,
                 0.0,
             ],
+            backdrop: backdrop_uniform(scene.env.backdrop),
             ground_other: [
                 scene.ground.other.x,
                 scene.ground.other.y,
