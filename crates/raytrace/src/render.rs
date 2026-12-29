@@ -98,6 +98,32 @@ fn fresnel_rgb(f0: V3, c: f32) -> V3 {
     f0 + (V3::splat(1.0) - f0) * (m2 * m2 * m)
 }
 
+/// The shading normal `ns`, tilted back toward the surface's own `ng` as far as it takes for the
+/// mirror direction of the view `v` to leave the surface.
+///
+/// A smooth or mapped normal far from `ng` mirrors `v` below the surface, where the path has to
+/// end; on a metal, which has no diffuse part, that shows as a dark rim. `v` and `ng` are on the
+/// same side.
+fn reflecting_normal(ng: V3, ns: V3, v: V3, roughness: f32) -> V3 {
+    let mirror = ns * (2.0 * v.dot(ns)) - v;
+    // How far above the surface the mirror direction has to be. A rough surface reflects in a
+    // wider lobe, so its middle has to clear the surface by more; never by more than the view
+    // does, and not so much that the normals of rough metals go flat.
+    let lobe = (roughness * roughness).max(0.002);
+    let floor = (4.0 * lobe).clamp(0.02, 0.25).min(0.9 * ng.dot(v)).max(0.0);
+    if mirror.dot(ng) >= floor {
+        return ns;
+    }
+    let along = mirror - ng * mirror.dot(ng);
+    let length = along.len();
+    if length <= 1e-6 {
+        return ng;
+    }
+    let raised = along * ((1.0 - floor * floor).sqrt() / length) + ng * floor;
+    // The half vector mirrors `v` onto `raised`.
+    (v + raised).norm()
+}
+
 /// Specular reflectance at normal incidence, per channel: a metal reflects its own colour.
 fn specular_f0(m: &Material) -> V3 {
     V3::splat(m.f0).lerp(m.base, m.metallic.clamp(0.0, 1.0))
@@ -508,9 +534,14 @@ fn trace(
             through *= left;
             glossy *= left;
         }
-        let n = hit.ns;
-        let (tx, ty) = basis(n);
         let w = -d;
+        // A metal has nothing but its reflection, which a bent normal must not lose.
+        let n = if m.metallic > 0.0 {
+            reflecting_normal(hit.ng, hit.ns, w, m.roughness)
+        } else {
+            hit.ns
+        };
+        let (tx, ty) = basis(n);
         let mut v = v3(w.dot(tx), w.dot(ty), w.dot(n));
         if v.z < 1e-4 {
             v.z = 1e-4;

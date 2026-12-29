@@ -250,6 +250,40 @@ fn a_metal_reflects_its_own_colour() {
     assert_near(got, base, 0.02);
 }
 
+/// A floor tile facing up whose vertex normals lean `lean` radians toward +x.
+fn leaning_tile(lean: f32) -> MeshData {
+    let mut data = quad(V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0));
+    data.nrm = vec![v3(lean.sin(), 0.0, lean.cos()); data.pos.len()];
+    data
+}
+
+/// A shading normal bent far from the surface mirrors the view into the surface itself. The
+/// reflection has to stay above it, or the metal turns black there.
+#[test]
+fn a_metal_with_a_bent_normal_still_reflects() {
+    // What is lost is the part of the reflected lobe that still points into the surface.
+    for (roughness, at_least) in [(0.02, 0.98), (0.15, 0.93), (0.3, 0.88)] {
+        let metal = Material {
+            base: V3::splat(1.0),
+            roughness,
+            metallic: 1.0,
+            ..Material::default()
+        };
+        for lean in [0.9, 1.2] {
+            let (b, _) = place(leaning_tile(lean), metal);
+            let scene = b.finish(Ground::none(), sky(1.0));
+            // Looking straight down, and from the side that the normal leans away from.
+            for eye in [v3(0.0, 0.0, 6.0), v3(-4.0, 0.0, 3.0)] {
+                let got = look(&scene, eye, V3::ZERO, 512).x;
+                assert!(
+                    got > at_least && got < 1.02,
+                    "roughness {roughness} lean {lean} from {eye:?}: {got}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_metal_lets_no_light_through() {
     let metal = |transmission| Material {
@@ -1227,6 +1261,28 @@ fn gpu_backends_match_the_cpu_with_a_single_bounce() {
 fn gpu_backends_match_the_cpu_with_a_turned_sky_and_mirrored_glass() {
     let scene = turned_sky_scene();
     assert_backends_agree("turned sky", &scene, &wide_camera(v3(0.0, -2.8, 1.3)));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_metals_with_bent_normals() {
+    let mut b = SceneBuilder::new();
+    let tile = b.mesh(leaning_tile(1.0));
+    for (x, roughness) in [(-2.1, 0.05), (0.0, 0.2), (2.1, 0.45)] {
+        b.instance(
+            tile,
+            Affine::srt(1.0, 0.0, 0.0, 0.0, v3(x, 0.0, 0.0)),
+            vec![Material {
+                base: v3(0.9, 0.7, 0.4),
+                roughness,
+                metallic: 1.0,
+                ..Material::default()
+            }],
+        );
+    }
+    let env = Environment::new(v3(0.9, 0.9, 1.0), v3(0.2, 0.15, 0.1), Vec::new());
+    let scene = b.finish(Ground::none(), env);
+    assert_backends_agree("bent metals", &scene, &wide_camera(v3(0.0, -4.0, 8.0)));
 }
 
 #[cfg(feature = "gpu")]

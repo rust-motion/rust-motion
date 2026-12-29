@@ -1114,6 +1114,24 @@ fn visible_normal(v: vec3<f32>, a: f32, u1: f32, u2: f32) -> vec3<f32> {
     return safe_norm(vec3<f32>(a * h.x, a * h.y, max(h.z, 1.0e-6)));
 }
 
+// The shading normal, tilted back toward the surface's own until the mirror direction of the view
+// leaves the surface (`reflecting_normal` in render.rs).
+fn reflecting_normal(ng: vec3<f32>, ns: vec3<f32>, v: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let mirror = ns * (2.0 * dot(v, ns)) - v;
+    let lobe = max(roughness * roughness, 0.002);
+    let floor_h = max(min(clamp(4.0 * lobe, 0.02, 0.25), 0.9 * dot(ng, v)), 0.0);
+    if (dot(mirror, ng) >= floor_h) {
+        return ns;
+    }
+    let along = mirror - ng * dot(mirror, ng);
+    let len = length(along);
+    if (len <= 1.0e-6) {
+        return ng;
+    }
+    let raised = along * (sqrt(1.0 - floor_h * floor_h) / len) + ng * floor_h;
+    return safe_norm(v + raised);
+}
+
 fn power_heuristic(a: f32, b: f32) -> f32 {
     return (a * a) / max(a * a + b * b, 1.0e-18);
 }
@@ -1198,8 +1216,8 @@ struct Facing {
     ok: bool,
 }
 
-fn facing(h: Hit, tx: vec3<f32>, ty: vec3<f32>, start: vec3<f32>, ld: vec3<f32>) -> Facing {
-    let l = vec3<f32>(dot(ld, tx), dot(ld, ty), dot(ld, h.ns));
+fn facing(h: Hit, tx: vec3<f32>, ty: vec3<f32>, n: vec3<f32>, start: vec3<f32>, ld: vec3<f32>) -> Facing {
+    let l = vec3<f32>(dot(ld, tx), dot(ld, ty), dot(ld, n));
     let ng_dot = dot(ld, h.ng);
     let sterm = p.flags.y;
     var term_w = select(0.0, 1.0, ng_dot > 0.0);
@@ -1326,10 +1344,14 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             glossy *= left;
         }
 //#endif
-        let n = h.ns;
+        let wo = -d;
+        var n = h.ns;
+        // A metal has nothing but its reflection, which a bent normal must not lose.
+        if (h.metallic > 0.0) {
+            n = reflecting_normal(h.ng, h.ns, wo, h.roughness);
+        }
         let tx = basis_t(n);
         let ty = cross(n, tx);
-        let wo = -d;
         var v = vec3<f32>(dot(wo, tx), dot(wo, ty), dot(wo, n));
         if (v.z < 1.0e-4) {
             v.z = 1.0e-4;
@@ -1429,7 +1451,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
 //#else
             {
 //#endif
-                let f = facing(h, tx, ty, start, ld);
+                let f = facing(h, tx, ty, n, start, ld);
                 if (!f.ok) { continue; }
                 let ev = eval_bsdf(h, spec_p, v, f.l);
                 let value = ((ev.diff + ev.spec) * lit + ev.spec * card) * f.term_w;

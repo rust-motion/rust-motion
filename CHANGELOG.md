@@ -58,6 +58,7 @@
 
 ### Fixed
 
+- **Metals turned black where a smooth or mapped normal bends far from the surface**, because the view was mirrored into the surface and the path ended there. All three path tracers now tilt such a normal back as far as it takes for the reflection to leave the surface: on a flat metal tile with normals bent by 52 to 69 degrees, a mirror under an even sky shows 0.99 of the light instead of 0.00, and a metal of roughness 0.3 shows 0.91 instead of 0.02 to 0.18.
 - **`gpu-bvh` animations kept a node where an action had left it** once no action moved it any more, for example after its shot ended; the `cpu` and `metal-rt` backends drew it at rest.
 - **`metal-rt` sessions kept every scene that they had built**, so an animation of a skinned model, or a long live-editing session, used more and more memory.
 - **Camera moves keep small and top-down scenes framed** in the path tracer: an animated camera closer than half a metre was pushed back out to it, and a view from above was tilted to 77 degrees. An orbit of such a view turns the picture.

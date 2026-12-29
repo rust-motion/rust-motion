@@ -309,6 +309,20 @@ static inline float3 visible_normal(float3 v, float a, float u1, float u2) {
     return safe_norm(float3(a * h.x, a * h.y, max(h.z, 1.0e-6f)));
 }
 
+// The shading normal, tilted back toward the surface's own until the mirror direction of the view
+// leaves the surface (`reflecting_normal` in render.rs).
+static inline float3 reflecting_normal(float3 ng, float3 ns, float3 v, float roughness) {
+    float3 mirror = ns * (2.0f * dot(v, ns)) - v;
+    float lobe = max(roughness * roughness, 0.002f);
+    float floor_h = max(min(clamp(4.0f * lobe, 0.02f, 0.25f), 0.9f * dot(ng, v)), 0.0f);
+    if (dot(mirror, ng) >= floor_h) return ns;
+    float3 along = mirror - ng * dot(mirror, ng);
+    float len = length(along);
+    if (len <= 1.0e-6f) return ng;
+    float3 raised = along * (sqrt(1.0f - floor_h * floor_h) / len) + ng * floor_h;
+    return safe_norm(v + raised);
+}
+
 static inline float power_heuristic(float a, float b) {
     return (a * a) / max(a * a + b * b, 1.0e-18f);
 }
@@ -1028,8 +1042,8 @@ struct Tracer {
 
     // ---- Path --------------------------------------------------------------------------------
 
-    Facing facing(thread const Hit& h, float3 tx, float3 ty, float3 start, float3 ld) {
-        float3 l = float3(dot(ld, tx), dot(ld, ty), dot(ld, h.ns));
+    Facing facing(thread const Hit& h, float3 tx, float3 ty, float3 n, float3 start, float3 ld) {
+        float3 l = float3(dot(ld, tx), dot(ld, ty), dot(ld, n));
         float ng_dot = dot(ld, h.ng);
         float sterm = p.flags.y;
         float term_w = (ng_dot > 0.0f) ? 1.0f : 0.0f;
@@ -1129,10 +1143,11 @@ struct Tracer {
                 through *= left;
                 glossy *= left;
             }
-            float3 n = h.ns;
+            float3 wo = -d;
+            // A metal has nothing but its reflection, which a bent normal must not lose.
+            float3 n = h.metallic > 0.0f ? reflecting_normal(h.ng, h.ns, wo, h.roughness) : h.ns;
             float3 tx = basis_t(n);
             float3 ty = cross(n, tx);
-            float3 wo = -d;
             float3 v = float3(dot(wo, tx), dot(wo, ty), dot(wo, n));
             if (v.z < 1.0e-4f) {
                 v.z = 1.0e-4f;
@@ -1210,7 +1225,7 @@ struct Tracer {
                 float pick_l = rand();
                 float2 uv_l = rand2();
                 float3 ld = env_sample(pick_l, uv_l.x, uv_l.y);
-                Facing f = facing(h, tx, ty, start, ld);
+                Facing f = facing(h, tx, ty, n, start, ld);
                 if (f.ok) {
                     BsdfEval ev = eval_bsdf(h, spec_p, v, f.l, p.flags.x);
                     float lp = env_pdf(ld);
@@ -1237,7 +1252,7 @@ struct Tracer {
                 float2 uv_l = rand2();
                 DirPdf es = env_map_sample(uv_l.x, uv_l.y);
                 if (es.pdf > 0.0f) {
-                    Facing f = facing(h, tx, ty, start, es.d);
+                    Facing f = facing(h, tx, ty, n, start, es.d);
                     if (f.ok) {
                         BsdfEval ev = eval_bsdf(h, spec_p, v, f.l, p.flags.x);
                         float3 val = (ev.diff + ev.spec) * env_map_radiance(es.d) * f.term_w;
@@ -1262,7 +1277,7 @@ struct Tracer {
                 if (light_needs_random(i)) uv_l = rand2();
                 LightSample ls = sample_light(i, start, uv_l.x, uv_l.y);
                 if (!ls.ok) continue;
-                Facing f = facing(h, tx, ty, start, ls.dir);
+                Facing f = facing(h, tx, ty, n, start, ls.dir);
                 if (!f.ok) continue;
                 BsdfEval ev = eval_bsdf(h, spec_p, v, f.l, p.flags.x);
                 float3 val = (ev.diff + ev.spec) * ls.value * f.term_w;
