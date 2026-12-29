@@ -39,6 +39,7 @@ pub mod rig;
 pub mod scene;
 #[cfg(feature = "scene-document")]
 pub mod scene_document;
+pub mod shutter;
 pub mod timeline;
 pub mod tracer;
 pub mod volume;
@@ -62,8 +63,9 @@ pub use document::{
 pub use document_ext::{DocumentFamily, ExtDocument};
 pub use envmap::{EnvMap, EnvMapError};
 pub use eval::{
-    apply_evaluated_nodes, compile_timeline_frame, validate_timeline_targets, CameraPose,
-    EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose, NodeTransform,
+    apply_evaluated_nodes, compile_timeline_at, compile_timeline_frame, validate_timeline_targets,
+    CameraPose, EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose,
+    NodeTransform,
 };
 pub use film::Film;
 pub use gltf::{
@@ -86,6 +88,7 @@ pub use rig::{
     IkSolution, Joint, MorphTarget, Skeleton, SkeletonError, SkinVertex,
 };
 pub use scene::{Environment, Ground, Hit, Material, MeshData, Scene, SceneBuilder, Softbox};
+pub use shutter::{Shutter, MAX_SHUTTER_STEPS};
 pub use timeline::{Action, ActionVerb, CameraMotion, CameraMove, FrameState, Shot, Timeline};
 pub use tracer::{TraceBackend, Tracer};
 

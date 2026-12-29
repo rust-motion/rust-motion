@@ -70,6 +70,7 @@ impl Tier {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct Settings {
     pub width: usize,
     pub height: usize,

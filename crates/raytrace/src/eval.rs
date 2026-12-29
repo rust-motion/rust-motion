@@ -252,9 +252,20 @@ pub fn compile_timeline_frame(
     base_camera: Camera,
     node_names: &[&str],
 ) -> Result<EvaluatedFrame, EvalError> {
+    compile_timeline_at(timeline, f64::from(frame), base_camera, node_names)
+}
+
+/// [`compile_timeline_frame`] for a time between frames, which motion blur is traced at: 1.5 is
+/// half way from frame 1 to frame 2.
+pub fn compile_timeline_at(
+    timeline: &Timeline,
+    frame: f64,
+    base_camera: Camera,
+    node_names: &[&str],
+) -> Result<EvaluatedFrame, EvalError> {
     validate_timeline_targets(timeline, node_names)?;
 
-    let (u, t) = timeline.sample_time(frame);
+    let (u, t) = timeline.sample_time_at(frame);
     let mut cam_around_deg = 0.0_f32;
     let mut cam_above_deg = 0.0_f32;
     let mut cam_dist_scale = 1.0_f32;
@@ -394,7 +405,7 @@ pub fn compile_timeline_frame(
     camera.up = v3(up.x * ct + up.z * st, up.y, up.z * ct - up.x * st);
 
     Ok(EvaluatedFrame {
-        frame,
+        frame: frame.max(0.0) as u32,
         total_frames: timeline.frame_count(),
         u: u as f32,
         time_s: t as f32,

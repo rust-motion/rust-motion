@@ -19,7 +19,7 @@ use rust_motion_raytrace::{
     analyze_rgb, art, load_glb, load_gltf_json, parse_any_document, render_artwork,
     resolve_overrides, Affine, Artwork, CameraMotion, CameraMove, DocumentError, DocumentFamily,
     EnvMap, ExtDocument, Film, FrameReport, Grade, ParsedDocument, SampleOverrides, Scene,
-    Settings, Shot, Tier, Timeline, ToneMap, TraceBackend, Tracer,
+    Settings, Shot, Shutter, Tier, Timeline, ToneMap, TraceBackend, Tracer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -186,6 +186,7 @@ fn emit_inspect_report(
 
 fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFailure> {
     validate_render_args(args)?;
+    refuse_motion_blur(args)?;
     let started = Instant::now();
     let spp = args.spp.unwrap_or(16).max(1);
     let tier = if args.width.is_some() || args.height.is_some() {
@@ -588,6 +589,28 @@ fn round_even(n: usize) -> usize {
     }
 }
 
+/// The shutter that `--motion-blur` and `--motion-steps` describe.
+fn shutter_of(args: &Scene3dRenderArgs) -> Result<Option<Shutter>, Scene3dFailure> {
+    args.motion_blur
+        .map(|open| Shutter::new(open, args.motion_steps.unwrap_or(MOTION_STEPS)))
+        .transpose()
+        .map_err(|message| {
+            Scene3dFailure::validation(format!("--motion-blur: {message}"), "invalid_value")
+        })
+}
+
+/// A render that `--motion-blur` cannot blur says so instead of ignoring it.
+fn refuse_motion_blur(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> {
+    if args.motion_blur.is_some() {
+        return Err(Scene3dFailure::validation(
+            "--motion-blur applies to the frames of a path-traced animation: a document, \
+             glTF model, hearts or quill with a timeline, not a still or a GPU SDF scene",
+            "invalid_value",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_render_args(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> {
     if let Some(spp) = args.spp {
         if spp == 0 || spp > 1_000_000 {
@@ -665,6 +688,12 @@ fn validate_render_args(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> 
             ));
         }
     }
+    if shutter_of(args)?.is_some() && args.noise.is_some_and(|noise| noise > 0.0) {
+        return Err(Scene3dFailure::validation(
+            "--noise cannot be combined with --motion-blur, whose moments share the samples evenly",
+            "invalid_value",
+        ));
+    }
     if args.crf > 51 {
         return Err(Scene3dFailure::validation(
             "--crf must be between 0 and 51",
@@ -731,6 +760,8 @@ const MAX_RENDER_DIM: usize = 8192;
 const MAX_RENDER_PIXELS: u64 = 33_554_432; // 32 Mi pixels (e.g. 8192x4096)
 const MAX_ESTIMATED_BUFFER_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const RENDERER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The moments of an open shutter without `--motion-steps`.
+const MOTION_STEPS: u32 = 8;
 
 /// Checks final post-scale dimensions and estimated frame/guide buffer footprint before allocation.
 fn validate_render_budget(width: usize, height: usize) -> Result<(), Scene3dFailure> {
@@ -1090,10 +1121,11 @@ fn manifest_fingerprint(
     tonemap: ToneMap,
     multi_ggx: bool,
     shadow_terminator: f32,
+    shutter: Option<Shutter>,
     tl: &Timeline,
 ) -> String {
     let mut hasher = Sha256::new();
-    let payload = json!({
+    let mut payload = json!({
         "renderer_version": RENDERER_VERSION,
         "source": source_tag,
         "device": device,
@@ -1114,6 +1146,10 @@ fn manifest_fingerprint(
         "loop": tl.loop_seamless,
         "shots": format!("{:?}", tl.shots),
     });
+    // Added only with a shutter, so that frames from before motion blur still resume.
+    if let Some(shutter) = shutter {
+        payload["motion_blur"] = json!([shutter.open(), shutter.steps()]);
+    }
     hasher.update(payload.to_string().as_bytes());
     hasher
         .finalize()
@@ -1938,6 +1974,7 @@ fn run_cpu_render_inner(
     validate_render_budget(resolved_w, resolved_h)?;
 
     let Some(tl) = timeline else {
+        refuse_motion_blur(args)?;
         let output = args
             .out
             .clone()
@@ -2062,6 +2099,7 @@ fn run_cpu_render_inner(
 
     let device_label = backend_label(args.backend);
     let use_denoise = args.backend != Scene3dBackend::Cpu && args.denoise;
+    let shutter = shutter_of(args)?;
     let fp = manifest_fingerprint(
         source_tag,
         device_label,
@@ -2077,6 +2115,7 @@ fn run_cpu_render_inner(
         args.tonemap.map_or(artwork.grade.tonemap, tonemap_of),
         args.multi_ggx,
         args.shadow_terminator,
+        shutter,
         &tl,
     );
     let mut manifest = load_or_init_manifest(
@@ -2127,28 +2166,37 @@ fn run_cpu_render_inner(
             skipped_count += 1;
             continue;
         }
-        if let Some(pose) = pose.as_mut() {
-            let mut scene = pose((f64::from(frame) / tl.fps) as f32)?;
-            // The environment may have been replaced by --env-map.
-            std::mem::swap(&mut scene.env, &mut artwork.scene.env);
-            artwork.scene = scene;
-            base_transforms = instance_transforms(&artwork.scene);
-            anim_session.scene_replaced();
-        }
-        let evaluated =
-            rust_motion_raytrace::compile_timeline_frame(&tl, frame, base_cam, &node_names)
-                .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
-        let camera = evaluated.camera.into();
-        artwork.camera = match world_up {
-            WorldUp::Camera => camera,
-            WorldUp::Z => rust_motion_raytrace::scene_document::from_timeline_camera(camera),
+        // Traces the scene as it is `moment` frames from the start of the animation.
+        let mut trace_at = |moment: f64, settings: &Settings| {
+            if let Some(pose) = pose.as_mut() {
+                let mut scene = pose((moment / tl.fps) as f32)?;
+                // The environment may have been replaced by --env-map.
+                std::mem::swap(&mut scene.env, &mut artwork.scene.env);
+                artwork.scene = scene;
+                base_transforms = instance_transforms(&artwork.scene);
+                anim_session.scene_replaced();
+            }
+            let evaluated =
+                rust_motion_raytrace::compile_timeline_at(&tl, moment, base_cam, &node_names)
+                    .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
+            let camera = evaluated.camera.into();
+            artwork.camera = match world_up {
+                WorldUp::Camera => camera,
+                WorldUp::Z => rust_motion_raytrace::scene_document::from_timeline_camera(camera),
+            };
+            rust_motion_raytrace::apply_evaluated_nodes(
+                &mut artwork.scene,
+                &base_transforms,
+                &evaluated,
+            );
+            anim_session.trace(&artwork, settings, use_denoise)
         };
-        rust_motion_raytrace::apply_evaluated_nodes(
-            &mut artwork.scene,
-            &base_transforms,
-            &evaluated,
-        );
-        let film = anim_session.trace(&artwork, &settings, use_denoise)?;
+        let film = match shutter {
+            Some(shutter) => shutter.expose(&settings, |offset, moment| {
+                trace_at(f64::from(frame) + offset, moment)
+            }),
+            None => trace_at(f64::from(frame), &settings),
+        }?;
         write_png_atomic(
             &frame_path,
             &film.develop(&grade, use_denoise),
@@ -2411,6 +2459,7 @@ fn run_gpu_common(
     kind: GpuRenderKind,
     json_mode: bool,
 ) -> Result<(), Scene3dFailure> {
+    refuse_motion_blur(args)?;
     let started = Instant::now();
     let tier = tier_of(args.tier);
     let overrides = SampleOverrides {
@@ -2558,6 +2607,7 @@ fn run_gpu_common(
         tonemap_or_neutral(args.tonemap),
         false,
         0.0,
+        None,
         &tl,
     );
     let mut manifest = load_or_init_manifest(

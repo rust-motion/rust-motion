@@ -618,3 +618,114 @@ fn a_node_that_comes_to_rest_is_drawn_at_rest_by_gpu_bvh() {
     assert_ne!(frame(0), frame(1), "the heart floats");
     assert!(frame(0) == frame(3), "the heart is back where it began");
 }
+
+#[test]
+fn motion_blur_smears_what_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    // The square slides to the right: 1.5 units while the shutter of the first frame is open.
+    let model = square_gltf(true);
+    for backend in ["cpu", "gpu-bvh"] {
+        let red_reaches = |name: &str, blur: &[&str]| {
+            let mut args = vec!["--backend", backend, "--width", "128", "--height", "96"];
+            args.extend_from_slice(&["--spp", "32", "--fps", "2", "-o", name]);
+            args.extend_from_slice(blur);
+            let output = render_model(dir.path(), &model, &args);
+            if stderr(&output).contains("no GPU adapter") {
+                return None;
+            }
+            assert!(output.status.success(), "{}", stderr(&output));
+            let frame = image::open(dir.path().join(name).join("frame_0000.png"))
+                .unwrap()
+                .into_rgb8();
+            frame
+                .enumerate_pixels()
+                .filter(|(_, _, p)| u32::from(p[0]) > u32::from(p[1]) + 40)
+                .map(|(x, _, _)| x)
+                .max()
+        };
+        let Some(sharp) = red_reaches(&format!("sharp-{backend}"), &[]) else {
+            continue;
+        };
+        let blurred = red_reaches(
+            &format!("blurred-{backend}"),
+            &["--motion-blur", "1", "--motion-steps", "4"],
+        )
+        .expect("the square is drawn");
+
+        assert!(blurred >= sharp + 8, "{backend}: {sharp} then {blurred}");
+    }
+}
+
+#[test]
+fn motion_blur_is_refused_where_it_cannot_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let still = square_gltf(false);
+    let moving = square_gltf(true);
+    let cases: [(&str, &[&str]); 4] = [
+        (&still, &["--motion-blur", "0.5", "-o", "out.png"]),
+        (&moving, &["--motion-blur", "1.5", "-o", "frames"]),
+        (
+            &moving,
+            &[
+                "--motion-blur",
+                "0.5",
+                "--motion-steps",
+                "1",
+                "-o",
+                "frames",
+            ],
+        ),
+        (
+            &moving,
+            &["--motion-blur", "0.5", "--noise", "0.01", "-o", "frames"],
+        ),
+    ];
+    for (model, args) in cases {
+        let output = render_model(dir.path(), model, args);
+        assert_eq!(
+            output.status.code(),
+            Some(4),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+
+    // A GPU SDF preset, and an inspection, which is of one still picture.
+    let preset = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_rust-motion"))
+            .args(["scene3d", command, "--preset"])
+            .args(["jelly", "--motion-blur", "0.5", "--duration", "1"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    for command in ["render", "inspect"] {
+        let output = preset(command);
+        assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("--motion-blur"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert!(!dir.path().join("frames").exists());
+}
+
+#[test]
+fn a_resumed_animation_keeps_its_motion_blur() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = square_gltf(true);
+    let render = |extra: &[&str]| {
+        let mut args = vec!["--width", "32", "--height", "24", "--spp", "4"];
+        args.extend_from_slice(&["--fps", "2", "-o", "frames"]);
+        args.extend_from_slice(extra);
+        render_model(dir.path(), &model, &args)
+    };
+
+    let first = render(&["--motion-blur", "0.5"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let without = render(&["--resume"]);
+    assert_eq!(without.status.code(), Some(4), "{}", stderr(&without));
+    let same = render(&["--motion-blur", "0.5", "--resume"]);
+    assert!(same.status.success(), "{}", stderr(&same));
+}

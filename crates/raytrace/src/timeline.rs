@@ -174,14 +174,21 @@ impl Timeline {
 
     /// Evaluates the normalized time (`0..1`) and seconds for `frame`.
     pub fn sample_time(&self, frame: u32) -> (f64, f64) {
+        self.sample_time_at(f64::from(frame))
+    }
+
+    /// [`Timeline::sample_time`] for a time between frames: 1.5 is half way from frame 1 to
+    /// frame 2. A seamless loop goes round past its end; any other timeline stops at its last
+    /// frame.
+    pub fn sample_time_at(&self, frame: f64) -> (f64, f64) {
         let total = self.frame_count();
         if total <= 1 {
             return (0.0, 0.0);
         }
         let u = if self.loop_seamless {
-            f64::from(frame % total) / f64::from(total)
+            frame.rem_euclid(f64::from(total)) / f64::from(total)
         } else {
-            f64::from(frame.min(total - 1)) / f64::from(total - 1)
+            frame.clamp(0.0, f64::from(total - 1)) / f64::from(total - 1)
         };
         (u, u * self.duration)
     }

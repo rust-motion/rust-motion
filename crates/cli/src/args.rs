@@ -937,6 +937,16 @@ pub struct Scene3dRenderArgs {
     #[arg(long, value_name = "INDEX")]
     pub clip: Option<usize>,
 
+    /// Motion blur of a path-traced animation: the part of a frame's time that the shutter is
+    /// open, over 0 and at most 1 (0.5 is the 180 degrees of a film camera).
+    #[arg(long, value_name = "SHUTTER")]
+    pub motion_blur: Option<f32>,
+
+    /// The moments that an open shutter is traced at, 2 to 64, which share the samples
+    /// (default 8).
+    #[arg(long, value_name = "N", requires = "motion_blur")]
+    pub motion_steps: Option<u32>,
+
     /// Output path: `.png` for a still, `.mp4`/`.m4v`/`.mov` for video, or a directory/`frame_%04d.png` for a frame sequence.
     #[arg(long, short, alias = "output")]
     pub out: Option<PathBuf>,
@@ -963,6 +973,8 @@ impl Scene3dRenderArgs {
             multi_ggx: false,
             shadow_terminator: 0.0,
             clip: None,
+            motion_blur: None,
+            motion_steps: None,
             duration: None,
             fps: None,
             loop_seamless: false,

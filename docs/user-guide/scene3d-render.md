@@ -454,6 +454,26 @@ Add an optional `timeline` block to any v2 document (or pass `--duration` / `--f
   (`resume_mismatch`) if settings changed. Use `--keep-frames` or `--frames-dir` to retain PNG
   frames alongside an MP4 output.
 
+### Motion blur
+
+`--motion-blur <SHUTTER>` blurs what moves in a path-traced animation: version 1 and `cpu`-family
+version 2 documents, glTF models, `hearts` and `quill`, on `cpu`, `gpu-bvh` and `metal-rt`.
+`SHUTTER` is the part of a frame's time that the shutter is open, over 0 and at most 1; 0.5 is
+the 180 degrees of a film camera. The shutter opens at the time of the frame.
+
+A frame is the mean of `--motion-steps` moments (8 unless set, 2 to 64) spread over that time,
+so it blurs the camera, timeline actions and posed or morphed meshes alike. The moments share
+the samples of a pixel, rounded up to the same number each, so a blurred frame traces about as
+many samples as a sharp one; the scene is posed once for each moment. Something that moves a
+long way in one frame shows as separate copies: raise `--motion-steps`.
+
+Stills and GPU SDF scenes refuse `--motion-blur`, and it cannot be combined with `--noise`.
+`--resume` renders nothing over frames of another shutter.
+
+```bash
+rust-motion scene3d render model.glb --backend metal-rt --motion-blur 0.5 -o out/model.mp4
+```
+
 ```bash
 # Editable GPU document -> looping MP4 (reuses a single compiled GPU session across frames)
 cargo run --release -p rust-motion-cli --features gpu -- scene3d render examples/3d/jelly.json \
