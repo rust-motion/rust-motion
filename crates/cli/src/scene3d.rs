@@ -214,6 +214,9 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
             args.seed.unwrap_or(artwork.seed),
         );
         validate_render_budget(rw, rh)?;
+        if let Some(map) = &args.env_map {
+            apply_env_map(&mut artwork, map, args)?;
+        }
         artwork.grade.exposure *= args.exposure;
         artwork.camera.aperture *= args.aperture;
         let (rendered, device_label) = match args.backend {
@@ -255,6 +258,9 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
                 args.seed.unwrap_or(artwork.seed),
             );
             validate_render_budget(rw, rh)?;
+            if let Some(map) = &args.env_map {
+                apply_env_map(&mut artwork, map, args)?;
+            }
             artwork.grade.exposure *= args.exposure;
             artwork.camera.aperture *= args.aperture;
             let (rendered, device_label) = match args.backend {
@@ -289,6 +295,12 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
             Ok(())
         }
         ParsedDocument::Gpu(ext) => {
+            if args.env_map.is_some() {
+                return Err(Scene3dFailure::validation(
+                    ENV_MAP_NEEDS_PATH_TRACER,
+                    "invalid_value",
+                ));
+            }
             run_inspect_gpu_doc(args, *ext, name, tier, overrides, started, json_mode)
         }
     }

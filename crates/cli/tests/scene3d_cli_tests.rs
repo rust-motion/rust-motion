@@ -752,6 +752,32 @@ fn scene3d_env_map_lights_the_path_traced_scene() {
 }
 
 #[test]
+fn scene3d_inspect_uses_the_env_map() {
+    let dir = tmp_dir("env_map_inspect");
+    let doc = tiny_document(&dir);
+    let doc = doc.to_str().unwrap();
+    let map = dir.join("white.png");
+    image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]))
+        .save(&map)
+        .unwrap();
+    let luma = |what: &[&str], extra: &[&str]| {
+        let mut args = vec!["scene3d", "inspect"];
+        args.extend_from_slice(what);
+        args.extend_from_slice(&["--width", "48", "--height", "64", "--spp", "4", "--json"]);
+        args.extend_from_slice(extra);
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        v["mean_luma"].as_f64().unwrap()
+    };
+    let env = ["--env-map", map.to_str().unwrap(), "--env-intensity", "4"];
+    for what in [&[doc][..], &["--preset", "hearts"][..]] {
+        assert_ne!(luma(what, &[]), luma(what, &env), "{what:?}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn scene3d_env_map_rejects_what_it_cannot_use() {
     let dir = tmp_dir("env_map_errors");
     let doc = tiny_document(&dir);
@@ -792,6 +818,27 @@ fn scene3d_env_map_rejects_what_it_cannot_use() {
     ] {
         let output = run(&args);
         assert!(!output.status.success(), "{args:?}: {output:?}");
+    }
+    // A usable map is still refused where nothing path traces.
+    let map = dir.join("white.png");
+    image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]))
+        .save(&map)
+        .unwrap();
+    let map = map.to_str().unwrap();
+    let gpu_doc = repo_root().join("examples/3d/diorama.json");
+    let gpu_doc = gpu_doc.to_str().unwrap();
+    for args in [
+        vec!["scene3d", "render", gpu_doc, "--out", out, "--env-map", map],
+        vec!["scene3d", "inspect", gpu_doc, "--env-map", map],
+        vec!["scene3d", "inspect", "--preset", "glass", "--env-map", map],
+    ] {
+        let output = run(&args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--env-map applies to"),
+            "{args:?}: {stderr}"
+        );
     }
     assert!(!PathBuf::from(out).exists());
     fs::remove_dir_all(&dir).unwrap();
