@@ -7,7 +7,10 @@ use rust_motion_rasterizer::scene3d::document::{
 };
 use rust_motion_rasterizer::scene3d::{Material3D, Scene3DLight, Vector3};
 use rust_motion_raytrace::scene_document::{artwork, from_timeline_camera, to_timeline_camera};
-use rust_motion_raytrace::{render, v3, Falloff, Light, Settings, V3};
+use rust_motion_raytrace::{
+    compile_timeline_frame, render, v3, Camera, CameraMotion, CameraMove, Falloff, Light, Settings,
+    Shot, Timeline, V3,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -279,4 +282,57 @@ fn a_camera_keeps_its_place_through_the_timeline_frame() {
         (back.eye, back.target, back.up),
         (camera.eye, camera.target, camera.up)
     );
+}
+
+/// The camera of `document` half way through a timeline that moves it by `kind` and `amount`.
+fn moved(document: Value, kind: CameraMove, amount: f32) -> (Camera, Camera) {
+    let camera = artwork(&resolved(document)).expect("path traced").camera;
+    let timeline = Timeline {
+        duration: 1.0,
+        fps: 4.0,
+        loop_seamless: true,
+        shots: vec![Shot {
+            from: 0.0,
+            to: 1.0,
+            camera: Some(CameraMotion { kind, amount }),
+            actions: Vec::new(),
+        }],
+    };
+    let frame =
+        compile_timeline_frame(&timeline, 1, to_timeline_camera(camera), &[]).expect("no targets");
+    (camera, from_timeline_camera(frame.camera.into()))
+}
+
+fn assert_close(got: V3, expected: V3) {
+    let size = expected.len().max(1.0e-3);
+    assert!(
+        (got - expected).len() < size * 1.0e-3,
+        "{got:?} != {expected:?}"
+    );
+}
+
+#[test]
+fn a_still_camera_stays_where_a_small_or_top_down_document_put_it() {
+    let pea = json!({
+        "nodes": [ { "id": "pea", "shape": { "type": "sphere", "radius": 0.02 } } ]
+    });
+    let top = json!({
+        "camera": { "frame": { "view": "top" } },
+        "nodes": [ { "id": "ball", "shape": { "type": "sphere", "radius": 1.0 } } ]
+    });
+    for document in [pea, top] {
+        let (before, after) = moved(document, CameraMove::Static, 0.0);
+        assert_close(after.eye, before.eye);
+        assert_close(after.target, before.target);
+    }
+}
+
+#[test]
+fn an_orbit_turns_about_the_world_up_axis() {
+    let (before, after) = moved(shapes(json!({})), CameraMove::Orbit, 360.0);
+    let (a, b) = (before.eye - before.target, after.eye - after.target);
+    // A quarter turn: the same height and the same distance from the axis, at a right angle.
+    assert!((a.z - b.z).abs() < 1.0e-3, "{a:?} {b:?}");
+    assert!((a.len() - b.len()).abs() < 1.0e-3, "{a:?} {b:?}");
+    assert!((a.x * b.x + a.y * b.y).abs() < 1.0e-3, "{a:?} {b:?}");
 }
