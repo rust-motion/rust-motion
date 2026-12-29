@@ -26,9 +26,10 @@
 <body>
   <header>
     <strong>Rust Motion Studio</strong>
-    <span class="badge">CPU preview</span>
+    <span class="badge" id="badge">CPU preview</span>
     <span id="status">connecting</span>
-    <span class="note">Rough picture: a floor or another large face can hide objects on it.</span>
+    <label><input type="checkbox" id="traced"> Path traced</label>
+    <span class="note" id="note">Rough picture: a floor or another large face can hide objects on it.</span>
   </header>
   <main>
     <figure>
@@ -40,19 +41,67 @@
     const frame = document.getElementById("frame");
     const error = document.getElementById("error");
     const status = document.getElementById("status");
+    const badge = document.getElementById("badge");
+    const note = document.getElementById("note");
+    const traced = document.getElementById("traced");
     // Part of the picture's address, so that a restarted studio never shows a stale one.
     let loads = 0;
+    let latest = null;
+    let objectUrl = null;
+
+    function release() {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = null;
+    }
+
+    // Path trace the scene of `load` and show it, unless a newer one came in meanwhile. Until it
+    // is ready, the picture on screen stays.
+    async function trace(scene, load) {
+      badge.textContent = "Path traced: rendering";
+      let response;
+      let picture;
+      try {
+        response = await fetch("/api/scene/path.png?rev=" + scene.revision);
+        picture = response.ok ? await response.blob() : (await response.json()).error;
+      } catch (failure) {
+        picture = String(failure);
+      }
+      if (load !== loads) return;
+      if (!response || !response.ok) {
+        // A newer revision is on its way.
+        if (response && response.status === 409) return;
+        badge.textContent = "Path traced: failed";
+        error.textContent = "Path tracing: " + picture;
+        error.hidden = false;
+        return;
+      }
+      release();
+      objectUrl = URL.createObjectURL(picture);
+      frame.src = objectUrl;
+      badge.textContent = "Path traced: " + response.headers.get("x-render-backend");
+    }
 
     function show(scene) {
+      latest = scene;
+      loads += 1;
+      badge.textContent = traced.checked ? "Path traced" : "CPU preview";
+      note.hidden = traced.checked;
       status.textContent = "revision " + scene.revision + (scene.error ? ", with an error" : "");
       error.textContent = scene.error ?? "";
       error.hidden = !scene.error;
       frame.hidden = !scene.has_frame;
-      if (scene.has_frame) {
-        loads += 1;
+      if (!scene.has_frame) return;
+      if (traced.checked) {
+        trace(scene, loads);
+      } else {
+        release();
         frame.src = "/api/scene/frame.png?rev=" + scene.revision + "&load=" + loads;
       }
     }
+
+    traced.addEventListener("change", () => {
+      if (latest) show(latest);
+    });
 
     function connect() {
       const socket = new WebSocket("ws://" + location.host + "/ws");
