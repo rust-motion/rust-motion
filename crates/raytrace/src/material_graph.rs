@@ -271,6 +271,11 @@ pub enum MaterialNode {
         a: NodeRef,
         b: NodeRef,
     },
+    /// The product of two scalar sockets, for a factor on a texture channel.
+    MultiplyFloat {
+        a: NodeRef,
+        b: NodeRef,
+    },
     Fresnel {
         ior: f32,
     },
@@ -519,6 +524,13 @@ impl MaterialGraph {
                 Self::expect_color_like(b.0, tb)?;
                 SocketType::Color
             }
+            MaterialNode::MultiplyFloat { a, b } => {
+                let ta = self.visit_check(a.0, texture_count, state, types)?;
+                Self::expect_float_like(a.0, ta)?;
+                let tb = self.visit_check(b.0, texture_count, state, types)?;
+                Self::expect_float_like(b.0, tb)?;
+                SocketType::Float
+            }
             MaterialNode::PrincipledBsdf {
                 base_color,
                 roughness,
@@ -676,6 +688,15 @@ impl MaterialGraph {
                 channel,
                 uv,
             } if *channel == expected && self.is_uv0(uv) => Some((1.0, Some(*texture))),
+            MaterialNode::MultiplyFloat { a, b } => {
+                let (fa, ta) = self.match_float_or_channel(*a, expected)?;
+                let (fb, tb) = self.match_float_or_channel(*b, expected)?;
+                // The shaders multiply one factor by one texture.
+                match (ta, tb) {
+                    (Some(_), Some(_)) => None,
+                    _ => Some((fa * fb, ta.or(tb))),
+                }
+            }
             _ => None,
         }
     }
@@ -908,6 +929,11 @@ impl MaterialGraph {
                 let ca = self.eval_color(*a, uv, normal, tangent, ndv, textures)?;
                 let cb = self.eval_color(*b, uv, normal, tangent, ndv, textures)?;
                 Ok(SocketValue::Color(ca * cb))
+            }
+            MaterialNode::MultiplyFloat { a, b } => {
+                let fa = self.eval_float(*a, uv, normal, tangent, ndv, textures)?;
+                let fb = self.eval_float(*b, uv, normal, tangent, ndv, textures)?;
+                Ok(SocketValue::Float(fa * fb))
             }
             MaterialNode::Fresnel { ior } => {
                 let f0 = ((*ior - 1.0) / (*ior + 1.0)).powi(2).clamp(0.0, 1.0);

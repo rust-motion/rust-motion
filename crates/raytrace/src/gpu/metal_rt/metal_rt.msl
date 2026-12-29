@@ -567,8 +567,8 @@ struct Tracer {
         }
         if (m.tex_ids.y >= 0) {
             float4 mr = sample_tex(tex_atlas, tex_table, m.tex_ids.y, uv);
-            rough = clamp(mr.y, 0.02f, 1.0f);
-            metal = clamp(mr.z, 0.0f, 1.0f);
+            rough = clamp(rough * mr.y, 0.02f, 1.0f);
+            metal = clamp(metal * mr.z, 0.0f, 1.0f);
         }
         if (m.tex_ids.w >= 0) {
             emission *= sample_tex(tex_atlas, tex_table, m.tex_ids.w, uv).xyz;

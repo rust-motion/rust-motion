@@ -320,6 +320,8 @@ fn build_textured_pbr_gltf_json() -> String {
             "pbrMetallicRoughness": {{
               "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
               "baseColorTexture": {{"index": 0}},
+              "metallicFactor": 0.4,
+              "roughnessFactor": 0.5,
               "metallicRoughnessTexture": {{"index": 1}}
             }},
             "normalTexture": {{"index": 2, "scale": 0.6}},
@@ -669,4 +671,118 @@ fn alpha_mask_cuts_the_surface_out_by_its_texture() {
         scene.intersect(v3(0.5, -3.0, 0.0), toward).is_none(),
         "the transparent half is not there"
     );
+}
+
+/// The hit in the middle of [`textured_square`], seen from the front.
+fn hit_square(json: &str) -> rust_motion_raytrace::scene::Hit {
+    let asset = load_gltf_json(json).expect("glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    scene
+        .intersect(v3(0.1, -3.0, 0.1), v3(0.0, 1.0, 0.0))
+        .expect("hit the square")
+}
+
+/// One 1x1 image as texture 0.
+fn one_texel(rgba: [u8; 4]) -> String {
+    let png = encode_png_rgba8(1, 1, &rgba);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    format!(
+        r#""images": [{{"uri": "data:image/png;base64,{b64}"}}], "textures": [{{"source": 0}}]"#
+    )
+}
+
+#[test]
+fn the_default_base_colour_factor_is_white() {
+    let json = textured_square(r#""materials": [{}]"#, "");
+    let base = hit_square(&json).material.base;
+    assert!(approx(base.x, 1.0, 1e-6), "{base:?}");
+    assert!(approx(base.y, 1.0, 1e-6), "{base:?}");
+    assert!(approx(base.z, 1.0, 1e-6), "{base:?}");
+}
+
+#[test]
+fn metallic_and_roughness_factors_scale_their_texture() {
+    // Roughness 0.8 in green, metallic 1.0 in blue.
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"pbrMetallicRoughness": {{
+                 "metallicFactor": 0.25,
+                 "roughnessFactor": 0.5,
+                 "metallicRoughnessTexture": {{"index": 0}}
+               }}}}]"#,
+            one_texel([0, 204, 255, 255])
+        ),
+        "",
+    );
+    let material = hit_square(&json).material;
+    assert!(approx(material.roughness, 0.4, 1e-3), "{material:?}");
+    assert!(approx(material.metallic, 0.25, 1e-3), "{material:?}");
+    let lowered = load_gltf_json(&json).expect("loads").materials[0]
+        .graph
+        .lower_principled()
+        .expect("lowers for GPU");
+    assert!(approx(lowered.roughness, 0.5, 1e-6));
+    assert!(approx(lowered.metallic, 0.25, 1e-6));
+    assert_eq!(lowered.metallic_roughness_tex, Some(0));
+}
+
+/// The factors must reach the shaders: a texture that says "rough metal" under factors that say
+/// "smooth dielectric" renders nothing like the texture alone.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_apply_metallic_roughness_factors() {
+    use rust_motion_raytrace::{TraceBackend, Tracer};
+
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"pbrMetallicRoughness": {{
+                 "baseColorFactor": [0.8, 0.1, 0.1, 1.0],
+                 "metallicFactor": 0.0,
+                 "roughnessFactor": 0.1,
+                 "metallicRoughnessTexture": {{"index": 0}}
+               }}}}]"#,
+            one_texel([0, 255, 255, 255])
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let cam = asset.default_camera();
+    let settings = Settings {
+        width: 48,
+        height: 48,
+        spp: 128,
+        noise: 0.0,
+        depth: 4,
+        seed: 7,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let art = rust_motion_raytrace::Artwork {
+        scene,
+        camera: cam,
+        grade: rust_motion_raytrace::Grade {
+            exposure: 1.0,
+            bloom: 0.0,
+            vignette: 0.0,
+            saturation: 1.0,
+            tonemap: ToneMap::Standard,
+        },
+        width: 48,
+        height: 48,
+        seed: 7,
+    };
+    let cpu = Tracer::new(TraceBackend::Cpu)
+        .expect("cpu")
+        .render(&art, &settings, false)
+        .expect("renders");
+    for backend in [TraceBackend::GpuBvh, TraceBackend::MetalRt] {
+        let Ok(mut tracer) = Tracer::new(backend) else {
+            continue;
+        };
+        let gpu = tracer.render(&art, &settings, false).expect("renders");
+        let (mae, _) = mae_and_psnr(&cpu, &gpu);
+        eprintln!("factor scene {backend:?} vs CPU: MAE={mae:.4}");
+        assert!(mae < 0.012, "{backend:?} diverged: MAE={mae:.4}");
+    }
 }

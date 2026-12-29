@@ -485,8 +485,8 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         }
         if (m.tex_ids.y >= 0) {
             let mr = sample_tex(m.tex_ids.y, uv);
-            rough = clamp(mr.y, 0.02, 1.0);
-            metal = clamp(mr.z, 0.0, 1.0);
+            rough = clamp(rough * mr.y, 0.02, 1.0);
+            metal = clamp(metal * mr.z, 0.0, 1.0);
         }
         if (m.tex_ids.w >= 0) {
             emission = emission * sample_tex(m.tex_ids.w, uv).xyz;

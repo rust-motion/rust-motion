@@ -1351,18 +1351,17 @@ fn build_material(
     texture_count: usize,
 ) -> Result<GltfMaterial, GltfError> {
     let pbr = rm.pbr.as_ref();
-    let bc = pbr
-        .and_then(|p| p.base_color_factor)
-        .unwrap_or([0.8, 0.8, 0.8, 1.0]);
+    let bc = pbr.and_then(|p| p.base_color_factor).unwrap_or([1.0; 4]);
     let base_color = v3(bc[0], bc[1], bc[2]);
     let metallic = pbr
         .and_then(|p| p.metallic_factor)
         .unwrap_or(1.0)
         .clamp(0.0, 1.0);
-    let roughness = pbr
+    let roughness_factor = pbr
         .and_then(|p| p.roughness_factor)
         .unwrap_or(1.0)
-        .clamp(0.02, 1.0);
+        .clamp(0.0, 1.0);
+    let roughness = roughness_factor.max(0.02);
     let ef = rm.emissive_factor.unwrap_or([0.0, 0.0, 0.0]);
     let emissive = v3(ef[0], ef[1], ef[2]);
     let name = rm.name.clone().unwrap_or_else(|| format!("material_{idx}"));
@@ -1418,22 +1417,26 @@ fn build_material(
         }
         None => factor_c,
     };
-    let n_r = match mr_tex {
-        Some(ti) => graph.push(MaterialNode::ChannelSelect {
-            texture: ti,
-            channel: ColorChannel::G,
-            uv: Some(uv),
-        }),
-        None => graph.push(MaterialNode::ConstantFloat(roughness)),
+    // A factor scales its texture channel, or stands alone without a texture.
+    let mut scalar = |factor: f32, channel: ColorChannel| {
+        let factor = graph.push(MaterialNode::ConstantFloat(factor));
+        match mr_tex {
+            Some(ti) => {
+                let texel = graph.push(MaterialNode::ChannelSelect {
+                    texture: ti,
+                    channel,
+                    uv: Some(uv),
+                });
+                graph.push(MaterialNode::MultiplyFloat {
+                    a: texel,
+                    b: factor,
+                })
+            }
+            None => factor,
+        }
     };
-    let n_m = match mr_tex {
-        Some(ti) => graph.push(MaterialNode::ChannelSelect {
-            texture: ti,
-            channel: ColorChannel::B,
-            uv: Some(uv),
-        }),
-        None => graph.push(MaterialNode::ConstantFloat(metallic)),
-    };
+    let n_r = scalar(roughness_factor, ColorChannel::G);
+    let n_m = scalar(metallic, ColorChannel::B);
     let em_factor = graph.push(MaterialNode::ConstantColor(emissive));
     let n_e = match em_tex {
         Some(ti) => {
