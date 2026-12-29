@@ -318,6 +318,7 @@ fn cutout_scene() -> Scene {
         cutoff: 0.5,
         factor: 1.0,
         texture: Some(texture),
+        transform: Default::default(),
     });
     let graph = b.add_material_graph(graph);
     let still = Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO);
@@ -885,6 +886,7 @@ fn cutout_graph(b: &mut SceneBuilder, texture: usize, color: V3) -> usize {
         cutoff: 0.5,
         factor: 1.0,
         texture: Some(texture),
+        transform: Default::default(),
     });
     b.add_material_graph(graph)
 }

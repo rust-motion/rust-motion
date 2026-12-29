@@ -149,9 +149,24 @@ impl TextureImage {
         normal: V3,
         tangent: [f32; 4],
     ) -> V3 {
+        self.sample_normal_turned([u, v], strength, [1.0, 0.0, 0.0, 1.0], normal, tangent)
+    }
+
+    /// [`TextureImage::sample_normal`], with the stored `x` and `y` turned by `turn`
+    /// (`[m00, m01, m10, m11]`) first.
+    fn sample_normal_turned(
+        &self,
+        [u, v]: [f32; 2],
+        strength: f32,
+        turn: [f32; 4],
+        normal: V3,
+        tangent: [f32; 4],
+    ) -> V3 {
         let s = self.sample(u, v);
-        let tx = (s[0] * 2.0 - 1.0) * strength;
-        let ty = (s[1] * 2.0 - 1.0) * strength;
+        let x = (s[0] * 2.0 - 1.0) * strength;
+        let y = (s[1] * 2.0 - 1.0) * strength;
+        let tx = turn[0] * x + turn[1] * y;
+        let ty = turn[2] * x + turn[3] * y;
         let tz = (s[2] * 2.0 - 1.0).max(0.05);
         let n = normal.norm();
         let t = v3(tangent[0], tangent[1], tangent[2]);
@@ -234,6 +249,8 @@ pub struct LoweredMaterial {
     pub normal_tex: Option<usize>,
     pub normal_scale: f32,
     pub emissive_tex: Option<usize>,
+    /// Where the base colour, metallic-roughness, normal and emissive textures lie.
+    pub uv_transforms: [UvTransform; 4],
     pub alpha_mode: AlphaMode,
     /// Constant alpha of an [`AlphaMode::Mask`] cutout, multiplied by the base colour texture's.
     pub alpha_factor: f32,
@@ -242,12 +259,67 @@ pub struct LoweredMaterial {
     pub sss_radius: f32,
 }
 
+/// Where a texture lies on the UV coordinates, as glTF's `KHR_texture_transform` places it:
+/// scaled, turned about the origin, then moved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UvTransform {
+    pub offset: [f32; 2],
+    /// Radians, counter-clockwise on the image.
+    pub rotation: f32,
+    pub scale: [f32; 2],
+}
+
+impl Default for UvTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl UvTransform {
+    pub const IDENTITY: Self = Self {
+        offset: [0.0, 0.0],
+        rotation: 0.0,
+        scale: [1.0, 1.0],
+    };
+
+    /// The linear part as `[m00, m01, m10, m11]`: `u' = m00 u + m01 v + offset[0]` and
+    /// `v' = m10 u + m11 v + offset[1]`.
+    pub fn matrix(&self) -> [f32; 4] {
+        let (sin, cos) = (libm::sinf(self.rotation), libm::cosf(self.rotation));
+        let [sx, sy] = self.scale;
+        [cos * sx, sin * sy, -sin * sx, cos * sy]
+    }
+
+    /// The coordinates to sample for the surface coordinates `uv`.
+    pub fn apply(&self, uv: [f32; 2]) -> [f32; 2] {
+        let [a, b, c, d] = self.matrix();
+        [
+            a * uv[0] + b * uv[1] + self.offset[0],
+            c * uv[0] + d * uv[1] + self.offset[1],
+        ]
+    }
+
+    /// What turns the `x` and `y` of a normal map placed by this transform back into the
+    /// surface's tangent frame: the rotation and the signs of the scale, as `[m00, m01, m10,
+    /// m11]`.
+    pub fn normal_turn(&self) -> [f32; 4] {
+        let (sin, cos) = (libm::sinf(self.rotation), libm::cosf(self.rotation));
+        let [sx, sy] = self.scale.map(|s| if s < 0.0 { -1.0 } else { 1.0 });
+        [sx * cos, sx * sin, -sy * sin, sy * cos]
+    }
+}
+
 /// Typed nodes supported by the Material Graph IR.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MaterialNode {
     ConstantFloat(f32),
     ConstantColor(V3),
     TexCoord,
+    /// Texture coordinates moved, turned and scaled.
+    TransformUv {
+        uv: NodeRef,
+        transform: UvTransform,
+    },
     ImageTexture {
         texture: usize,
         uv: Option<NodeRef>,
@@ -355,6 +427,8 @@ pub struct AlphaCutout {
     pub factor: f32,
     /// Texture whose alpha channel is read at `TEXCOORD_0`.
     pub texture: Option<usize>,
+    /// Where that texture lies on the coordinates.
+    pub transform: UvTransform,
 }
 
 /// Typed DAG material graph inspired by Cycles' `ShaderGraph`.
@@ -460,6 +534,17 @@ impl MaterialGraph {
             MaterialNode::ConstantFloat(_) | MaterialNode::Fresnel { .. } => SocketType::Float,
             MaterialNode::ConstantColor(_) => SocketType::Color,
             MaterialNode::TexCoord => SocketType::Vec2,
+            MaterialNode::TransformUv { uv, .. } => {
+                let u_ty = self.visit_check(uv.0, texture_count, state, types)?;
+                if u_ty != SocketType::Vec2 {
+                    return Err(MaterialError::TypeMismatch {
+                        node: uv.0,
+                        expected: SocketType::Vec2,
+                        actual: u_ty,
+                    });
+                }
+                SocketType::Vec2
+            }
             MaterialNode::ImageTexture { texture, uv } => {
                 if *texture >= texture_count {
                     return Err(MaterialError::MissingTexture(*texture));
@@ -589,40 +674,43 @@ impl MaterialGraph {
         else {
             return None;
         };
-        let (base_col, base_color_tex) = self.match_color_or_tex(*base_color)?;
-        // GPU shaders read cutout alpha from the base colour texture.
+        let (base_col, base_color_tex, base_uv) = self.match_color_or_tex(*base_color)?;
+        // GPU shaders read cutout alpha from the base colour texture, where it lies.
         let (alpha_mode, alpha_factor) = match self.cutout {
             None => (AlphaMode::Opaque, 1.0),
-            Some(c) if c.texture == base_color_tex => {
+            Some(c)
+                if c.texture == base_color_tex
+                    && (c.texture.is_none() || c.transform == base_uv) =>
+            {
                 (AlphaMode::Mask { cutoff: c.cutoff }, c.factor)
             }
             Some(_) => return None,
         };
-        let (rough_val, rough_mr_tex) = self.match_float_or_channel(*roughness, ColorChannel::G)?;
-        let (metal_val, metal_mr_tex) = match metallic {
+        let (rough_val, rough_mr_tex, rough_uv) =
+            self.match_float_or_channel(*roughness, ColorChannel::G)?;
+        let (metal_val, metal_mr_tex, metal_uv) = match metallic {
             Some(m) => self.match_float_or_channel(*m, ColorChannel::B)?,
-            None => (0.0, None),
+            None => (0.0, None, UvTransform::IDENTITY),
         };
-        let metallic_roughness_tex = match (rough_mr_tex, metal_mr_tex) {
-            (Some(a), Some(b)) if a != b => return None,
-            (Some(a), _) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let (metallic_roughness_tex, mr_uv) = match (rough_mr_tex, metal_mr_tex) {
+            (Some(a), Some(b)) if a != b || rough_uv != metal_uv => return None,
+            (Some(a), _) => (Some(a), rough_uv),
+            (None, texture) => (texture, metal_uv),
         };
-        let (emit_col, emissive_tex) = match emission {
+        let (emit_col, emissive_tex, emissive_uv) = match emission {
             Some(e) => self.match_color_or_tex(*e)?,
-            None => (V3::ZERO, None),
+            None => (V3::ZERO, None, UvTransform::IDENTITY),
         };
-        let (normal_tex, normal_scale) = match normal {
+        let (normal_tex, normal_scale, normal_uv) = match normal {
             Some(n) => match self.nodes.get(n.0)? {
                 MaterialNode::NormalMap {
                     texture,
                     strength,
                     uv,
-                } if self.is_uv0(uv) => (Some(*texture), *strength),
+                } => (Some(*texture), *strength, self.placed_uv(uv)?),
                 _ => return None,
             },
-            None => (None, 1.0),
+            None => (None, 1.0, UvTransform::IDENTITY),
         };
         let f0 = ((*ior - 1.0) / (*ior + 1.0)).powi(2).clamp(0.01, 0.25);
         Some(LoweredMaterial {
@@ -638,6 +726,7 @@ impl MaterialGraph {
             normal_tex,
             normal_scale,
             emissive_tex,
+            uv_transforms: [base_uv, mr_uv, normal_uv, emissive_uv],
             alpha_mode,
             alpha_factor,
             sheen: sheen.clamp(0.0, 1.0),
@@ -646,15 +735,43 @@ impl MaterialGraph {
         })
     }
 
-    fn is_uv0(&self, uv: &Option<NodeRef>) -> bool {
-        uv.is_none_or(|r| matches!(self.nodes.get(r.0), Some(MaterialNode::TexCoord)))
+    /// The transform of texture coordinates that the GPU shaders can apply: none, or one on
+    /// `TEXCOORD_0`.
+    fn placed_uv(&self, uv: &Option<NodeRef>) -> Option<UvTransform> {
+        let Some(r) = uv else {
+            return Some(UvTransform::IDENTITY);
+        };
+        match self.nodes.get(r.0)? {
+            MaterialNode::TexCoord => Some(UvTransform::IDENTITY),
+            MaterialNode::TransformUv { uv, transform } => {
+                matches!(self.nodes.get(uv.0), Some(MaterialNode::TexCoord)).then_some(*transform)
+            }
+            _ => None,
+        }
     }
 
-    fn match_color_or_tex(&self, r: NodeRef) -> Option<(V3, Option<usize>)> {
+    /// How normals read through `uv` are turned. A chain of transforms turns them in order.
+    fn normal_turn(&self, uv: &Option<NodeRef>) -> [f32; 4] {
+        let mut turn = [1.0, 0.0, 0.0, 1.0];
+        let mut next = *uv;
+        // A validated graph has no cycles, so the chain ends.
+        while let Some(MaterialNode::TransformUv { uv, transform }) =
+            next.and_then(|r| self.nodes.get(r.0))
+        {
+            let [a, b, c, d] = transform.normal_turn();
+            let [e, f, g, h] = turn;
+            turn = [a * e + b * g, a * f + b * h, c * e + d * g, c * f + d * h];
+            next = Some(*uv);
+        }
+        turn
+    }
+
+    fn match_color_or_tex(&self, r: NodeRef) -> Option<(V3, Option<usize>, UvTransform)> {
+        let none = UvTransform::IDENTITY;
         match self.nodes.get(r.0)? {
-            MaterialNode::ConstantColor(c) => Some((*c, None)),
-            MaterialNode::ImageTexture { texture, uv } if self.is_uv0(uv) => {
-                Some((V3::splat(1.0), Some(*texture)))
+            MaterialNode::ConstantColor(c) => Some((*c, None, none)),
+            MaterialNode::ImageTexture { texture, uv } => {
+                Some((V3::splat(1.0), Some(*texture), self.placed_uv(uv)?))
             }
             MaterialNode::MultiplyColor { a, b } => {
                 match (self.nodes.get(a.0)?, self.nodes.get(b.0)?) {
@@ -665,9 +782,9 @@ impl MaterialGraph {
                     | (
                         MaterialNode::ConstantColor(c),
                         MaterialNode::ImageTexture { texture, uv },
-                    ) if self.is_uv0(uv) => Some((*c, Some(*texture))),
+                    ) => Some((*c, Some(*texture), self.placed_uv(uv)?)),
                     (MaterialNode::ConstantColor(ca), MaterialNode::ConstantColor(cb)) => {
-                        Some((*ca * *cb, None))
+                        Some((*ca * *cb, None, none))
                     }
                     _ => None,
                 }
@@ -680,21 +797,22 @@ impl MaterialGraph {
         &self,
         r: NodeRef,
         expected: ColorChannel,
-    ) -> Option<(f32, Option<usize>)> {
+    ) -> Option<(f32, Option<usize>, UvTransform)> {
         match self.nodes.get(r.0)? {
-            MaterialNode::ConstantFloat(f) => Some((*f, None)),
+            MaterialNode::ConstantFloat(f) => Some((*f, None, UvTransform::IDENTITY)),
             MaterialNode::ChannelSelect {
                 texture,
                 channel,
                 uv,
-            } if *channel == expected && self.is_uv0(uv) => Some((1.0, Some(*texture))),
+            } if *channel == expected => Some((1.0, Some(*texture), self.placed_uv(uv)?)),
             MaterialNode::MultiplyFloat { a, b } => {
-                let (fa, ta) = self.match_float_or_channel(*a, expected)?;
-                let (fb, tb) = self.match_float_or_channel(*b, expected)?;
+                let (fa, ta, ua) = self.match_float_or_channel(*a, expected)?;
+                let (fb, tb, ub) = self.match_float_or_channel(*b, expected)?;
                 // The shaders multiply one factor by one texture.
                 match (ta, tb) {
                     (Some(_), Some(_)) => None,
-                    _ => Some((fa * fb, ta.or(tb))),
+                    (Some(texture), None) => Some((fa * fb, Some(texture), ua)),
+                    (None, texture) => Some((fa * fb, texture, ub)),
                 }
             }
             _ => None,
@@ -839,6 +957,17 @@ impl MaterialGraph {
             MaterialNode::ConstantFloat(f) => Ok(SocketValue::Float(*f)),
             MaterialNode::ConstantColor(c) => Ok(SocketValue::Color(*c)),
             MaterialNode::TexCoord => Ok(SocketValue::Vec2(uv)),
+            MaterialNode::TransformUv {
+                uv: uv_in,
+                transform,
+            } => match self.eval_node(uv_in.0, uv, normal, tangent, ndv, textures)? {
+                SocketValue::Vec2(u) => Ok(SocketValue::Vec2(transform.apply(u))),
+                other => Err(MaterialError::TypeMismatch {
+                    node: uv_in.0,
+                    expected: SocketType::Vec2,
+                    actual: other.ty(),
+                }),
+            },
             MaterialNode::ImageTexture { texture, uv: uv_in } => {
                 let coords = match uv_in {
                     Some(r) => match self.eval_node(r.0, uv, normal, tangent, ndv, textures)? {
@@ -913,8 +1042,12 @@ impl MaterialGraph {
                     .get(*texture)
                     .map(AsTexture::as_texture)
                     .ok_or(MaterialError::MissingTexture(*texture))?;
-                Ok(SocketValue::Vec3(tex.sample_normal(
-                    coords[0], coords[1], *strength, normal, tangent,
+                Ok(SocketValue::Vec3(tex.sample_normal_turned(
+                    coords,
+                    *strength,
+                    self.normal_turn(uv_in),
+                    normal,
+                    tangent,
                 )))
             }
             MaterialNode::MixColor { a, b, factor } => {

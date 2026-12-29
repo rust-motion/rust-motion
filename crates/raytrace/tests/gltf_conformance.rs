@@ -917,3 +917,189 @@ fn a_computed_tangent_frame_keeps_the_green_channel_up() {
     // The top of the square is +z in scene space.
     assert!(approx(hit.ns.z, 0.707, 0.02), "{:?}", hit.ns);
 }
+
+/// An image of four solid quarters as texture 0: red and green on top, blue and white below.
+fn four_colours() -> String {
+    let texels: Vec<u8> = (0..64)
+        .flat_map(|i| match (i % 8 >= 4, i / 8 >= 4) {
+            (false, false) => [255, 0, 0, 255],
+            (true, false) => [0, 255, 0, 255],
+            (false, true) => [0, 0, 255, 255],
+            (true, true) => [255, 255, 255, 255],
+        })
+        .collect();
+    let png = encode_png_rgba8(8, 8, &texels);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    format!(
+        r#""images": [{{"uri": "data:image/png;base64,{b64}"}}], "textures": [{{"source": 0}}]"#
+    )
+}
+
+/// The base colour at the middle of the top left quarter of the square, where the texture
+/// coordinates are (0.25, 0.25), with `transform` on the base colour texture.
+fn colour_at_top_left(transform: &str) -> [f32; 3] {
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{
+                 "index": 0, "extensions": {{"KHR_texture_transform": {transform}}}
+               }}}}}}]"#,
+            four_colours()
+        ),
+        r#""extensionsRequired": ["KHR_texture_transform"],"#,
+    );
+    let asset = load_gltf_json(&json).expect("glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let base = scene
+        .intersect(v3(-0.5, -3.0, 0.5), v3(0.0, 1.0, 0.0))
+        .expect("hit the square")
+        .material
+        .base;
+    [base.x, base.y, base.z]
+}
+
+fn assert_colour(got: [f32; 3], want: [f32; 3]) {
+    for (g, w) in got.iter().zip(want) {
+        assert!(approx(*g, w, 1e-3), "got {got:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn texture_transform_scales_turns_and_then_moves_the_coordinates() {
+    assert_colour(colour_at_top_left("{}"), [1.0, 0.0, 0.0]);
+    assert_colour(
+        colour_at_top_left(r#"{"offset": [0.5, 0.0]}"#),
+        [0.0, 1.0, 0.0],
+    );
+    // A quarter turn counter-clockwise on the image takes (u, v) to (v, -u).
+    assert_colour(
+        colour_at_top_left(r#"{"rotation": 1.5707963}"#),
+        [0.0, 0.0, 1.0],
+    );
+    assert_colour(
+        colour_at_top_left(r#"{"scale": [3.0, 1.0], "rotation": 1.5707963, "offset": [0.5, 0.0]}"#),
+        [0.0, 1.0, 0.0],
+    );
+}
+
+#[test]
+fn every_texture_slot_and_the_cutout_keep_their_own_transform() {
+    let slot = |offset: f32| {
+        format!(
+            r#"{{"index": 0, "extensions": {{"KHR_texture_transform": {{"offset": [{offset}, 0.0]}}}}}}"#
+        )
+    };
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{
+                 "alphaMode": "MASK",
+                 "pbrMetallicRoughness": {{
+                   "baseColorTexture": {}, "metallicRoughnessTexture": {}
+                 }},
+                 "normalTexture": {}, "emissiveTexture": {}, "emissiveFactor": [1.0, 1.0, 1.0]
+               }}]"#,
+            four_colours(),
+            slot(0.1),
+            slot(0.2),
+            slot(0.3),
+            slot(0.4)
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("glTF loads");
+    let graph = &asset.materials[0].graph;
+    let lowered = graph.lower_principled().expect("lowers for GPU");
+    let offsets = lowered.uv_transforms.map(|t| t.offset[0]);
+    assert_eq!(offsets, [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(graph.cutout.expect("mask").transform.offset, [0.1, 0.0]);
+}
+
+#[test]
+fn a_cutout_follows_the_texture_transform() {
+    // Opaque on the left, transparent on the right.
+    let png = encode_png_rgba8(2, 1, &[255, 255, 255, 255, 255, 255, 255, 0]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let json = textured_square(
+        &format!(
+            r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+               "textures": [{{"source": 0}}],
+               "materials": [{{
+                 "alphaMode": "MASK",
+                 "pbrMetallicRoughness": {{"baseColorTexture": {{
+                   "index": 0,
+                   "extensions": {{"KHR_texture_transform": {{"offset": [0.5, 0.0]}}}}
+                 }}}}
+               }}]"#
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let toward = v3(0.0, 1.0, 0.0);
+    assert!(scene.intersect(v3(-0.5, -3.0, 0.0), toward).is_none());
+    assert!(scene.intersect(v3(0.5, -3.0, 0.0), toward).is_some());
+}
+
+/// Turning a normal map turns the directions it stores with it.
+#[test]
+fn a_turned_normal_map_turns_its_normals() {
+    // A normal tilted toward the top of the image, turned a quarter.
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"normalTexture": {{
+                 "index": 0,
+                 "extensions": {{"KHR_texture_transform": {{"rotation": 1.5707963}}}}
+               }}}}]"#,
+            one_texel([128, 218, 218, 255])
+        ),
+        "",
+    );
+    let hit = hit_square(&json);
+    // The image turned counter-clockwise in texture coordinates, so its top now points along
+    // +u, which is +x here.
+    assert!(approx(hit.ns.x, 0.707, 0.02), "{:?}", hit.ns);
+    assert!(approx(hit.ns.z, 0.0, 0.02), "{:?}", hit.ns);
+}
+
+#[test]
+fn a_texture_transform_on_another_uv_set_is_refused_when_required_and_skipped_when_not() {
+    let materials = format!(
+        r#"{}, "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{
+             "index": 0,
+             "extensions": {{"KHR_texture_transform": {{"offset": [0.5, 0.0], "texCoord": 1}}}}
+           }}}}}}]"#,
+        four_colours()
+    );
+    let required = textured_square(
+        &materials,
+        r#""extensionsRequired": ["KHR_texture_transform"],"#,
+    );
+    let error = load_gltf_json(&required).expect_err("TEXCOORD_1 is not read");
+    assert!(error.to_string().contains("texCoord"), "{error}");
+
+    let asset = load_gltf_json(&textured_square(&materials, "")).expect("skipped");
+    let lowered = asset.materials[0].graph.lower_principled().expect("lowers");
+    assert_eq!(lowered.uv_transforms[0].offset, [0.0, 0.0]);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_apply_texture_transforms() {
+    let slot = |transform: &str| {
+        format!(r#"{{"index": 0, "extensions": {{"KHR_texture_transform": {transform}}}}}"#)
+    };
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{
+                 "pbrMetallicRoughness": {{
+                   "baseColorTexture": {}, "metallicFactor": 0.0
+                 }},
+                 "normalTexture": {}
+               }}]"#,
+            four_colours(),
+            slot(r#"{"offset": [0.25, 0.5], "rotation": 0.6, "scale": [1.5, -0.75]}"#),
+            slot(r#"{"rotation": 1.1, "scale": [2.0, -2.0]}"#)
+        ),
+        "",
+    );
+    assert_gpu_matches_cpu(&json, 0.012);
+}

@@ -71,7 +71,8 @@ pub use inspect::{analyze_rgb, FrameReport, InspectWarning};
 pub use lights::{Falloff, Light};
 pub use material_graph::{
     AlphaCutout, AlphaMode, ColorChannel, LoweredMaterial, MaterialError, MaterialGraph,
-    MaterialNode, NodeRef, SocketType, SocketValue, SurfaceSample, TextureImage, WrapMode,
+    MaterialNode, NodeRef, SocketType, SocketValue, SurfaceSample, TextureImage, UvTransform,
+    WrapMode,
 };
 pub use math::{hex, v3, Affine, V3};
 pub use post::{agx_map, develop, Grade, ToneMap};

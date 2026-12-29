@@ -11,7 +11,7 @@
 //! - transform-only change -> update instance buffers and TLAS only (BLAS stays resident)
 //! - geometry change -> rebuild affected BLAS and TLAS
 
-use crate::material_graph::MaterialGraph;
+use crate::material_graph::{MaterialGraph, UvTransform};
 use crate::math::V3;
 use crate::scene::{Material, Scene};
 use std::ops::{BitOr, BitOrAssign};
@@ -122,6 +122,7 @@ fn fnv_graph(hash: &mut u64, graph: &MaterialGraph) {
         fnv_f32(hash, cutout.cutoff);
         fnv_f32(hash, cutout.factor);
         fnv_u64(hash, cutout.texture.map_or(0, |t| t as u64 + 1));
+        fnv_transform(hash, cutout.transform);
     }
     let Some(lowered) = graph.lower_principled() else {
         fnv_u64(hash, 0);
@@ -149,6 +150,15 @@ fn fnv_graph(hash: &mut u64, graph: &MaterialGraph) {
         lowered.emissive_tex,
     ] {
         fnv_u64(hash, texture.map_or(0, |t| t as u64 + 1));
+    }
+    for transform in lowered.uv_transforms {
+        fnv_transform(hash, transform);
+    }
+}
+
+fn fnv_transform(hash: &mut u64, t: UvTransform) {
+    for value in [t.offset[0], t.offset[1], t.rotation, t.scale[0], t.scale[1]] {
+        fnv_f32(hash, value);
     }
 }
 
@@ -337,7 +347,7 @@ impl SceneDepsGraph {
 mod tests {
     use super::*;
     use crate::art;
-    use crate::material_graph::AlphaCutout;
+    use crate::material_graph::{AlphaCutout, MaterialNode};
     use crate::math::{v3, Affine};
 
     #[test]
@@ -353,7 +363,51 @@ mod tests {
             cutoff: 0.5,
             factor: 1.0,
             texture: None,
+            transform: UvTransform::IDENTITY,
         });
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::MATERIALS));
+    }
+
+    #[test]
+    fn a_moved_texture_marks_materials_dirty() {
+        let graph_at = |offset| {
+            let mut graph = MaterialGraph::new("placed");
+            let uv = graph.push(MaterialNode::TexCoord);
+            let uv = graph.push(MaterialNode::TransformUv {
+                uv,
+                transform: UvTransform {
+                    offset: [offset, 0.0],
+                    ..UvTransform::IDENTITY
+                },
+            });
+            let base = graph.push(MaterialNode::ImageTexture {
+                texture: 0,
+                uv: Some(uv),
+            });
+            let rough = graph.push(MaterialNode::ConstantFloat(0.5));
+            let out = graph.push(MaterialNode::PrincipledBsdf {
+                base_color: base,
+                roughness: rough,
+                metallic: None,
+                emission: None,
+                normal: None,
+                sheen: 0.0,
+                sss: 0.0,
+                sss_radius: 0.0,
+                transmission: 0.0,
+                ior: 1.5,
+            });
+            graph.set_output(out);
+            graph
+        };
+        let mut scene = art::hearts().scene;
+        scene.material_graphs.push(graph_at(0.0));
+        scene.instances[0].material_graphs = vec![Some(scene.material_graphs.len() - 1)];
+        let mut dg = SceneDepsGraph::new();
+        dg.evaluate(&scene);
+        assert!(dg.evaluate(&scene).is_empty());
+
+        *scene.material_graphs.last_mut().expect("graph") = graph_at(0.5);
         assert!(dg.evaluate(&scene).contains(DirtyFlags::MATERIALS));
     }
 

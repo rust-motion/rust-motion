@@ -10,7 +10,8 @@ use crate::anim_clip::{
     MorphWeightCurve, Quat, QuatCurve, TargetId, TransformTrack, TrsPose,
 };
 use crate::material_graph::{
-    AlphaCutout, AlphaMode, ColorChannel, MaterialGraph, MaterialNode, TextureImage, WrapMode,
+    AlphaCutout, AlphaMode, ColorChannel, MaterialGraph, MaterialNode, TextureImage, UvTransform,
+    WrapMode,
 };
 use crate::math::{v3, Affine, V3};
 use crate::render::Camera;
@@ -259,6 +260,8 @@ struct RawPrimitive {
 #[derive(Deserialize, Default)]
 struct RawTextureInfo {
     index: usize,
+    #[serde(default)]
+    extensions: RawTextureExtensions,
 }
 
 #[derive(Deserialize, Default)]
@@ -266,6 +269,48 @@ struct RawNormalTextureInfo {
     index: usize,
     #[serde(default = "default_one")]
     scale: f32,
+    #[serde(default)]
+    extensions: RawTextureExtensions,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTextureExtensions {
+    #[serde(default, rename = "KHR_texture_transform")]
+    transform: Option<RawTextureTransform>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTextureTransform {
+    #[serde(default)]
+    offset: Option<[f32; 2]>,
+    #[serde(default)]
+    rotation: Option<f32>,
+    #[serde(default)]
+    scale: Option<[f32; 2]>,
+    #[serde(default, rename = "texCoord")]
+    tex_coord: Option<u32>,
+}
+
+/// The transform of one texture slot. Only `TEXCOORD_0` is read, so a transform that moves its
+/// texture to another set of coordinates is skipped, or refused when the file requires it.
+fn transform_of(ext: &RawTextureExtensions, required: bool) -> Result<UvTransform, GltfError> {
+    let Some(raw) = &ext.transform else {
+        return Ok(UvTransform::IDENTITY);
+    };
+    if let Some(set) = raw.tex_coord.filter(|&set| set != 0) {
+        if required {
+            return Err(GltfError::UnsupportedExtension(format!(
+                "KHR_texture_transform with texCoord {set}"
+            )));
+        }
+        return Ok(UvTransform::IDENTITY);
+    }
+    let finite = |v: &[f32; 2]| v.iter().all(|x| x.is_finite());
+    Ok(UvTransform {
+        offset: raw.offset.filter(finite).unwrap_or([0.0, 0.0]),
+        rotation: raw.rotation.filter(|r| r.is_finite()).unwrap_or(0.0),
+        scale: raw.scale.filter(finite).unwrap_or([1.0, 1.0]),
+    })
 }
 
 fn default_one() -> f32 {
@@ -395,6 +440,7 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
     "KHR_materials_transmission",
     "KHR_materials_unlit",
     "KHR_materials_volume",
+    "KHR_texture_transform",
 ];
 
 #[derive(Deserialize, Default)]
@@ -981,11 +1027,15 @@ fn parse_raw_gltf(
     }
 
     // 3. Materials (both flat Material and typed MaterialGraph connected to textures).
+    let requires_transform = raw
+        .extensions_required
+        .iter()
+        .any(|ext| ext == "KHR_texture_transform");
     let materials = raw
         .materials
         .iter()
         .enumerate()
-        .map(|(idx, rm)| build_material(idx, rm, textures.len()))
+        .map(|(idx, rm)| build_material(idx, rm, textures.len(), requires_transform))
         .collect::<Result<Vec<_>, _>>()?;
 
     // 4. Meshes & primitives with cumulative vertex/index/triangle budgets.
@@ -1362,6 +1412,7 @@ fn build_material(
     idx: usize,
     rm: &RawMaterial,
     texture_count: usize,
+    requires_transform: bool,
 ) -> Result<GltfMaterial, GltfError> {
     let pbr = rm.pbr.as_ref();
     let bc = pbr.and_then(|p| p.base_color_factor).unwrap_or([1.0; 4]);
@@ -1431,14 +1482,42 @@ fn build_material(
         }
     }
 
+    let transform = |ext: Option<&RawTextureExtensions>| match ext {
+        Some(ext) => transform_of(ext, requires_transform),
+        None => Ok(UvTransform::IDENTITY),
+    };
+    let bc_place = transform(
+        pbr.and_then(|p| p.base_color_texture.as_ref())
+            .map(|t| &t.extensions),
+    )?;
+    let mr_place = transform(
+        pbr.and_then(|p| p.metallic_roughness_texture.as_ref())
+            .map(|t| &t.extensions),
+    )?;
+    let nrm_place = transform(rm.normal_texture.as_ref().map(|t| &t.extensions))?;
+    let em_place = transform(rm.emissive_texture.as_ref().map(|t| &t.extensions))?;
+
     let mut graph = MaterialGraph::new(name.clone());
     let uv = graph.push(MaterialNode::TexCoord);
+    let mut placed = |transform: UvTransform| {
+        if transform == UvTransform::IDENTITY {
+            uv
+        } else {
+            graph.push(MaterialNode::TransformUv { uv, transform })
+        }
+    };
+    let (bc_uv, mr_uv, nrm_uv, em_uv) = (
+        placed(bc_place),
+        placed(mr_place),
+        placed(nrm_place),
+        placed(em_place),
+    );
     let factor_c = graph.push(MaterialNode::ConstantColor(base_color));
     let n_bc = match bc_tex {
         Some(ti) => {
             let tex = graph.push(MaterialNode::ImageTexture {
                 texture: ti,
-                uv: Some(uv),
+                uv: Some(bc_uv),
             });
             graph.push(MaterialNode::MultiplyColor {
                 a: tex,
@@ -1455,7 +1534,7 @@ fn build_material(
                 let texel = graph.push(MaterialNode::ChannelSelect {
                     texture: ti,
                     channel,
-                    uv: Some(uv),
+                    uv: Some(mr_uv),
                 });
                 graph.push(MaterialNode::MultiplyFloat {
                     a: texel,
@@ -1472,7 +1551,7 @@ fn build_material(
         Some(ti) => {
             let tex = graph.push(MaterialNode::ImageTexture {
                 texture: ti,
-                uv: Some(uv),
+                uv: Some(em_uv),
             });
             graph.push(MaterialNode::MultiplyColor {
                 a: tex,
@@ -1490,7 +1569,7 @@ fn build_material(
         graph.push(MaterialNode::NormalMap {
             texture: ti,
             strength: nrm_scale,
-            uv: Some(uv),
+            uv: Some(nrm_uv),
         })
     });
     let out = graph.push(MaterialNode::PrincipledBsdf {
@@ -1511,6 +1590,7 @@ fn build_material(
             cutoff,
             factor: bc[3],
             texture: bc_tex,
+            transform: bc_place,
         });
     }
 

@@ -9,7 +9,7 @@
 //! Per ADR 0014, the CPU path tracer remains the reference oracle.
 
 use crate::gpu::{GpuError, GpuRendered};
-use crate::material_graph::{AlphaMode, LoweredMaterial, WrapMode};
+use crate::material_graph::{AlphaMode, LoweredMaterial, UvTransform, WrapMode};
 use crate::math::{v3, PI, V3};
 use crate::post::{develop, Grade};
 use crate::render::{Camera, Settings};
@@ -100,6 +100,10 @@ pub(crate) struct GpuMaterial {
     tex_params: [f32; 4], // normal_scale, alpha_factor, 0, 0
     pub(crate) extra: [f32; 4], // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
     pub(crate) absorb_cutoff: [f32; 4], // absorption.rgb, alpha cutoff (0 = none)
+    // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
+    uv_mat: [[f32; 4]; 4], // m00, m01, m10, m11
+    uv_off: [[f32; 4]; 2], // the offsets of slots 0 and 1, then 2 and 3
+    normal_turn: [f32; 4], // m00, m01, m10, m11 applied to a normal map's x and y
 }
 
 /// The GPU form of one material slot: the flat material, overridden by the lowered graph.
@@ -115,6 +119,9 @@ pub(crate) fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> Gp
             tex_params: [1.0, 1.0, 0.0, 0.0],
             extra: [m.metallic, m.transmission, m.ior, flags],
             absorb_cutoff: [absorption[0], absorption[1], absorption[2], 0.0],
+            uv_mat: [UvTransform::IDENTITY.matrix(); 4],
+            uv_off: [[0.0; 4]; 2],
+            normal_turn: UvTransform::IDENTITY.normal_turn(),
         };
     };
     let cutoff = match lm.alpha_mode {
@@ -139,6 +146,12 @@ pub(crate) fn gpu_material(m: &Material, lowered: Option<LoweredMaterial>) -> Gp
         tex_params: [lm.normal_scale, lm.alpha_factor, 0.0, 0.0],
         extra: [lm.metallic, lm.transmission, lm.ior, flags],
         absorb_cutoff: [absorption[0], absorption[1], absorption[2], cutoff],
+        uv_mat: lm.uv_transforms.map(|t| t.matrix()),
+        uv_off: {
+            let [a, b, c, d] = lm.uv_transforms.map(|t| t.offset);
+            [[a[0], a[1], b[0], b[1]], [c[0], c[1], d[0], d[1]]]
+        },
+        normal_turn: lm.uv_transforms[2].normal_turn(),
     }
 }
 

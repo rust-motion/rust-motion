@@ -54,6 +54,10 @@ struct Material {
     tex_params: vec4<f32>,     // normal_scale, alpha_factor, 0, 0
     extra: vec4<f32>,          // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
     absorb_cutoff: vec4<f32>,  // absorption.rgb, alpha cutoff (0 = none)
+    // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
+    uv_mat: array<vec4<f32>, 4>,  // m00, m01, m10, m11
+    uv_off: array<vec4<f32>, 2>,  // the offsets of slots 0 and 1, then 2 and 3
+    normal_turn: vec4<f32>,       // m00, m01, m10, m11 applied to a normal map's x and y
 }
 
 struct Softbox {
@@ -106,6 +110,11 @@ fn wrap_coord(t: f32, mode: u32) -> f32 {
         return select(p, 2.0 - p, p > 1.0);
     }
     return t - floor(t);
+}
+
+// The coordinates of a texture slot: its matrix and offset applied to the surface's.
+fn place(matrix: vec4<f32>, offset: vec2<f32>, uv: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(dot(matrix.xy, uv), dot(matrix.zw, uv)) + offset;
 }
 
 fn sample_tex(tex_id: i32, uv: vec2<f32>) -> vec4<f32> {
@@ -276,7 +285,7 @@ fn keeps(mat_offset: u32, tri: Tri, u: f32, v: f32) -> bool {
     var alpha = m.tex_params.y;
     if (m.tex_ids.x >= 0 && tri.uv2_pad.z > 0.5) {
         let uv = tri.uv0_uv1.xy * (1.0 - u - v) + tri.uv0_uv1.zw * u + tri.uv2_pad.xy * v;
-        alpha *= sample_tex(m.tex_ids.x, uv).w;
+        alpha *= sample_tex(m.tex_ids.x, place(m.uv_mat[0], m.uv_off[0].xy, uv)).w;
     }
     return alpha >= cutoff;
 //#else
@@ -481,15 +490,15 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         let f0 = m.props.x;
         let uv = tri.uv0_uv1.xy * w0 + tri.uv0_uv1.zw * best_u + tri.uv2_pad.xy * best_v;
         if (m.tex_ids.x >= 0) {
-            base = base * sample_tex(m.tex_ids.x, uv).xyz;
+            base = base * sample_tex(m.tex_ids.x, place(m.uv_mat[0], m.uv_off[0].xy, uv)).xyz;
         }
         if (m.tex_ids.y >= 0) {
-            let mr = sample_tex(m.tex_ids.y, uv);
+            let mr = sample_tex(m.tex_ids.y, place(m.uv_mat[1], m.uv_off[0].zw, uv));
             rough = clamp(rough * mr.y, 0.02, 1.0);
             metal = clamp(metal * mr.z, 0.0, 1.0);
         }
         if (m.tex_ids.w >= 0) {
-            emission = emission * sample_tex(m.tex_ids.w, uv).xyz;
+            emission = emission * sample_tex(m.tex_ids.w, place(m.uv_mat[3], m.uv_off[1].zw, uv)).xyz;
         }
         if (m.tex_ids.z >= 0) {
             let lt = tri.t0.xyz * w0 + tri.t1.xyz * best_u + tri.t2.xyz * best_v;
@@ -498,9 +507,10 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
             let sign_w = select(tri.t0.w, -tri.t0.w, det < 0.0);
             let t_ortho = safe_norm(tw - ns * dot(ns, tw));
             let b_vec = cross(ns, t_ortho) * sign_w;
-            let nm = sample_tex(m.tex_ids.z, uv).xyz;
+            let nm = sample_tex(m.tex_ids.z, place(m.uv_mat[2], m.uv_off[1].xy, uv)).xyz;
             let strength = m.tex_params.x;
-            let ts = vec3<f32>((nm.x * 2.0 - 1.0) * strength, (nm.y * 2.0 - 1.0) * strength, max(nm.z * 2.0 - 1.0, 0.05));
+            let xy = (nm.xy * 2.0 - 1.0) * strength;
+            let ts = vec3<f32>(dot(m.normal_turn.xy, xy), dot(m.normal_turn.zw, xy), max(nm.z * 2.0 - 1.0, 0.05));
             var pert = safe_norm(t_ortho * ts.x + b_vec * ts.y + ns * ts.z);
             if (dot(pert, ng) < 0.0) { pert = -pert; }
             ns = pert;

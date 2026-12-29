@@ -779,10 +779,11 @@ impl Scene {
             if mesh.data.uv.len() == mesh.data.pos.len() {
                 let [a, b, c] = idx.map(|i| mesh.data.uv[i as usize]);
                 let w = 1.0 - u - v;
-                alpha *= texture.sample(
+                let [s, t] = cutout.transform.apply([
                     a[0] * w + b[0] * u + c[0] * v,
                     a[1] * w + b[1] * u + c[1] * v,
-                )[3];
+                ]);
+                alpha *= texture.sample(s, t)[3];
             }
         }
         alpha >= cutout.cutoff

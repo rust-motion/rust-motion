@@ -36,6 +36,10 @@ struct RtMaterial {
     float4 tex_params;     // normal_scale, alpha_factor, 0, 0
     float4 extra;          // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
     float4 absorb_cutoff;  // absorption.rgb, alpha cutoff (0 = none)
+    // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
+    float4 uv_mat[4];      // m00, m01, m10, m11
+    float4 uv_off[2];      // the offsets of slots 0 and 1, then 2 and 3
+    float4 normal_turn;    // m00, m01, m10, m11 applied to a normal map's x and y
 };
 
 struct RtSoftbox {
@@ -76,6 +80,11 @@ static inline float wrap_coord(float t, uint mode) {
         return (p > 1.0f) ? (2.0f - p) : p;
     }
     return t - floor(t);
+}
+
+// The coordinates of a texture slot: its matrix and offset applied to the surface's.
+static inline float2 place(float4 matrix, float2 offset, float2 uv) {
+    return float2(dot(matrix.xy, uv), dot(matrix.zw, uv)) + offset;
 }
 
 static inline float4 sample_tex(
@@ -129,7 +138,8 @@ bool cutout_intersection(
         float2 uv = uvs[inst.offsets.y + indices[base + 0u]] * (1.0f - bary.x - bary.y)
             + uvs[inst.offsets.y + indices[base + 1u]] * bary.x
             + uvs[inst.offsets.y + indices[base + 2u]] * bary.y;
-        alpha *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, uv).w;
+        float2 at = place(m.uv_mat[0], m.uv_off[0].xy, uv);
+        alpha *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, at).w;
     }
     return alpha >= cutoff;
 }
@@ -563,15 +573,18 @@ struct Tracer {
         float metal = m.emission_metal.w;
         float3 emission = m.emission_metal.xyz;
         if (m.tex_ids.x >= 0) {
-            base *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, uv).xyz;
+            float2 at = place(m.uv_mat[0], m.uv_off[0].xy, uv);
+            base *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, at).xyz;
         }
         if (m.tex_ids.y >= 0) {
-            float4 mr = sample_tex(tex_atlas, tex_table, m.tex_ids.y, uv);
+            float2 at = place(m.uv_mat[1], m.uv_off[0].zw, uv);
+            float4 mr = sample_tex(tex_atlas, tex_table, m.tex_ids.y, at);
             rough = clamp(rough * mr.y, 0.02f, 1.0f);
             metal = clamp(metal * mr.z, 0.0f, 1.0f);
         }
         if (m.tex_ids.w >= 0) {
-            emission *= sample_tex(tex_atlas, tex_table, m.tex_ids.w, uv).xyz;
+            float2 at = place(m.uv_mat[3], m.uv_off[1].zw, uv);
+            emission *= sample_tex(tex_atlas, tex_table, m.tex_ids.w, at).xyz;
         }
         if (m.tex_ids.z >= 0) {
             float4 t0 = tangents[i0];
@@ -583,9 +596,11 @@ struct Tracer {
             float sign_w = (det < 0.0f) ? -t0.w : t0.w;
             float3 t_ortho = safe_norm(tw - ns * dot(ns, tw));
             float3 b_vec = cross(ns, t_ortho) * sign_w;
-            float3 nm = sample_tex(tex_atlas, tex_table, m.tex_ids.z, uv).xyz;
+            float2 at = place(m.uv_mat[2], m.uv_off[1].xy, uv);
+            float3 nm = sample_tex(tex_atlas, tex_table, m.tex_ids.z, at).xyz;
             float strength = m.tex_params.x;
-            float3 ts = float3((nm.x * 2.0f - 1.0f) * strength, (nm.y * 2.0f - 1.0f) * strength, max(nm.z * 2.0f - 1.0f, 0.05f));
+            float2 xy = (nm.xy * 2.0f - 1.0f) * strength;
+            float3 ts = float3(dot(m.normal_turn.xy, xy), dot(m.normal_turn.zw, xy), max(nm.z * 2.0f - 1.0f, 0.05f));
             float3 pert = safe_norm(t_ortho * ts.x + b_vec * ts.y + ns * ts.z);
             if (dot(pert, ng) < 0.0f) pert = -pert;
             ns = pert;
