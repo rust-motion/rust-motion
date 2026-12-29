@@ -499,7 +499,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         }
         let bits = u32(m.extra.w + 0.5);
         return Hit(best_t, hp, ng, ns, base, emission, rough, f0, m.props.y, m.props.z, m.props.w, true,
-            metal, m.extra.y, m.extra.z, m.absorb_cutoff.xyz,
+            metal, m.extra.y * (1.0 - clamp(metal, 0.0, 1.0)), m.extra.z, m.absorb_cutoff.xyz,
             (bits & 1u) != 0u, (bits & 2u) != 0u, front_face);
     }
 
@@ -511,7 +511,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         let n = vec3<f32>(0.0, 0.0, 1.0);
         let bits = u32(p.ground_extra.w + 0.5);
         return Hit(best_t, hp, n, n, base, vec3<f32>(0.0), p.ground_base.w, p.ground_props.x, p.ground_props.y, p.ground_props.z, p.ground_props.w, true,
-            p.ground_extra.x, p.ground_extra.y, p.ground_extra.z, p.ground_absorb_cutoff.xyz,
+            p.ground_extra.x, p.ground_extra.y * (1.0 - clamp(p.ground_extra.x, 0.0, 1.0)), p.ground_extra.z, p.ground_absorb_cutoff.xyz,
             (bits & 1u) != 0u, (bits & 2u) != 0u, rd.z <= 0.0);
     }
 

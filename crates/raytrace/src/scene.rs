@@ -98,6 +98,12 @@ fn noise(p: V3) -> f32 {
     mix(mix(x(0, 0), x(1, 0), ty), mix(x(0, 1), x(1, 1), ty), tz)
 }
 
+/// Metal lets no light through: only the dielectric share of a surface can transmit.
+fn opaque_where_metal(mut material: Material) -> Material {
+    material.transmission *= 1.0 - material.metallic.clamp(0.0, 1.0);
+    material
+}
+
 fn grained(mut m: Material, p: V3) -> Material {
     if m.grain > 0.0 {
         let n = noise(p * 95.0) * 0.6 + noise(p * 260.0) * 0.4;
@@ -928,7 +934,7 @@ impl Scene {
                 front_face,
                 material_slot: slot,
                 emission,
-                material,
+                material: opaque_where_metal(material),
             });
         }
         if t_ground < f32::MAX {
@@ -949,7 +955,7 @@ impl Scene {
                 front_face: d.z <= 0.0,
                 material_slot: 0,
                 emission: V3::ZERO,
-                material: grained(material, p),
+                material: opaque_where_metal(grained(material, p)),
             });
         }
         None

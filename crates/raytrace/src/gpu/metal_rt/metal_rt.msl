@@ -517,7 +517,8 @@ struct Tracer {
             hit.glow = p.ground_props.y;
             hit.sheen = p.ground_props.w;
             hit.metallic = p.ground_extra.x;
-            hit.transmission = p.ground_extra.y;
+            // Metal lets no light through.
+            hit.transmission = p.ground_extra.y * (1.0f - clamp(p.ground_extra.x, 0.0f, 1.0f));
             hit.ior = p.ground_extra.z;
             hit.absorption = p.ground_absorb_cutoff.xyz;
             uint bits = uint(p.ground_extra.w + 0.5f);
@@ -599,7 +600,8 @@ struct Tracer {
         hit.glow = m.props.y;
         hit.sheen = m.props.w;
         hit.metallic = metal;
-        hit.transmission = m.extra.y;
+        // Metal lets no light through.
+        hit.transmission = m.extra.y * (1.0f - clamp(metal, 0.0f, 1.0f));
         hit.ior = m.extra.z;
         hit.absorption = m.absorb_cutoff.xyz;
         uint bits = uint(m.extra.w + 0.5f);

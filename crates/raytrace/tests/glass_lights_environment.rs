@@ -247,6 +247,37 @@ fn a_metal_reflects_its_own_colour() {
 }
 
 #[test]
+fn a_metal_lets_no_light_through() {
+    let metal = |transmission| Material {
+        base: v3(0.9, 0.6, 0.3),
+        roughness: 0.3,
+        metallic: 1.0,
+        transmission,
+        ..Material::default()
+    };
+    let seen = |material| {
+        let (b, _) = place(sphere(1.0, 32), material);
+        let scene = b.finish(Ground::none(), sky(1.0));
+        look(&scene, v3(0.0, -3.0, 0.0), V3::ZERO, 256)
+    };
+    assert_eq!(seen(metal(1.0)), seen(metal(0.0)));
+
+    let shade = |material| {
+        let pane = quad(V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0));
+        let (b, _) = place(pane, material);
+        let scene = b.finish(Ground::none(), sky(1.0));
+        scene.transmittance(v3(0.0, -2.0, 0.0), v3(0.0, 1.0, 0.0), f32::MAX)
+    };
+    assert_eq!(shade(metal(1.0)), V3::ZERO);
+    let half = Material {
+        metallic: 0.5,
+        thin_walled: true,
+        ..glass()
+    };
+    assert_near(shade(half), V3::splat(0.5 * (1.0 - 0.08 / 1.04)), 1e-4);
+}
+
+#[test]
 fn an_unlit_surface_shows_its_colour() {
     let base = v3(0.2, 0.7, 0.4);
     let (b, _) = place(
@@ -693,6 +724,8 @@ fn glass_scene() -> Scene {
             base: v3(1.0, 0.75, 0.35),
             roughness: 0.2,
             metallic: 1.0,
+            // Metal stays opaque whatever this says.
+            transmission: 1.0,
             ..Material::default()
         }],
     );
