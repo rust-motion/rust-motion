@@ -6,14 +6,14 @@ use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
 use rust_motion_rasterizer::security::MediaRootError;
 use rust_motion_raytrace::scene_document::{artwork, from_timeline_camera, to_timeline_camera};
 use rust_motion_raytrace::{
-    compile_timeline_frame, develop, render, Artwork, CameraMotion, CameraMove, Settings, Shot,
-    Timeline,
+    compile_timeline_frame, Artwork, CameraMotion, CameraMove, Settings, Shot, Timeline, Tracer,
 };
 use std::io::{Cursor, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Samples per pixel when the call does not say.
 pub const DEFAULT_SPP: u32 = 64;
+pub use rust_motion_raytrace::TraceBackend as Backend;
 const MAX_SPP: u32 = 4096;
 /// Bounces of light.
 const DEPTH: u32 = 6;
@@ -24,104 +24,6 @@ const MAX_VIDEO_FPS: f64 = 60.0;
 const MAX_FRAMES: u32 = 1800;
 /// H.264 quality of an exported video.
 const CRF: u32 = 18;
-
-/// Where the path tracer runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Backend {
-    #[default]
-    Cpu,
-    GpuBvh,
-    MetalRt,
-}
-
-impl Backend {
-    /// The backend an argument names.
-    ///
-    /// # Errors
-    ///
-    /// The name is not a backend.
-    pub fn parse(name: &str) -> Result<Self, String> {
-        match name {
-            "cpu" => Ok(Self::Cpu),
-            "gpu-bvh" => Ok(Self::GpuBvh),
-            "metal-rt" => Ok(Self::MetalRt),
-            other => Err(format!(
-                "invalid 'backend': '{other}' is not cpu, gpu-bvh or metal-rt"
-            )),
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Cpu => "cpu",
-            Self::GpuBvh => "gpu-bvh",
-            Self::MetalRt => "metal-rt",
-        }
-    }
-}
-
-/// A backend that is ready to render, kept for every frame of a video.
-enum Tracer {
-    Cpu,
-    #[cfg(feature = "gpu")]
-    GpuBvh(Box<rust_motion_raytrace::gpu::GpuBvhSession>),
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    MetalRt(Box<rust_motion_raytrace::gpu::MetalRtSession>),
-}
-
-impl Tracer {
-    fn new(backend: Backend) -> Result<Self, String> {
-        match backend {
-            Backend::Cpu => Ok(Self::Cpu),
-            #[cfg(feature = "gpu")]
-            Backend::GpuBvh => {
-                use rust_motion_raytrace::gpu::{AccelBackend, GpuBvhSession};
-                GpuBvhSession::new(AccelBackend::GpuBvh)
-                    .map(|session| Self::GpuBvh(Box::new(session)))
-                    .map_err(|error| format!("[gpu] {error}"))
-            }
-            #[cfg(all(target_os = "macos", feature = "metal"))]
-            Backend::MetalRt => rust_motion_raytrace::gpu::MetalRtSession::new()
-                .map(|session| Self::MetalRt(Box::new(session)))
-                .map_err(|error| format!("[gpu] {error}")),
-            #[cfg(not(feature = "gpu"))]
-            Backend::GpuBvh => Err("invalid 'backend': gpu-bvh needs a server built with \
-                 --features gpu"
-                .to_string()),
-            #[cfg(not(all(target_os = "macos", feature = "metal")))]
-            Backend::MetalRt => Err(
-                "invalid 'backend': metal-rt needs macOS and a server built \
-                 with --features metal"
-                    .to_string(),
-            ),
-        }
-    }
-
-    /// The developed 8-bit RGB picture.
-    fn render(&mut self, art: &Artwork, settings: &Settings) -> Result<Vec<u8>, String> {
-        match self {
-            Self::Cpu => {
-                let (linear, _) = render(&art.scene, &art.camera, settings);
-                Ok(develop(
-                    &linear,
-                    settings.width,
-                    settings.height,
-                    &art.grade,
-                ))
-            }
-            #[cfg(feature = "gpu")]
-            Self::GpuBvh(session) => session
-                .try_render_scene(&art.scene, &art.camera, settings, &art.grade, false)
-                .map(|picture| picture.rgb)
-                .map_err(|error| format!("[gpu] {error}")),
-            #[cfg(all(target_os = "macos", feature = "metal"))]
-            Self::MetalRt(session) => session
-                .try_render_scene_cached(&art.scene, &art.camera, settings, &art.grade, false)
-                .map(|picture| picture.rgb)
-                .map_err(|error| format!("[gpu] {error}")),
-        }
-    }
-}
 
 /// A path-traced picture.
 #[derive(Debug, Clone)]
@@ -142,6 +44,8 @@ pub struct ExportOptions {
     pub fps: f64,
     /// How far the camera circles the scene over a video, in degrees.
     pub orbit_deg: f32,
+    /// Whether to filter the noise out; `None` filters on the GPU backends.
+    pub denoise: Option<bool>,
 }
 
 impl Default for ExportOptions {
@@ -153,6 +57,7 @@ impl Default for ExportOptions {
             duration: 4.0,
             fps: 30.0,
             orbit_deg: 360.0,
+            denoise: None,
         }
     }
 }
@@ -206,6 +111,11 @@ fn settings(art: &Artwork, spp: u32, max_side: u32, even: bool) -> Result<Settin
     })
 }
 
+/// Whether to denoise: as asked, or else wherever the backend has a filter.
+fn denoise(asked: Option<bool>, backend: Backend) -> bool {
+    asked.unwrap_or(backend != Backend::Cpu)
+}
+
 fn png(rgb: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let picture = image::RgbImage::from_raw(width, height, rgb)
         .ok_or("the picture has the wrong size for its pixels")?;
@@ -235,10 +145,11 @@ impl McpSession {
         backend: Backend,
         spp: u32,
         max_side: u32,
+        asked: Option<bool>,
     ) -> Result<Traced, String> {
         let art = self.path_artwork()?;
         let settings = settings(&art, spp, max_side, false)?;
-        let rgb = Tracer::new(backend)?.render(&art, &settings)?;
+        let rgb = Tracer::new(backend)?.render(&art, &settings, denoise(asked, backend))?;
         let (width, height) = (settings.width as u32, settings.height as u32);
         Ok(Traced {
             width,
@@ -305,7 +216,8 @@ impl McpSession {
         let (width, height) = (settings.width as u32, settings.height as u32);
         let frames = match kind {
             Kind::Png => {
-                let rgb = Tracer::new(options.backend)?.render(&art, &settings)?;
+                let filter = denoise(options.denoise, options.backend);
+                let rgb = Tracer::new(options.backend)?.render(&art, &settings, filter)?;
                 let bytes = png(rgb, width, height)?;
                 std::fs::OpenOptions::new()
                     .write(true)
@@ -338,6 +250,7 @@ fn write_turntable(
         duration,
         fps,
         orbit_deg,
+        denoise: asked,
         ..
     } = options;
     if !(duration > 0.0 && duration <= MAX_SECONDS) {
@@ -395,7 +308,7 @@ fn write_turntable(
         let evaluated =
             compile_timeline_frame(&timeline, frame, start, &[]).map_err(|error| failed(&error))?;
         art.camera = from_timeline_camera(evaluated.camera.into());
-        let rgb = tracer.render(art, settings)?;
+        let rgb = tracer.render(art, settings, denoise(asked, backend))?;
         writer
             .write_rgb_frame(frame, &rgb)
             .map_err(|error| failed(&error))?;

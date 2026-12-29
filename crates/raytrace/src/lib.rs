@@ -39,6 +39,7 @@ pub mod scene;
 #[cfg(feature = "scene-document")]
 pub mod scene_document;
 pub mod timeline;
+pub mod tracer;
 pub mod volume;
 
 mod bvh;
@@ -82,6 +83,7 @@ pub use rig::{
 };
 pub use scene::{Environment, Ground, Hit, Material, MeshData, Scene, SceneBuilder, Softbox};
 pub use timeline::{Action, ActionVerb, CameraMotion, CameraMove, FrameState, Shot, Timeline};
+pub use tracer::{TraceBackend, Tracer};
 
 /// A rendered RGB8 frame and the sample settings that produced it.
 #[derive(Debug, Clone)]

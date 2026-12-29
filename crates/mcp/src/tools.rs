@@ -227,7 +227,8 @@ pub fn get_tools() -> Vec<ToolDef> {
                     "max_side": { "type": "integer", "default": 1280, "minimum": 64, "maximum": 4096, "description": "Longest side of the picture in pixels. The viewport's shape is kept, and a smaller viewport is not enlarged." },
                     "renderer": { "type": "string", "enum": ["preview", "path"], "default": "preview" },
                     "backend": { "type": "string", "enum": ["cpu", "gpu-bvh", "metal-rt"], "default": "cpu", "description": "Where the path tracer runs (renderer path only). The GPU backends need a server built with --features gpu or metal." },
-                    "spp": { "type": "integer", "default": 64, "minimum": 1, "maximum": 4096, "description": "Samples per pixel (renderer path only): more is less noisy and slower." }
+                    "spp": { "type": "integer", "default": 64, "minimum": 1, "maximum": 4096, "description": "Samples per pixel (renderer path only): more is less noisy and slower." },
+                    "denoise": { "type": "boolean", "description": "Filter the noise out (renderer path only). Default true on gpu-bvh and metal-rt; the CPU has no filter." }
                 }
             }),
         },
@@ -240,6 +241,7 @@ pub fn get_tools() -> Vec<ToolDef> {
                     "output_path": { "type": "string", "description": "New .png or .mp4 file, relative to the media root; its folder must exist" },
                     "backend": { "type": "string", "enum": ["cpu", "gpu-bvh", "metal-rt"], "default": "cpu" },
                     "spp": { "type": "integer", "default": 64, "minimum": 1, "maximum": 4096 },
+                    "denoise": { "type": "boolean", "description": "Default true on gpu-bvh and metal-rt; the CPU has no filter." },
                     "max_side": { "type": "integer", "default": 1280, "minimum": 64, "maximum": 4096, "description": "Longest side in pixels; a smaller viewport is not enlarged, and a video has even sides" },
                     "duration": { "type": "number", "default": 4, "description": "Video length in seconds, up to 60" },
                     "fps": { "type": "number", "default": 30, "minimum": 1, "maximum": 60 },
@@ -425,10 +427,13 @@ fn run_tool(sess: &mut McpSession, name: &str, args: &Args) -> Result<Value, Str
             let max_side = args.opt_u32("max_side")?.unwrap_or(1280);
             let backend = args.opt_str("backend")?;
             let spp = args.opt_u32("spp")?;
+            let denoise = args.opt_bool("denoise")?;
             match args.opt_str("renderer")?.unwrap_or("preview") {
                 "preview" => {
-                    if backend.is_some() || spp.is_some() {
-                        return Err("'backend' and 'spp' need renderer 'path'".to_string());
+                    if backend.is_some() || spp.is_some() || denoise.is_some() {
+                        return Err(
+                            "'backend', 'spp' and 'denoise' need renderer 'path'".to_string()
+                        );
                     }
                     let picture = sess.scene3d_render(max_side)?;
                     Ok(json!({
@@ -440,8 +445,8 @@ fn run_tool(sess: &mut McpSession, name: &str, args: &Args) -> Result<Value, Str
                 }
                 "path" => {
                     let backend = backend.map(Backend::parse).transpose()?.unwrap_or_default();
-                    let picture =
-                        sess.scene3d_trace(backend, spp.unwrap_or(DEFAULT_SPP), max_side)?;
+                    let spp = spp.unwrap_or(DEFAULT_SPP);
+                    let picture = sess.scene3d_trace(backend, spp, max_side, denoise)?;
                     Ok(json!({
                         "status": "ok",
                         "width": picture.width,
@@ -466,6 +471,7 @@ fn run_tool(sess: &mut McpSession, name: &str, args: &Args) -> Result<Value, Str
             options.duration = args.opt_f64("duration")?.unwrap_or(options.duration);
             options.fps = args.opt_f64("fps")?.unwrap_or(options.fps);
             options.orbit_deg = args.opt_f32("orbit_deg")?.unwrap_or(options.orbit_deg);
+            options.denoise = args.opt_bool("denoise")?;
             let written = sess.scene3d_export(output_path, options)?;
             Ok(json!({
                 "status": "ok",

@@ -534,7 +534,11 @@ fn render_with_the_path_renderer_returns_a_path_traced_image() {
 fn path_options_need_the_path_renderer() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = ball_server(dir.path());
-    for arguments in [json!({ "spp": 8 }), json!({ "backend": "cpu" })] {
+    for arguments in [
+        json!({ "spp": 8 }),
+        json!({ "backend": "cpu" }),
+        json!({ "denoise": false }),
+    ] {
         let text = error(&mut server, "scene3d_render", arguments);
         assert!(text.contains("renderer"), "{text}");
     }
@@ -607,4 +611,23 @@ fn export_never_overwrites_or_leaves_the_media_root() {
     }
     assert_eq!(std::fs::read(root.join("kept.png")).unwrap(), b"mine");
     assert!(!dir.path().join("outside.png").exists());
+}
+
+#[test]
+fn the_cpu_path_tracer_does_not_denoise() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = ball_server(dir.path());
+    let text = error(
+        &mut server,
+        "scene3d_render",
+        json!({ "renderer": "path", "spp": 4, "denoise": true }),
+    );
+    assert!(text.contains("denoise"), "{text}");
+    let text = error(
+        &mut server,
+        "scene3d_export",
+        json!({ "output_path": "a.png", "spp": 4, "denoise": true }),
+    );
+    assert!(text.contains("denoise"), "{text}");
+    assert!(!dir.path().join("a.png").exists());
 }

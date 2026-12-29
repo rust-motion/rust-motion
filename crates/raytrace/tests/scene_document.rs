@@ -8,8 +8,8 @@ use rust_motion_rasterizer::scene3d::document::{
 use rust_motion_rasterizer::scene3d::{Material3D, Scene3DLight, Vector3};
 use rust_motion_raytrace::scene_document::{artwork, from_timeline_camera, to_timeline_camera};
 use rust_motion_raytrace::{
-    compile_timeline_frame, render, v3, Camera, CameraMotion, CameraMove, Falloff, Light, Settings,
-    Shot, Timeline, V3,
+    compile_timeline_frame, develop, render, v3, Camera, CameraMotion, CameraMove, Falloff, Light,
+    Settings, Shot, Tier, Timeline, TraceBackend, Tracer, V3,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -335,4 +335,82 @@ fn an_orbit_turns_about_the_world_up_axis() {
     assert!((a.z - b.z).abs() < 1.0e-3, "{a:?} {b:?}");
     assert!((a.len() - b.len()).abs() < 1.0e-3, "{a:?} {b:?}");
     assert!((a.x * b.x + a.y * b.y).abs() < 1.0e-3, "{a:?} {b:?}");
+}
+
+#[test]
+fn the_cpu_tracer_renders_and_develops() {
+    let art = artwork(&resolved(json!({
+        "viewport": { "width": 32, "height": 24 },
+        "nodes": [ { "id": "ball", "shape": { "type": "sphere", "radius": 0.5 } } ]
+    })))
+    .unwrap();
+    let settings = Tier::Sketch.settings(32, 24, art.seed);
+    let (linear, _) = render(&art.scene, &art.camera, &settings);
+    let expected = develop(&linear, 32, 24, &art.grade);
+
+    let mut tracer = Tracer::new(TraceBackend::Cpu).unwrap();
+
+    assert_eq!(tracer.backend(), TraceBackend::Cpu);
+    assert_eq!(tracer.render(&art, &settings, false).unwrap(), expected);
+}
+
+#[test]
+fn the_best_tracer_of_this_build_renders() {
+    let art = artwork(&resolved(json!({
+        "viewport": { "width": 32, "height": 24 },
+        "nodes": [ { "id": "ball", "shape": { "type": "sphere", "radius": 0.5 } } ]
+    })))
+    .unwrap();
+    let settings = Tier::Sketch.settings(32, 24, art.seed);
+
+    let mut tracer = Tracer::best();
+
+    let denoise = tracer.backend() != TraceBackend::Cpu;
+    assert_eq!(
+        tracer.render(&art, &settings, denoise).unwrap().len(),
+        32 * 24 * 3
+    );
+}
+
+#[test]
+fn backends_are_named() {
+    for backend in [
+        TraceBackend::Cpu,
+        TraceBackend::GpuBvh,
+        TraceBackend::MetalRt,
+    ] {
+        assert_eq!(TraceBackend::parse(backend.name()), Ok(backend));
+    }
+    assert!(TraceBackend::parse("raytrace")
+        .unwrap_err()
+        .contains("backend"));
+}
+
+#[test]
+fn only_a_gpu_tracer_denoises() {
+    // A small bright light next to a mirror leaves speckles that a denoiser takes out.
+    let art = artwork(&resolved(json!({
+        "viewport": { "width": 96, "height": 64 },
+        "lights": [ { "type": "point", "position": [0.6, 0.6, 0.4], "intensity": 1.5 } ],
+        "nodes": [
+            { "id": "table", "shape": { "type": "box", "size": [2.0, 0.1, 1.5] } },
+            { "id": "ball", "shape": { "type": "sphere", "radius": 0.3 },
+              "material": { "metallic": 1.0, "roughness": 0.15 }, "place": { "on": "table" } }
+        ]
+    })))
+    .unwrap();
+    let mut settings = Tier::Final.settings(96, 64, art.seed);
+    settings.spp = 4;
+
+    let refused = Tracer::new(TraceBackend::Cpu)
+        .unwrap()
+        .render(&art, &settings, true)
+        .unwrap_err();
+    assert!(refused.contains("denoise"), "{refused}");
+
+    let mut tracer = Tracer::best();
+    if tracer.backend() != TraceBackend::Cpu {
+        let raw = tracer.render(&art, &settings, false).unwrap();
+        assert_ne!(tracer.render(&art, &settings, true).unwrap(), raw);
+    }
 }
