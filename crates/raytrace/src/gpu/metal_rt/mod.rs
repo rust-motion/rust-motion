@@ -171,7 +171,7 @@ fn pack_instances(
         rt_instances.push(RtInstance {
             c0: [inv.c0.x, inv.c0.y, inv.c0.z, has_uv(0)],
             c1: [inv.c1.x, inv.c1.y, inv.c1.z, has_uv(1)],
-            c2: [inv.c2.x, inv.c2.y, inv.c2.z, 0.0],
+            c2: [inv.c2.x, inv.c2.y, inv.c2.z, f32::from_bits(inst.solid)],
             offsets: [idx_off, vtx_off, tm_off, mat_off],
         });
         mat_off += inst.materials.len() as u32;

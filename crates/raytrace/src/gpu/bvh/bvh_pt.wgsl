@@ -42,7 +42,7 @@ struct Instance {
     c1: vec4<f32>,
     c2: vec4<f32>,
     t: vec4<f32>,
-    // node_offset, tri_offset, mat_offset, 0
+    // node_offset, tri_offset, mat_offset, the glass solid it is a part of
     offsets: vec4<u32>,
 }
 
@@ -321,17 +321,18 @@ struct Hit {
     unlit: bool,
     front_face: bool,
     covered: f32, // how much of the surface is there: the alpha of a blended one
-    instance: u32, // the instance that was hit, or all ones for the ground
+    solid: u32, // the glass solid that was hit, or all ones for the ground
     dispersion: f32,
 }
 
 //#if GLASS
 // The glass solids that the ray is inside of, in the order it entered them. The one entered last
-// is what the ray travels through. Every loop has a constant bound, which FXC can unroll.
+// is what the ray travels through. Every write to it names its slot with a constant: FXC, the
+// compiler of DirectX 12, gives up on the loops around a write to a slot that varies.
 struct Media {
     absorption: array<vec4<f32>, 4>,
     ior: array<vec4<f32>, 4>, // of red, green and blue
-    instance: array<u32, 4>,
+    solid: array<u32, 4>,
     len: u32,
 }
 
@@ -354,11 +355,11 @@ fn media_sigma() -> vec3<f32> {
     return media.absorption[media.len - 1u].xyz;
 }
 
-// Where `instance` was entered last, or 4.
-fn media_find(instance: u32) -> u32 {
+// Where `solid` was entered last, or 4.
+fn media_find(solid: u32) -> u32 {
     var at = 4u;
     for (var i = 0u; i < 4u; i++) {
-        if (i < media.len && media.instance[i] == instance) { at = i; }
+        if (i < media.len && media.solid[i] == solid) { at = i; }
     }
     return at;
 }
@@ -376,7 +377,7 @@ fn media_absorption(h: Hit) -> vec3<f32> {
 fn media_eta(h: Hit) -> vec3<f32> {
     let own = indices(h);
     if (h.thin_walled || h.front_face) { return media_ior() / own; }
-    let at = media_find(h.instance);
+    let at = media_find(h.solid);
     if (at == 4u) { return own / media_ior(); }
     // The far side is what is left once this solid is gone.
     var outside = media_ior();
@@ -391,20 +392,50 @@ fn media_eta(h: Hit) -> vec3<f32> {
 fn media_cross(h: Hit) {
     if (h.thin_walled) { return; }
     if (!h.front_face) {
-        let at = media_find(h.instance);
+        // Close the gap that the solid being left leaves in the list.
+        let at = media_find(h.solid);
         if (at == 4u) { return; }
-        for (var i = 0u; i < 3u; i++) {
-            if (i >= at) {
-                media.absorption[i] = media.absorption[i + 1u];
-                media.ior[i] = media.ior[i + 1u];
-                media.instance[i] = media.instance[i + 1u];
-            }
+        if (at == 0u) {
+            media.absorption[0] = media.absorption[1];
+            media.ior[0] = media.ior[1];
+            media.solid[0] = media.solid[1];
+        }
+        if (at <= 1u) {
+            media.absorption[1] = media.absorption[2];
+            media.ior[1] = media.ior[2];
+            media.solid[1] = media.solid[2];
+        }
+        if (at <= 2u) {
+            media.absorption[2] = media.absorption[3];
+            media.ior[2] = media.ior[3];
+            media.solid[2] = media.solid[3];
         }
         media.len -= 1u;
     } else if (media.len < 4u) {
-        media.absorption[media.len] = vec4<f32>(h.absorption, 0.0);
-        media.ior[media.len] = vec4<f32>(indices(h), 0.0);
-        media.instance[media.len] = h.instance;
+        let absorption = vec4<f32>(h.absorption, 0.0);
+        let ior = vec4<f32>(indices(h), 0.0);
+        switch media.len {
+            case 0u: {
+                media.absorption[0] = absorption;
+                media.ior[0] = ior;
+                media.solid[0] = h.solid;
+            }
+            case 1u: {
+                media.absorption[1] = absorption;
+                media.ior[1] = ior;
+                media.solid[1] = h.solid;
+            }
+            case 2u: {
+                media.absorption[2] = absorption;
+                media.ior[2] = ior;
+                media.solid[2] = h.solid;
+            }
+            default: {
+                media.absorption[3] = absorption;
+                media.ior[3] = ior;
+                media.solid[3] = h.solid;
+            }
+        }
         media.len += 1u;
     }
 }
@@ -723,7 +754,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         return Hit(best_t, hp, ng, ns, base, emission, rough, f0, m.props.y, m.props.z, m.props.w, true,
             metal, m.extra.y * (1.0 - clamp(metal, 0.0, 1.0)), m.extra.z, m.absorb_cutoff.xyz,
             (bits & 1u) != 0u, (bits & 2u) != 0u, front_face,
-            coverage(inst.offsets.z, tri, best_u, best_v), best_inst, m.tex_params.w);
+            coverage(inst.offsets.z, tri, best_u, best_v), inst.offsets.w, m.tex_params.w);
     }
 
     if (best_t < 1.0e29) {
@@ -1255,6 +1286,19 @@ fn shadow_walk(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
 //#if GLASS
         through *= exp(-media_absorption(h) * h.t);
 //#endif
+        let step = h.ng * (1.0e-4 + h.t * 2.0e-6);
+        var covered = h.covered;
+//#if GLASS
+        // Glass that is partly there is there or not by chance, as it is for a path.
+        if (h.transmission > 0.0 && covered < 1.0) {
+            if (ray_random(origin, rd, h.solid, 0xffffffffu) >= covered) {
+                origin = h.p - step;
+                left -= h.t;
+                continue;
+            }
+            covered = 1.0;
+        }
+//#endif
         // What gets past the part of the surface that is there.
         var past = vec3<f32>(0.0);
         if (h.transmission > 0.0) {
@@ -1274,14 +1318,14 @@ fn shadow_walk(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
             if (!h.thin_walled) { solid = true; }
             media_cross(h);
 //#endif
-        } else if (h.covered >= 1.0) {
+        } else if (covered >= 1.0) {
             return ShadowRay(vec3<f32>(0.0), true, false, false);
         }
-        through *= vec3<f32>(1.0 - h.covered) + past * h.covered;
+        through *= vec3<f32>(1.0 - covered) + past * covered;
         if (max(max(through.x, through.y), through.z) <= 1.0e-4) {
             return ShadowRay(vec3<f32>(0.0), true, false, false);
         }
-        origin = h.p - h.ng * (1.0e-4 + h.t * 2.0e-6);
+        origin = h.p - step;
         left -= h.t;
     }
     return ShadowRay(vec3<f32>(0.0), true, false, false);
@@ -1469,9 +1513,14 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
     // samples the lights past a solid.
     var behind_solid = false;
     let caustics = p.env_map.z > 0.5;
-    // What the indices of the media have scaled the throughput by: radiance over the index
-    // squared is what a ray keeps.
+    // What the indices have scaled the throughput by: radiance over the index squared is what a
+    // ray keeps, so the scale is the square of the index that the path started in over the one
+    // that it is in now, as `render.rs` works it out.
     var squeeze = 1.0;
+    // The index that the camera is in, which a path learns by leaving a solid that it never
+    // entered, and whether it has entered one.
+    var started_in = 1.0;
+    var entered = false;
     // The one colour a dispersed path follows, or -1 for all three.
     var colour = -1;
 //#if GLASS
@@ -1508,6 +1557,10 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         }
 //#endif
         if (!h.hit) {
+            // The sky is in the air, whatever the ray still counts itself inside of.
+            let air = started_in * started_in / squeeze;
+            through *= air;
+            glossy *= air;
             // A camera ray that hits nothing shows the colour behind the scene.
             if (bounce + glass_events == 0u && p.backdrop.w > 0.5) {
                 out_c += p.backdrop.xyz;
@@ -1707,15 +1760,22 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 behind_glass = true;
                 if (!h.thin_walled) { behind_solid = true; }
                 if (!h.thin_walled) {
-                    media_cross(h);
                     // A path that was white is squeezed as much as the colour it goes on with.
                     colour = next.colour;
                     var at = 1;
                     if (colour >= 0) { at = colour; }
-                    let square = eta[at] * eta[at];
-                    through *= square;
-                    glossy *= square;
-                    squeeze *= square;
+                    if (!h.front_face && !entered && media_find(h.solid) == 4u) {
+                        let own = indices(h);
+                        started_in = own[at];
+                    }
+                    entered = entered || h.front_face;
+                    media_cross(h);
+                    let now = media_ior();
+                    let ratio = started_in / now[at];
+                    let scale = ratio * ratio;
+                    through *= scale / squeeze;
+                    glossy *= scale / squeeze;
+                    squeeze = scale;
                 }
             }
             specular = true;

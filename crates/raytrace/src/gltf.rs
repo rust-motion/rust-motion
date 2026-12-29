@@ -2173,6 +2173,7 @@ impl GltfAsset {
                 GltfError::InvalidReference(format!("node {ni} references missing mesh {mi}"))
             })?;
             let world = posed.globals[ni];
+            let first_part = builder.next_instance();
 
             for (pi, prim) in mesh.primitives.iter().enumerate() {
                 let mat = prim
@@ -2261,6 +2262,8 @@ impl GltfAsset {
                     );
                 }
             }
+            // A closed glass solid may be split between the primitives of its mesh.
+            builder.join_solid(first_part);
         }
 
         // The floor is where the clip starts, so that an animation moves over it instead of

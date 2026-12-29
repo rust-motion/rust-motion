@@ -10,7 +10,8 @@
 use base64::Engine as _;
 use image::ImageEncoder as _;
 use rust_motion_raytrace::{
-    apply_skinning, load_gltf_json, render, v3, AlphaMode, Falloff, Light, Settings, SkinVertex, V3,
+    apply_skinning, load_gltf_json, render, v3, AlphaMode, Camera, Environment, Falloff, Ground,
+    Light, Settings, SkinVertex, V3,
 };
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::{
@@ -1828,4 +1829,109 @@ fn the_dispersion_extension_reaches_solid_glass() {
     assert_eq!(solid.dispersion, 0.4);
     // A pane has no inside to disperse in.
     assert_eq!(glass("").dispersion, 0.0);
+}
+
+/// A closed cube of glass written as two primitives of three faces each, as a split mesh or one
+/// with two materials is.
+fn split_glass_cube() -> String {
+    type Axis = [f32; 3];
+    let (x, y, z) = ([0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]);
+    let neg = |a: Axis| a.map(|v| -v);
+    let faces: [(Axis, Axis, Axis); 6] = [
+        (x, y, z),
+        (neg(x), z, y),
+        (y, z, x),
+        (neg(y), x, z),
+        (z, x, y),
+        (neg(z), y, x),
+    ];
+    let mut bin = Vec::new();
+    for (c, u, v) in faces {
+        for (su, sv) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            for k in 0..3 {
+                bin.extend_from_slice(&(c[k] + su * u[k] + sv * v[k]).to_le_bytes());
+            }
+        }
+    }
+    // Two index lists: the first three faces, then the other three.
+    for half in [0u16, 3] {
+        for face in half..half + 3 {
+            for i in [0u16, 1, 2, 0, 2, 3] {
+                bin.extend_from_slice(&(face * 4 + i).to_le_bytes());
+            }
+        }
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": [{{"mesh": 0}}],
+          "materials": [{{
+            "pbrMetallicRoughness": {{"metallicFactor": 0.0, "roughnessFactor": 0.0}},
+            "extensions": {{
+              "KHR_materials_transmission": {{"transmissionFactor": 1.0}},
+              "KHR_materials_volume": {{"thicknessFactor": 1.0}}
+            }}
+          }}],
+          "meshes": [{{"primitives": [
+            {{"attributes": {{"POSITION": 0}}, "indices": 1, "material": 0}},
+            {{"attributes": {{"POSITION": 0}}, "indices": 2, "material": 0}}
+          ]}}],
+          "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{b64}"}}],
+          "bufferViews": [
+            {{"buffer": 0, "byteOffset": 0, "byteLength": 288}},
+            {{"buffer": 0, "byteOffset": 288, "byteLength": 36}},
+            {{"buffer": 0, "byteOffset": 324, "byteLength": 36}}
+          ],
+          "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 24, "type": "VEC3"}},
+            {{"bufferView": 1, "componentType": 5123, "count": 18, "type": "SCALAR"}},
+            {{"bufferView": 2, "componentType": 5123, "count": 18, "type": "SCALAR"}}
+          ]
+        }}"#,
+        bin.len()
+    )
+}
+
+#[test]
+fn a_closed_solid_split_between_primitives_is_one_solid() {
+    let asset = load_gltf_json(&split_glass_cube()).expect("loads");
+    let mut scene = asset.build_scene(None, 0.0).expect("scene builds");
+    scene.env = Environment::new(V3::splat(1.0), V3::splat(1.0), Vec::new());
+    scene.ground = Ground::none();
+    let settings = Settings {
+        width: 4,
+        height: 4,
+        spp: 1024,
+        noise: 0.0,
+        depth: 6,
+        seed: 1,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+        caustics: false,
+    };
+    // From above, so that the ray enters through one primitive and leaves through the other.
+    let camera = Camera {
+        eye: v3(0.1, 0.05, 4.0),
+        target: v3(0.1, 0.05, 0.0),
+        up: v3(0.0, 1.0, 0.0),
+        fov: 2.0,
+        aperture: 0.0,
+        focus: 4.0,
+    };
+    let (pixels, _) = render(&scene, &camera, &settings);
+    let count = pixels.len() as f32;
+    let got = pixels.into_iter().fold(V3::ZERO, |a, b| a + b) * (1.0 / count);
+    // Clear glass under an even sky cannot be told from the sky.
+    for channel in [got.x, got.y, got.z] {
+        assert!(approx(channel, 1.0, 0.02), "got {got:?}");
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_a_split_glass_solid() {
+    assert_gpu_matches_cpu(&split_glass_cube(), 0.02);
 }

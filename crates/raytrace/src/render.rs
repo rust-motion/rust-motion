@@ -498,10 +498,16 @@ fn trace(
     let (mut lit_vertex, mut behind_glass) = (false, false);
     // Whether any of that glass was solid, so that it bent the ray.
     let mut behind_solid = false;
-    // The glass solids the ray is inside of, and what their indices have scaled the
-    // throughput by: radiance over the index squared is what a ray keeps.
+    // The glass solids the ray is inside of, and what the indices have scaled the throughput
+    // by: radiance over the index squared is what a ray keeps, so the scale is the square of
+    // the index that the path started in over the one that it is in now. It is worked out
+    // from the media rather than built up crossing by crossing, so that a surface that the ray
+    // misses, such as a face that two solids share, cannot brighten or darken the sky.
     let mut media = Media::default();
     let mut squeeze = 1.0f32;
+    // The index that the camera is in, which a path learns by leaving a solid that it never
+    // entered, and whether it has entered one.
+    let (mut started_in, mut entered) = (1.0f32, false);
     let mut colour = Colour::White;
     // Light samples at the last bounce share their weight with a bounced ray, so a path goes
     // one segment further to find what they sampled, and nothing else.
@@ -539,6 +545,10 @@ fn trace(
         let hit: Hit = match found {
             Some(h) => h,
             None => {
+                // The sky is in the air, whatever the ray still counts itself inside of.
+                let air = started_in * started_in / squeeze;
+                through *= air;
+                glossy *= air;
                 // A camera ray that hits nothing shows the colour behind the scene.
                 if bounce + glass_events == 0 {
                     if let Some(backdrop) = scene.env.backdrop {
@@ -665,16 +675,21 @@ fn trace(
             through *= next.weight;
             glossy *= next.weight;
             if !next.reflected && !m.thin_walled {
-                media.cross(&hit);
                 // A path that was white is squeezed as much as the colour it goes on with.
                 let at = match colour {
                     Colour::Only(at) => at,
                     Colour::White => 1,
                 };
-                let square = channel(eta, at) * channel(eta, at);
-                through *= square;
-                glossy *= square;
-                squeeze *= square;
+                if !hit.front_face && !entered && !media.holds(hit.solid) {
+                    started_in = channel(dielectric::indices(&m), at);
+                }
+                entered |= hit.front_face;
+                media.cross(&hit);
+                let ratio = started_in / channel(media.ior(), at);
+                let scale = ratio * ratio;
+                through *= scale / squeeze;
+                glossy *= scale / squeeze;
+                squeeze = scale;
             }
             behind_glass |= !next.reflected;
             behind_solid |= !next.reflected && !m.thin_walled;

@@ -24,7 +24,7 @@ constant float TAU = 6.28318531f;
 struct RtInstance {
     float4 c0;       // to_object.c0.xyz, has_uv
     float4 c1;       // to_object.c1.xyz, has_uv for the second set
-    float4 c2;       // to_object.c2.xyz, 0
+    float4 c2;       // to_object.c2.xyz, the bits of the glass solid it is a part of
     uint4  offsets;  // idx_offset, vtx_offset, tri_mat_offset, mat_offset
 };
 
@@ -410,12 +410,12 @@ struct Hit {
     bool   unlit;
     bool   front_face;
     float  covered; // how much of the surface is there: the alpha of a blended one
-    uint   instance; // the instance that was hit, or all ones for the ground
+    uint   solid; // the glass solid that was hit, or all ones for the ground
     float  dispersion;
 };
 
 // The index of refraction of a hit's material for red, green and blue.
-static inline float3 indices(thread const Hit& h) {
+static inline float3 colour_iors(thread const Hit& h) {
     float spread = h.thin_walled ? 0.0f : max(h.ior - 1.0f, 0.0f) * 0.025f * max(h.dispersion, 0.0f);
     return max(float3(h.ior - spread, h.ior, h.ior + spread), float3(1.0f));
 }
@@ -425,7 +425,7 @@ static inline float3 indices(thread const Hit& h) {
 struct Media {
     float4 absorbs[4];
     float4 iors[4]; // of red, green and blue
-    uint   instance[4];
+    uint   solid[4];
     uint   len;
 
     float3 ior() const { return len == 0u ? float3(1.0f) : iors[len - 1u].xyz; }
@@ -435,7 +435,7 @@ struct Media {
     uint find(uint id) const {
         uint at = 4u;
         for (uint i = 0u; i < 4u; i++) {
-            if (i < len && instance[i] == id) at = i;
+            if (i < len && solid[i] == id) at = i;
         }
         return at;
     }
@@ -451,9 +451,9 @@ struct Media {
     // The index on the side of a hit that the ray arrives from over the index on the far side,
     // for red, green and blue.
     float3 eta(thread const Hit& h) const {
-        float3 own = indices(h);
+        float3 own = colour_iors(h);
         if (h.thin_walled || h.front_face) return ior() / own;
-        uint at = find(h.instance);
+        uint at = find(h.solid);
         if (at == 4u) return own / ior();
         // The far side is what is left once this solid is gone.
         float3 outside = ior();
@@ -465,18 +465,18 @@ struct Media {
     void cross_at(thread const Hit& h) {
         if (h.thin_walled) return;
         if (!h.front_face) {
-            uint at = find(h.instance);
+            uint at = find(h.solid);
             if (at == 4u) return;
             for (uint i = at; i < 3u; i++) {
                 absorbs[i] = absorbs[i + 1u];
                 iors[i] = iors[i + 1u];
-                instance[i] = instance[i + 1u];
+                solid[i] = solid[i + 1u];
             }
             len -= 1u;
         } else if (len < 4u) {
             absorbs[len] = float4(h.absorption, 0.0f);
-            iors[len] = float4(indices(h), 0.0f);
-            instance[len] = h.instance;
+            iors[len] = float4(colour_iors(h), 0.0f);
+            solid[len] = h.solid;
             len += 1u;
         }
     }
@@ -708,7 +708,7 @@ struct Tracer {
         hit.unlit = false;
         hit.front_face = true;
         hit.covered = 1.0f;
-        hit.instance = 0xffffffffu;
+        hit.solid = 0xffffffffu;
         hit.dispersion = 0.0f;
 
         if (p.cfg.w > 0u) {
@@ -838,7 +838,7 @@ struct Tracer {
         hit.thin_walled = (bits & 1u) != 0u;
         hit.unlit = (bits & 2u) != 0u;
         hit.hit = true;
-        hit.instance = inst_id;
+        hit.solid = as_type<uint>(inst.c2.w);
         hit.dispersion = m.tex_params.w;
     }
 
@@ -887,6 +887,17 @@ struct Tracer {
                 return out;
             }
             out.pass_through *= exp(-media.absorption(h) * h.t);
+            float3 step_off = h.ng * (1.0e-4f + h.t * 2.0e-6f);
+            float covered = h.covered;
+            // Glass that is partly there is there or not by chance, as it is for a path.
+            if (h.transmission > 0.0f && covered < 1.0f) {
+                if (ray_random(origin, rd, h.solid, 0xffffffffu) >= covered) {
+                    origin = h.p - step_off;
+                    left -= h.t;
+                    continue;
+                }
+                covered = 1.0f;
+            }
             // What gets past the part of the surface that is there.
             float3 past = float3(0.0f);
             if (h.transmission > 0.0f) {
@@ -905,12 +916,12 @@ struct Tracer {
                 out.glass = true;
                 out.solid = out.solid || !h.thin_walled;
                 media.cross_at(h);
-            } else if (h.covered >= 1.0f) {
+            } else if (covered >= 1.0f) {
                 break;
             }
-            out.pass_through *= float3(1.0f - h.covered) + past * h.covered;
+            out.pass_through *= float3(1.0f - covered) + past * covered;
             if (max3v(out.pass_through) <= 1.0e-4f) break;
-            origin = h.p - h.ng * (1.0e-4f + h.t * 2.0e-6f);
+            origin = h.p - step_off;
             left -= h.t;
         }
         out.pass_through = float3(0.0f);
@@ -1286,9 +1297,14 @@ struct Tracer {
         // nothing samples the lights past a solid.
         bool behind_solid = false;
         bool caustics = p.env_map.z > 0.5f;
-        // What the indices of the media have scaled the throughput by: radiance over the
-        // index squared is what a ray keeps.
+        // What the indices have scaled the throughput by: radiance over the index squared is
+        // what a ray keeps, so the scale is the square of the index that the path started in
+        // over the one that it is in now, as `render.rs` works it out.
         float squeeze = 1.0f;
+        // The index that the camera is in, which a path learns by leaving a solid that it never
+        // entered, and whether it has entered one.
+        float started_in = 1.0f;
+        bool entered = false;
         // The one colour a dispersed path follows, or -1 for all three.
         int colour = -1;
         media.len = 0u;
@@ -1315,6 +1331,10 @@ struct Tracer {
                 }
             }
             if (!h.hit) {
+                // The sky is in the air, whatever the ray still counts itself inside of.
+                float air = started_in * started_in / squeeze;
+                through *= air;
+                glossy *= air;
                 // A camera ray that hits nothing shows the colour behind the scene.
                 if (bounce + glass_events == 0u && p.backdrop.w > 0.5f) {
                     out_c += p.backdrop.xyz;
@@ -1413,14 +1433,20 @@ struct Tracer {
                     behind_glass = true;
                     if (!h.thin_walled) behind_solid = true;
                     if (!h.thin_walled) {
-                        media.cross_at(h);
                         // A path that was white is squeezed as much as the colour it goes on
                         // with.
                         colour = next.colour;
-                        float square = eta[colour >= 0 ? colour : 1] * eta[colour >= 0 ? colour : 1];
-                        through *= square;
-                        glossy *= square;
-                        squeeze *= square;
+                        int at = colour >= 0 ? colour : 1;
+                        if (!h.front_face && !entered && media.find(h.solid) == 4u) {
+                            started_in = colour_iors(h)[at];
+                        }
+                        entered = entered || h.front_face;
+                        media.cross_at(h);
+                        float ratio = started_in / media.ior()[at];
+                        float scale = ratio * ratio;
+                        through *= scale / squeeze;
+                        glossy *= scale / squeeze;
+                        squeeze = scale;
                     }
                 }
                 specular = true;

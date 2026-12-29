@@ -29,7 +29,7 @@ pub(crate) fn indices(m: &Material) -> V3 {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Medium {
-    instance: u32,
+    solid: u32,
     ior: V3,
     absorption: V3,
 }
@@ -53,7 +53,7 @@ impl Media {
     }
 
     /// The index of each colour that the ray travels in.
-    fn ior(&self) -> V3 {
+    pub(crate) fn ior(&self) -> V3 {
         self.innermost().map_or(V3::splat(1.0), |m| m.ior)
     }
 
@@ -62,10 +62,13 @@ impl Media {
         self.innermost().map_or(V3::ZERO, |m| m.absorption)
     }
 
-    fn find(&self, instance: u32) -> Option<usize> {
-        self.list[..self.len]
-            .iter()
-            .rposition(|m| m.instance == instance)
+    fn find(&self, solid: u32) -> Option<usize> {
+        self.list[..self.len].iter().rposition(|m| m.solid == solid)
+    }
+
+    /// Whether the ray is inside `solid`, as far as it knows.
+    pub(crate) fn holds(&self, solid: u32) -> bool {
+        self.find(solid).is_some()
     }
 
     fn remove(&mut self, at: usize) {
@@ -91,7 +94,7 @@ impl Media {
         if hit.material.thin_walled || hit.front_face {
             return ratio(self.ior(), own);
         }
-        match self.find(hit.instance) {
+        match self.find(hit.solid) {
             Some(at) => {
                 let mut outside = *self;
                 outside.remove(at);
@@ -107,12 +110,12 @@ impl Media {
             return;
         }
         if !hit.front_face {
-            if let Some(at) = self.find(hit.instance) {
+            if let Some(at) = self.find(hit.solid) {
                 self.remove(at);
             }
         } else if self.len < MAX_MEDIA {
             self.list[self.len] = Medium {
-                instance: hit.instance,
+                solid: hit.solid,
                 ior: indices(&hit.material),
                 absorption: hit.material.absorption,
             };

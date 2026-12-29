@@ -2138,3 +2138,113 @@ fn gpu_backends_match_the_cpu_on_caustics() {
         check("metal-rt", &image.rgb);
     }
 }
+
+/// Two blocks of clear glass that share the face at `x = 0`, added in the order given, with
+/// nothing but an even sky around them.
+fn stacked_blocks(first: f32, second: f32) -> Scene {
+    let mut b = SceneBuilder::new();
+    let block = b.mesh(cuboid(v3(0.5, 0.5, 0.5)));
+    for x in [first, second] {
+        let at = Affine::srt(1.0, 0.0, 0.0, 0.0, v3(x, 0.0, 0.0));
+        b.instance(block, at, vec![polished()]);
+    }
+    b.finish(Ground::none(), sky(1.0))
+}
+
+#[test]
+fn an_even_sky_seen_through_solids_that_share_a_face_is_unchanged() {
+    for (first, second) in [(-0.5, 0.5), (0.5, -0.5)] {
+        let scene = stacked_blocks(first, second);
+        let got = look(&scene, v3(-6.0, 0.0, 0.0), V3::ZERO, 1024);
+        assert_near(got, V3::splat(1.0), 0.02);
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_shared_faces() {
+    for (first, second) in [(-0.5, 0.5), (0.5, -0.5)] {
+        let scene = stacked_blocks(first, second);
+        let eye = v3(-3.0, -0.6, 0.4);
+        assert_backends_agree("shared faces", &scene, &wide_camera(eye));
+    }
+}
+
+/// What a matte floor under an area light looks like, with a white pane of index one, blended
+/// `alpha` away, between them when there is one. Such a pane cannot be seen.
+fn floor_under_a_blended_pane(pane: Option<(f32, bool)>, caustics: bool) -> V3 {
+    let mut b = SceneBuilder::new();
+    if let Some((alpha, thin_walled)) = pane {
+        let mut graph = MaterialGraph::new("pane");
+        let base = graph.push(MaterialNode::ConstantColor(V3::splat(1.0)));
+        let rough = graph.push(MaterialNode::ConstantFloat(0.02));
+        let out = graph.push(MaterialNode::PrincipledBsdf {
+            base_color: base,
+            roughness: rough,
+            metallic: None,
+            emission: None,
+            normal: None,
+            sheen: 0.0,
+            sss: 0.0,
+            sss_radius: 0.0,
+            transmission: 1.0,
+            ior: 1.0,
+        });
+        graph.set_output(out);
+        graph.cutout = Some(AlphaCutout {
+            cutoff: None,
+            factor: alpha,
+            texture: None,
+            transform: Default::default(),
+            uv_set: 0,
+        });
+        let graph = b.add_material_graph(graph);
+        let mesh = if thin_walled {
+            b.mesh(quad(V3::ZERO, v3(4.0, 0.0, 0.0), v3(0.0, 4.0, 0.0)))
+        } else {
+            b.mesh(cuboid(v3(4.0, 4.0, 0.05)))
+        };
+        let material = Material {
+            thin_walled,
+            ior: 1.0,
+            ..glass()
+        };
+        let at = Affine::srt(1.0, 0.0, 0.0, 0.0, v3(0.0, 0.0, 0.8));
+        b.instance_with_graphs("pane", mesh, at, vec![material], vec![Some(graph)]);
+    }
+    b.light(Light::Area {
+        center: v3(0.0, 0.0, 1.2),
+        half_u: v3(3.0, 0.0, 0.0),
+        half_v: v3(0.0, -3.0, 0.0),
+        radiance: V3::splat(1.0),
+    });
+    let scene = b.finish(floor(0.0, matte(0.5)), sky(0.0));
+    let settings = Settings {
+        width: 4,
+        height: 4,
+        spp: 8192,
+        noise: 0.0,
+        depth: 4,
+        seed: 1,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+        caustics,
+    };
+    let (pixels, _) = render(&scene, &camera(v3(0.0, -0.4, 0.4), V3::ZERO), &settings);
+    let count = pixels.len() as f32;
+    pixels.into_iter().fold(V3::ZERO, |a, b| a + b) * (1.0 / count)
+}
+
+#[test]
+fn a_blended_pane_of_index_one_changes_no_floor() {
+    let open = floor_under_a_blended_pane(None, false);
+    for thin_walled in [true, false] {
+        for caustics in [false, true] {
+            for alpha in [0.1, 0.5, 1.0] {
+                let got = floor_under_a_blended_pane(Some((alpha, thin_walled)), caustics);
+                println!("alpha {alpha} thin {thin_walled} caustics {caustics}: {got:?}");
+                assert_near(got, open, 0.02);
+            }
+        }
+    }
+}

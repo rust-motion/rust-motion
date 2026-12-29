@@ -98,7 +98,7 @@ struct GpuInstance {
     c1: [f32; 4],
     c2: [f32; 4],
     t: [f32; 4],
-    meta: [u32; 4], // node_offset, tri_offset, mat_offset, 0
+    meta: [u32; 4], // node_offset, tri_offset, mat_offset, solid
 }
 
 /// One material slot as both shaders (`Material` in WGSL, `RtMaterial` in MSL) read it.
@@ -511,7 +511,7 @@ pub fn flatten_scene(scene: &Scene) -> FlattenedScene {
                 mesh_node_offsets[inst.mesh],
                 mesh_tri_offsets[inst.mesh],
                 mat_off,
-                0,
+                inst.solid,
             ],
         });
     }

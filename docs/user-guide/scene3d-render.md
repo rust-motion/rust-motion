@@ -129,7 +129,9 @@ Version 2 documents do not have words for glass, cutouts or local lights yet. Th
 files and the Rust API.
 
 Where glass solids overlap, the one that a ray entered last is what it travels through; the
-camera is taken to be in air until a ray leaves a solid that it never entered.
+camera is taken to be in air until a ray leaves a solid that it never entered. The primitives of
+one glTF mesh are parts of one solid, so a closed mesh may be split between materials. Solids
+should not share a face: let a liquid overlap its glass slightly, or leave a gap between them.
 
 Shadows through glass are straight and tinted, which is quiet but focuses nothing. `--caustics`
 (`Settings::caustics`) lets glass solids focus light: past a solid, area lights, softboxes and the
@@ -141,8 +143,10 @@ and thin walls, keep straight shadows.
 rust-motion scene3d render glass.glb --caustics --spp 2048 -o out/caustics.png
 ```
 
-Limits: glass solids are taken to be closed, and a ray can be inside at most four at once; and a
-shadow ray that crosses more than 16 glass or blended surfaces counts as blocked. A glTF
+Limits: glass that is not thin-walled is taken to be the surface of a closed solid, so a single
+sheet of it renders wrongly; a ray can be inside at most four solids at once; a shadow ray that
+crosses more than 16 glass or blended surfaces counts as blocked; and a blended surface that lies
+exactly on a single-sided wall can let light through the wall, so give a decal a small offset. A glTF
 material with a `transmissionTexture` stays opaque, and a file that requires
 `KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
 on the software adapter (WARP), which cannot compile glass, environment maps, cutouts or blended

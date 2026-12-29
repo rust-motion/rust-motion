@@ -45,7 +45,8 @@ pub struct Material {
     /// Absorption coefficient per metre inside a glass solid (Beer-Lambert); zero is clear.
     pub absorption: V3,
     /// A glass surface with no volume behind it, such as a window pane: light passes straight
-    /// through without refracting or being absorbed.
+    /// through without refracting or being absorbed. Glass without this is the surface of a
+    /// closed solid.
     pub thin_walled: bool,
     /// Shows `base` as it is, taking no light from the scene.
     pub unlit: bool,
@@ -395,6 +396,8 @@ pub(crate) struct Instance {
     pub material_graphs: Vec<Option<usize>>,
     /// Whether any slot is an alpha cutout, so that intersection has to test the texture.
     pub has_cutout: bool,
+    /// The glass solid that this instance is a part of: the index of its first instance.
+    pub solid: u32,
 }
 
 /// A rectangular softbox infinitely far away, with a soft edge.
@@ -598,8 +601,10 @@ pub struct Hit {
     /// Whether the ray arrived on the side the triangle faces (from outside a closed solid).
     pub front_face: bool,
     pub material_slot: u16,
-    /// The instance that was hit, in the order instances were added; `u32::MAX` for the ground.
-    pub instance: u32,
+    /// The solid that was hit: the index of its first instance, in the order instances were
+    /// added, and `u32::MAX` for the ground. Instances that are parts of one glass solid, as
+    /// the primitives of one glTF mesh are, share it.
+    pub solid: u32,
     /// Direct surface emission from a [`MaterialGraph`] (zero for legacy flat materials).
     pub emission: V3,
     pub material: Material,
@@ -697,7 +702,19 @@ impl SceneBuilder {
             materials,
             material_graphs,
             has_cutout: false,
+            solid: self.instances.len() as u32,
         });
+    }
+    /// The index that the next instance will have.
+    pub(crate) fn next_instance(&self) -> usize {
+        self.instances.len()
+    }
+    /// Makes the instances from `first` on parts of one solid, as the primitives of one glTF
+    /// mesh are: a ray may enter through one and leave through another.
+    pub(crate) fn join_solid(&mut self, first: usize) {
+        for instance in self.instances.iter_mut().skip(first) {
+            instance.solid = first as u32;
+        }
     }
     pub fn finish(mut self, ground: Ground, env: Environment) -> Scene {
         let graphs = &self.material_graphs;
@@ -1047,7 +1064,7 @@ impl Scene {
                 tangent,
                 front_face,
                 material_slot: slot,
-                instance: id as u32,
+                solid: inst.solid,
                 emission,
                 material: opaque_where_metal(material),
             };
@@ -1072,7 +1089,7 @@ impl Scene {
                 tangent: [1.0, 0.0, 0.0, 1.0],
                 front_face: d.z <= 0.0,
                 material_slot: 0,
-                instance: u32::MAX,
+                solid: u32::MAX,
                 emission: V3::ZERO,
                 material: opaque_where_metal(grained(material, p)),
             };
@@ -1148,6 +1165,19 @@ impl Scene {
             };
             let m = hit.material;
             through *= dielectric::absorb(media.absorption(&hit), hit.t);
+            let step = 1e-4 + hit.t * 2e-6;
+            let mut covered = covered;
+            // Glass that is partly there is there or not by chance, as it is for a path.
+            // Weighing it by its alpha would send a part of one ray through glass and the rest
+            // past it, and only one of the two can share its light with a bounced ray.
+            if m.transmission > 0.0 && covered < 1.0 {
+                if ray_random(origin, d, hit.solid as usize, u32::MAX) >= covered {
+                    origin = hit.p - hit.ng * step;
+                    left -= hit.t;
+                    continue;
+                }
+                covered = 1.0;
+            }
             // What gets past the part of the surface that is there.
             let mut past = V3::ZERO;
             if m.transmission > 0.0 {
@@ -1174,7 +1204,6 @@ impl Scene {
             if through.max_comp() <= 1e-4 {
                 return None;
             }
-            let step = 1e-4 + hit.t * 2e-6;
             origin = hit.p - hit.ng * step;
             left -= hit.t;
         }
