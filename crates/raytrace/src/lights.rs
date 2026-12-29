@@ -132,6 +132,12 @@ fn toward_emitter(p: V3, center: V3, radius: f32, u: (f32, f32)) -> Option<(V3, 
 }
 
 impl Light {
+    /// Whether a ray can run into the light, which then shares the work of finding it with
+    /// [`Light::sample`].
+    pub(crate) fn hittable(&self) -> bool {
+        matches!(self, Light::Area { .. })
+    }
+
     /// Whether [`Light::sample`] uses its random numbers.
     pub(crate) fn needs_random(&self) -> bool {
         match self {

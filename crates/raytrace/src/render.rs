@@ -349,6 +349,19 @@ struct GlassBounce {
     reflected: bool,
 }
 
+/// Light that a rough glass surface reflects from `l` toward `v`, times the cosine, for
+/// directions in the local frame: the integral of what [`sample_glass`] samples.
+fn glass_reflection(m: &Material, v: V3, l: V3) -> f32 {
+    let a = (m.roughness * m.roughness).max(0.002);
+    let a2 = a * a;
+    let h = (v + l).norm();
+    let mut reflectance = dielectric::fresnel(v.dot(h), 1.0 / m.ior.max(1.0));
+    if m.thin_walled {
+        reflectance = dielectric::thin_pane_fresnel(reflectance);
+    }
+    d_ggx(h.z, a2) * reflectance * g1(v.z, a2) * g1(l.z, a2) / (4.0 * v.z)
+}
+
 /// Reflects or refracts at a rough glass interface, chosen by its Fresnel reflectance.
 fn sample_glass(m: &Material, front_face: bool, v: V3, s: &mut Sampler) -> Option<GlassBounce> {
     let a = (m.roughness * m.roughness).max(0.002);
@@ -510,6 +523,35 @@ fn trace(
             out += through * m.base * (m.glow * (0.25 + rim * rim));
         }
         if m.transmission > 0.0 && (m.transmission >= 1.0 || s.next1() < m.transmission) {
+            // The outside of glass also shines with the lights no reflected ray can hit.
+            if !closing && (m.thin_walled || hit.front_face) {
+                let start = hit.p + hit.ng * (1e-4 + hit.t * 2e-6);
+                for light in scene.lights.iter().filter(|light| !light.hittable()) {
+                    let u = if light.needs_random() {
+                        s.next2()
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let Some(sample) = light.sample(start, u) else {
+                        continue;
+                    };
+                    let l = v3(sample.dir.dot(tx), sample.dir.dot(ty), sample.dir.dot(n));
+                    if l.z <= 0.0 || sample.dir.dot(hit.ng) <= 0.0 {
+                        continue;
+                    }
+                    let value = sample.value * glass_reflection(&m, v, l);
+                    if value.max_comp() <= 1e-6 {
+                        continue;
+                    }
+                    let pass = match scene.shadow(start, sample.dir, sample.distance) {
+                        Some(Shadow::Clear) => V3::splat(1.0),
+                        Some(Shadow::Glass(pass)) => pass,
+                        None => continue,
+                    };
+                    let c = through * value * pass;
+                    out += if bounce > 0 { clamp_lum(c, 6.0) } else { c };
+                }
+            }
             let Some(next) = sample_glass(&m, hit.front_face, v, s) else {
                 break;
             };

@@ -785,6 +785,11 @@ fn falloff_at(model: f32, range: f32, decay: f32, dist: f32) -> f32 {
     return pow(1.0 - dist / range, decay);
 }
 
+// Whether a ray can run into the light: only the rectangles.
+fn light_hittable(i: u32) -> bool {
+    return light_word(i, 0u).w > 2.5;
+}
+
 fn light_needs_random(i: u32) -> bool {
     let kind = light_word(i, 0u).w;
     return kind > 2.5 || light_word(i, 1u).w > 0.0;
@@ -895,6 +900,18 @@ fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     let rs = (eta * c - ct) / (eta * c + ct);
     let rp = (c - eta * ct) / (c + eta * ct);
     return 0.5 * (rs * rs + rp * rp);
+}
+
+// Light that a rough glass surface reflects from `l` toward `v`, times the cosine.
+fn glass_reflection(h: Hit, v: vec3<f32>, l: vec3<f32>) -> f32 {
+    let a = max(h.roughness * h.roughness, 0.002);
+    let a2 = a * a;
+    let m = safe_norm(v + l);
+    var reflectance = fresnel_dielectric(dot(v, m), 1.0 / max(h.ior, 1.0));
+    if (h.thin_walled) {
+        reflectance = 2.0 * reflectance / (1.0 + reflectance);
+    }
+    return d_ggx(m.z, a2) * reflectance * g1(v.z, a2) * g1(l.z, a2) / (4.0 * v.z);
 }
 
 struct GlassBounce {
@@ -1231,6 +1248,29 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             out_c += through * h.base * (h.glow * (0.25 + rim * rim));
         }
         if (h.transmission > 0.0 && (h.transmission >= 1.0 || rand() < h.transmission)) {
+            // The outside of glass also shines with the lights no reflected ray can hit.
+            if (!closing && (h.thin_walled || h.front_face)) {
+                let lifted = h.p + h.ng * (1.0e-4 + h.t * 2.0e-6);
+                for (var i = 0u; i < p.scene.y; i++) {
+                    if (light_hittable(i)) { continue; }
+                    var u1 = 0.0;
+                    var u2 = 0.0;
+                    if (light_needs_random(i)) {
+                        u1 = rand();
+                        u2 = rand();
+                    }
+                    let ls = sample_light(i, lifted, u1, u2);
+                    if (!ls.ok) { continue; }
+                    let l = vec3<f32>(dot(ls.dir, tx), dot(ls.dir, ty), dot(ls.dir, n));
+                    if (l.z <= 0.0 || dot(ls.dir, h.ng) <= 0.0) { continue; }
+                    let val = ls.value * glass_reflection(h, v, l);
+                    if (max3(val) <= 1.0e-6) { continue; }
+                    let sh = shadow(lifted, ls.dir, ls.distance);
+                    if (sh.blocked) { continue; }
+                    let c = through * val * sh.pass_through;
+                    out_c += select(c, clamp_lum(c, 6.0), bounce > 0u);
+                }
+            }
             let next = sample_glass(h, v);
             if (!next.ok) { break; }
             d = safe_norm(tx * next.l.x + ty * next.l.y + n * next.l.z);

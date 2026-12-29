@@ -1,6 +1,8 @@
 //! Glass, metals, cutouts, local lights and environment maps, each against a value that can be
 //! worked out by hand.
 
+#[cfg(feature = "gpu")]
+use rust_motion_raytrace::gpu::GpuError;
 use rust_motion_raytrace::scene::Softbox;
 use rust_motion_raytrace::{
     render, v3, Affine, AlphaCutout, Camera, EnvMap, Environment, Ground, Light, Material,
@@ -555,6 +557,59 @@ fn one_bounce_finds_all_of_an_environment_map_and_an_area_light() {
 }
 
 #[test]
+fn glass_shines_with_lights_no_ray_can_hit() {
+    let toward = v3(0.0, 1.0, 1.0).norm();
+    let (half, distance, irradiance) = (0.5f32, 5.0f32, 3.0f32);
+    let sun = Light::Directional {
+        toward,
+        irradiance: V3::splat(irradiance),
+        angle: 0.0,
+    };
+    let bulb = Light::Point {
+        position: toward * distance,
+        intensity: V3::splat(irradiance * distance * distance),
+        radius: 0.0,
+        falloff: rust_motion_raytrace::Falloff::InverseSquare { range: None },
+    };
+    // A small panel far away delivers the same irradiance, and reflected rays can find it.
+    let panel = Light::Area {
+        center: toward * distance,
+        half_u: v3(half, 0.0, 0.0),
+        half_v: v3(0.0, -1.0, 1.0).norm() * half,
+        radiance: V3::splat(irradiance * distance * distance / (4.0 * half * half)),
+    };
+    // The GGX glint worked out for a mirror direction 45 degrees off the normal, on glass of
+    // index 1.5 (4.8 to 5 % reflectance there) and roughness 0.5.
+    let (cos, a2) = (0.5f32.sqrt(), 0.25f32 * 0.25);
+    let shadowing = 2.0 * cos / (cos + (a2 + (1.0 - a2) * cos * cos).sqrt());
+    let face = 0.0502f32;
+    for thin_walled in [false, true] {
+        // Both faces of a pane reflect.
+        let reflectance = if thin_walled {
+            2.0 * face / (1.0 + face)
+        } else {
+            face
+        };
+        let glint = irradiance * reflectance * shadowing * shadowing / (PI * a2 * 4.0 * cos);
+        let seen = |light: Light, spp: u32| {
+            let pane = Material {
+                roughness: 0.5,
+                thin_walled,
+                ..glass()
+            };
+            let (mut b, _) = place(quad(V3::ZERO, v3(2.0, 0.0, 0.0), v3(0.0, 2.0, 0.0)), pane);
+            b.light(light);
+            let scene = b.finish(Ground::none(), sky(0.0));
+            look(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, spp)
+        };
+        assert_near(seen(sun, 1024), V3::splat(glint), 0.02);
+        assert_near(seen(bulb, 1024), V3::splat(glint), 0.02);
+        // Reflected rays find the same glint in the panel, a little dimmer for its size.
+        assert_near(seen(panel, 65536), V3::splat(glint), 0.12);
+    }
+}
+
+#[test]
 fn new_features_do_not_depend_on_thread_count() {
     let mut b = SceneBuilder::new();
     let still = Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO);
@@ -827,14 +882,73 @@ fn mirror_under_glass_scene() -> Scene {
     b.finish(floor(-0.25, mirror), env)
 }
 
-/// Skips a GPU test, unless `RUST_MOTION_REQUIRE_GPU` says this run must have an adapter.
+/// A glass ball and pane with highlights from every light that no ray can hit.
 #[cfg(feature = "gpu")]
-fn skip_gpu(what: &str, error: impl std::fmt::Display) {
-    assert!(
-        !std::env::var("RUST_MOTION_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0"),
-        "RUST_MOTION_REQUIRE_GPU is set but {what} cannot run: {error}"
+fn glint_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let ball = b.mesh(sphere(0.5, 32));
+    b.instance(
+        ball,
+        Affine::srt(1.0, 0.0, 0.0, 0.0, v3(-0.45, 0.0, 0.1)),
+        vec![Material {
+            roughness: 0.3,
+            ..glass()
+        }],
     );
-    println!("SKIPPED {what}: {error}");
+    let pane = b.mesh(quad(
+        v3(0.65, 0.0, 0.1),
+        v3(0.45, 0.0, 0.0),
+        v3(0.0, 0.35, 0.35),
+    ));
+    b.instance(
+        pane,
+        still(),
+        vec![Material {
+            roughness: 0.5,
+            thin_walled: true,
+            ..glass()
+        }],
+    );
+    b.light(Light::Directional {
+        toward: v3(0.2, 0.5, 0.85).norm(),
+        irradiance: v3(4.0, 3.0, 2.0),
+        angle: 0.1,
+    });
+    b.light(Light::Point {
+        position: v3(-1.5, -0.8, 1.2),
+        intensity: v3(2.0, 6.0, 8.0),
+        radius: 0.1,
+        falloff: rust_motion_raytrace::Falloff::InverseSquare { range: None },
+    });
+    b.light(Light::Spot {
+        position: v3(1.5, -0.6, 1.4),
+        direction: v3(-1.2, 0.6, -1.3).norm(),
+        intensity: v3(6.0, 2.0, 6.0),
+        radius: 0.0,
+        falloff: rust_motion_raytrace::Falloff::InverseSquare { range: None },
+        cos_inner: 0.97,
+        cos_outer: 0.9,
+    });
+    b.finish(floor(-0.45, matte(0.2)), sky(0.02))
+}
+
+/// A GPU session, or `None` when this machine cannot make one: it has no adapter, or no ray
+/// tracing for MetalRT. Any other failure, such as a shader that does not compile, fails the
+/// test, and so does a missing adapter when `RUST_MOTION_REQUIRE_GPU` is set.
+#[cfg(feature = "gpu")]
+fn session_or_skip<T>(what: &str, made: Result<T, GpuError>) -> Option<T> {
+    match made {
+        Ok(session) => Some(session),
+        Err(error @ (GpuError::NoAdapter | GpuError::Unsupported(_))) => {
+            assert!(
+                !std::env::var("RUST_MOTION_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0"),
+                "RUST_MOTION_REQUIRE_GPU is set but {what} cannot run: {error}"
+            );
+            println!("SKIPPED {what}: {error}");
+            None
+        }
+        Err(error) => panic!("{what}: {error}"),
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -883,24 +997,22 @@ fn assert_backends_agree_at(name: &str, scene: &Scene, cam: &Camera, depth: u32)
             "{name} on {backend}: bias {bias:?}"
         );
     };
-    match GpuBvhSession::new(AccelBackend::GpuBvh) {
-        Ok(session) => {
-            let image = session
-                .try_render_scene(scene, cam, &settings, &grade, false)
-                .expect("gpu-bvh renders");
-            check("gpu-bvh", &image.rgb);
-        }
-        Err(e) => skip_gpu(&format!("{name} on gpu-bvh"), e),
+    let made = GpuBvhSession::new(AccelBackend::GpuBvh);
+    if let Some(session) = session_or_skip(&format!("{name} on gpu-bvh"), made) {
+        let image = session
+            .try_render_scene(scene, cam, &settings, &grade, false)
+            .expect("gpu-bvh renders");
+        check("gpu-bvh", &image.rgb);
     }
     #[cfg(all(target_os = "macos", feature = "metal-rt"))]
-    match rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new() {
-        Ok(session) => {
-            let image = session
-                .try_render_scene(scene, cam, &settings, &grade, false)
-                .expect("metal-rt renders");
-            check("metal-rt", &image.rgb);
-        }
-        Err(e) => println!("SKIPPED {name} on metal-rt: {e}"),
+    if let Some(session) = session_or_skip(
+        &format!("{name} on metal-rt"),
+        rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new(),
+    ) {
+        let image = session
+            .try_render_scene(scene, cam, &settings, &grade, false)
+            .expect("metal-rt renders");
+        check("metal-rt", &image.rgb);
     }
 }
 
@@ -952,6 +1064,12 @@ fn gpu_backends_match_the_cpu_with_a_single_bounce() {
     assert_backends_agree_at("one bounce", &scene, &wide_camera(eye), 1);
 }
 
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_glints() {
+    assert_backends_agree("glints", &glint_scene(), &wide_camera(v3(0.0, -2.6, 1.4)));
+}
+
 /// A bounce straight up has no heading in the environment map. The GPU returned a NaN there,
 /// which blacked out the whole pixel. About one bounce in 17 million goes exactly straight up,
 /// so this takes many samples; the seed is fixed.
@@ -984,23 +1102,21 @@ fn gpu_environment_lookups_survive_a_vertical_bounce() {
         let dead = rgb.chunks(3).filter(|p| p.iter().all(|&c| c < 8)).count();
         assert_eq!(dead, 0, "black pixels on a lit floor ({backend})");
     };
-    match GpuBvhSession::new(AccelBackend::GpuBvh) {
-        Ok(session) => {
-            let image = session
-                .try_render_scene(&scene, &cam, &settings, &grade, false)
-                .expect("gpu-bvh renders");
-            check("gpu-bvh", &image.rgb);
-        }
-        Err(e) => skip_gpu("the vertical bounce test on gpu-bvh", e),
+    let made = GpuBvhSession::new(AccelBackend::GpuBvh);
+    if let Some(session) = session_or_skip("the vertical bounce test on gpu-bvh", made) {
+        let image = session
+            .try_render_scene(&scene, &cam, &settings, &grade, false)
+            .expect("gpu-bvh renders");
+        check("gpu-bvh", &image.rgb);
     }
     #[cfg(all(target_os = "macos", feature = "metal-rt"))]
-    match rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new() {
-        Ok(session) => {
-            let image = session
-                .try_render_scene(&scene, &cam, &settings, &grade, false)
-                .expect("metal-rt renders");
-            check("metal-rt", &image.rgb);
-        }
-        Err(e) => println!("SKIPPED on metal-rt: {e}"),
+    if let Some(session) = session_or_skip(
+        "the vertical bounce test on metal-rt",
+        rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new(),
+    ) {
+        let image = session
+            .try_render_scene(&scene, &cam, &settings, &grade, false)
+            .expect("metal-rt renders");
+        check("metal-rt", &image.rgb);
     }
 }

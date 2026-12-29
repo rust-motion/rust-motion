@@ -796,6 +796,11 @@ struct Tracer {
         return scene_data[p.scene.x + i * 4u + k];
     }
 
+    // Whether a ray can run into the light: only the rectangles.
+    bool light_hittable(uint i) {
+        return light_word(i, 0u).w > 2.5f;
+    }
+
     bool light_needs_random(uint i) {
         float kind = light_word(i, 0u).w;
         return kind > 2.5f || light_word(i, 1u).w > 0.0f;
@@ -894,6 +899,16 @@ struct Tracer {
     }
 
     // ---- Glass -------------------------------------------------------------------------------
+
+    // Light that a rough glass surface reflects from `l` toward `v`, times the cosine.
+    float glass_reflection(Hit h, float3 v, float3 l) {
+        float a = max(h.roughness * h.roughness, 0.002f);
+        float a2 = a * a;
+        float3 m = safe_norm(v + l);
+        float reflectance = fresnel_dielectric(dot(v, m), 1.0f / max(h.ior, 1.0f));
+        if (h.thin_walled) reflectance = 2.0f * reflectance / (1.0f + reflectance);
+        return d_ggx(m.z, a2) * reflectance * g1(v.z, a2) * g1(l.z, a2) / (4.0f * v.z);
+    }
 
     GlassBounce sample_glass(thread const Hit& h, float3 v) {
         GlassBounce none;
@@ -1060,6 +1075,29 @@ struct Tracer {
                 out_c += through * h.base * (h.glow * (0.25f + rim * rim));
             }
             if (h.transmission > 0.0f && (h.transmission >= 1.0f || rand() < h.transmission)) {
+                // The outside of glass also shines with the lights no reflected ray can hit.
+                if (!closing && (h.thin_walled || h.front_face)) {
+                    float3 from = h.p + h.ng * (1.0e-4f + h.t * 2.0e-6f);
+                    for (uint i = 0u; i < p.scene.y; i++) {
+                        if (light_hittable(i)) continue;
+                        float u1 = 0.0f;
+                        float u2 = 0.0f;
+                        if (light_needs_random(i)) {
+                            u1 = rand();
+                            u2 = rand();
+                        }
+                        LightSample ls = sample_light(i, from, u1, u2);
+                        if (!ls.ok) continue;
+                        float3 l = float3(dot(ls.dir, tx), dot(ls.dir, ty), dot(ls.dir, n));
+                        if (l.z <= 0.0f || dot(ls.dir, h.ng) <= 0.0f) continue;
+                        float3 val = ls.value * glass_reflection(h, v, l);
+                        if (max3v(val) <= 1.0e-6f) continue;
+                        ShadowRay sh = shadow(from, ls.dir, ls.distance);
+                        if (sh.blocked) continue;
+                        float3 c = through * val * sh.pass_through;
+                        out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
+                    }
+                }
                 GlassBounce next = sample_glass(h, v);
                 if (!next.ok) break;
                 d = safe_norm(tx * next.l.x + ty * next.l.y + n * next.l.z);

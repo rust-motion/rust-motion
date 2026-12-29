@@ -734,10 +734,7 @@ impl Scene {
     /// environment map with light in it, or an area light.
     pub(crate) fn bounced_rays_find_lights(&self) -> bool {
         self.env.map.as_ref().is_some_and(|map| map.has_light())
-            || self
-                .lights
-                .iter()
-                .any(|light| matches!(light, Light::Area { .. }))
+            || self.lights.iter().any(Light::hittable)
     }
 
     /// Whether the alpha cutout of a slot keeps the point `(u, v)` of source triangle `tri`.
