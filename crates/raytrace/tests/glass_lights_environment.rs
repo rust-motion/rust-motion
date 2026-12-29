@@ -943,6 +943,47 @@ fn mirror_under_glass_scene() -> Scene {
     b.finish(floor(-0.25, mirror), env)
 }
 
+/// A half-clear ball and a mirrored glass solid under a turned, brightened environment map.
+#[cfg(feature = "gpu")]
+fn turned_sky_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let ball = b.mesh(sphere(0.45, 32));
+    b.instance(
+        ball,
+        Affine::srt(1.0, 0.0, 0.0, 0.0, v3(-0.6, 0.0, 0.05)),
+        vec![Material {
+            base: v3(0.9, 0.6, 0.4),
+            transmission: 0.5,
+            ..glass()
+        }],
+    );
+    // Mirrored in X, which turns the triangles inside out.
+    let mirrored = Affine {
+        c0: v3(-1.0, 0.0, 0.0),
+        c1: v3(0.0, 1.0, 0.0),
+        c2: v3(0.0, 0.0, 1.0),
+        t: v3(0.6, 0.0, 0.05),
+    };
+    b.instance(
+        ball,
+        mirrored,
+        vec![Material {
+            base: v3(0.95, 1.0, 0.95),
+            absorption: v3(2.0, 0.3, 0.8),
+            ..glass()
+        }],
+    );
+    b.light(Light::Directional {
+        toward: v3(0.1, -0.3, 0.95).norm(),
+        irradiance: V3::splat(1.5),
+        angle: 0.05,
+    });
+    let mut map = patch_map();
+    map.rotation = 2.0;
+    map.intensity = 2.5;
+    b.finish(floor(-0.45, matte(0.6)), sky(0.0).with_map(map))
+}
+
 /// A glass ball and pane with highlights from every light that no ray can hit.
 #[cfg(feature = "gpu")]
 fn glint_scene() -> Scene {
@@ -1123,6 +1164,13 @@ fn gpu_backends_match_the_cpu_with_a_single_bounce() {
     let eye = v3(0.0, -1.6, 0.8);
     let scene = mirror_under_glass_scene();
     assert_backends_agree_at("one bounce", &scene, &wide_camera(eye), 1);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_with_a_turned_sky_and_mirrored_glass() {
+    let scene = turned_sky_scene();
+    assert_backends_agree("turned sky", &scene, &wide_camera(v3(0.0, -2.8, 1.3)));
 }
 
 #[cfg(feature = "gpu")]
