@@ -9,7 +9,7 @@ the table" instead of computing coordinates and projections.
 
 This is the first slice of [#249](https://github.com/rust-motion/rust-motion/issues/249). The Rust API
 is `rust_motion_rasterizer::scene3d::document`, and the MCP server exposes it as `scene3d_create`,
-`scene3d_apply`, `scene3d_inspect` and `scene3d_render`.
+`scene3d_apply`, `scene3d_inspect`, `scene3d_render` and `scene3d_export`.
 
 ## Conventions
 
@@ -142,18 +142,58 @@ removed (`removed`).
 
 ## Rendering
 
-There are three ways to see a document. All of them use the CPU reference rasterizer described in
-[3D scene rendering](scene3d-rendering.md).
+A document has two renderers. The **preview** is the CPU reference rasterizer described in
+[3D scene rendering](scene3d-rendering.md): it is fast, and draws no shadows or reflections of other
+objects. The **path tracer** (`rust-motion-raytrace`) draws shadows, reflections and indirect light,
+on the CPU or a GPU.
 
-| How | What you get |
-|---|---|
-| `rust-motion scene3d render scene.json -o scene.png` | one PNG at the viewport size |
-| `rust-motion studio --project scene.json` | a browser page that follows the file |
-| MCP tool `scene3d_render` | the picture in the tool result |
+| How | Preview | Path traced |
+|---|---|---|
+| `rust-motion scene3d render scene.json -o scene.png` | one PNG at the viewport size | add `--renderer path` |
+| `rust-motion studio --project scene.json` | a browser page that follows the file | the **Path traced** switch on the page |
+| MCP tool `scene3d_render` | the picture in the tool result | add `"renderer": "path"` |
+| MCP tool `scene3d_export` | | a new PNG or MP4 in the media root |
 
-In Rust, `render_png(&resolved, None)` returns the PNG. `ResolvedScene::scene` is an ordinary
+In Rust, `render_png(&resolved, None)` returns the preview. `ResolvedScene::scene` is an ordinary
 `Scene3D`, so you can also draw it with `render_scene3d_software`, or put it on a composition with
 `Scene3DEmitter::from_scene`. Scene documents are not placed on the MCP timeline yet.
+
+### Path tracing
+
+```bash
+rust-motion scene3d render scene.json --renderer path --backend metal-rt --spp 128 -o still.png
+rust-motion scene3d render scene.json --renderer path --backend metal-rt --spp 64 \
+  --duration 4 --camera-move orbit -o turn.mp4
+```
+
+With `--renderer path`, the command takes the [path-traced render options](scene3d-render.md),
+except `--aperture`: the camera of a version 1 document has no lens. Without `--spp` it traces 512
+samples a pixel, which is slow on the CPU.
+
+The path tracer reads the same document as the preview and frames it the same way:
+
+- A directional or point light is about as bright as in the preview, and a point light keeps its
+  `range`. Ambient light becomes light from the sky, so it is shadowed where the sky is hidden.
+- The `background` colour is seen by the camera and reflected by nothing; it lights nothing.
+- Without a `background` colour the camera sees that sky, where the preview leaves the picture
+  transparent.
+- No tone curve is applied (`--tonemap standard`), so colours come out as in the preview and light
+  brighter than the screen is clipped. With `"lights": []` the colours are drawn as they are.
+- A flat surface, such as a plane, is seen from both sides; the preview hides its back.
+- A translucent colour, of a material or the background, is refused, and so is a camera `near` or
+  `far` that would cut into the scene: the error names it. Use the preview for such a scene.
+
+The command line traces on the CPU unless `--backend` says otherwise. The studio and the MCP
+server take the fastest backend that starts when none is named.
+
+| Backend | Runs on | Needs |
+|---|---|---|
+| `cpu` | every machine; the [reference](../adr/0014-cpu-ray-tracer-is-the-3d-oracle.md) | |
+| `gpu-bvh` | a GPU through `wgpu` | the `gpu` feature, which `rust-motion-cli` has by default |
+| `metal-rt` | Apple ray-tracing hardware | macOS and the `metal` feature |
+
+`--denoise` filters the noise of a GPU picture. The studio and the MCP server filter GPU pictures
+without being asked; `scene3d_render` and `scene3d_export` take `"denoise": false`.
 
 ### Live preview
 
@@ -177,6 +217,13 @@ the same state, and [the CLI guide](cli.md#scene-mode) describes the WebSocket:
 |---|---|
 | `GET /api/scene` | `{revision, error, width, height, has_frame}`; `revision` grows with every change |
 | `GET /api/scene/frame.png` | the last good picture, or 404 before there is one |
+| `GET /api/scene/path.png` | the same scene path traced, at most 1280 pixels on its longer side |
+
+The **Path traced** switch shows `path.png` after every save. Only the studio's own page, or a
+program that is not a browser, can ask for it. The route takes `?backend=cpu`,
+`gpu-bvh` or `metal-rt` (the fastest that starts without it) and `?spp=` from 1 to 1024 (16 on the
+CPU and 64 on a GPU without it). The response names the backend in `x-render-backend`. A scene that
+cannot be path traced answers 422 with the reason, which the page shows over the preview.
 
 [`examples/scene3d/cup-table-lamp.json`](../../examples/scene3d/cup-table-lamp.json) is a scene to
 start from.
@@ -186,12 +233,21 @@ start from.
 The server is not published on crates.io, so build it from a checkout of this repository:
 
 ```bash
-cargo build --release -p rust-motion-mcp
+cargo build --release -p rust-motion-mcp                  # path tracing on the CPU
+cargo build --release -p rust-motion-mcp --features gpu    # also gpu-bvh
+cargo build --release -p rust-motion-mcp --features metal  # also metal-rt, on macOS
 ```
 
 It speaks MCP over standard input and output, so give your client the path of
 `target/release/rust-motion-mcp` as the command. The folder it is started in is its media root: a
-`gltf` path must lie inside it. `scene3d_render` takes `max_side`, from 64 to 4096 (default 1280).
+`gltf` path must lie inside it, and `scene3d_export` writes only inside it.
+
+| Tool | Arguments |
+|---|---|
+| `scene3d_render` | `max_side` (64 to 4096, default 1280); `renderer`: `preview` (default) or `path`; with `path`, `backend` (the fastest that starts), `spp` (1 to 4096, default 64) and `denoise` |
+| `scene3d_export` | `output_path`, a new `.png` or `.mp4` file; `backend`, `spp`, `max_side`, `denoise`; for a video `duration` (up to 60 s, default 4), `fps` (1 to 60, default 30) and `orbit_deg` (default 360) |
+
+`scene3d_export` never overwrites a file. It renders every frame before it answers.
 
 ## Not implemented
 

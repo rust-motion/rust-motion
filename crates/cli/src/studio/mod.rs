@@ -11,6 +11,7 @@
 
 mod guard;
 mod mcp;
+mod path_view;
 mod preview;
 mod scene;
 pub mod session;
@@ -317,7 +318,8 @@ pub fn studio_router(state: StudioState, dist_dir: Option<&Path>) -> Router {
         .route("/api/project/save", post(api_save_handler))
         // Named, so that a client that expects a scene learns why there is none.
         .route("/api/scene", any(no_scene_handler))
-        .route("/api/scene/frame.png", any(no_scene_handler));
+        .route("/api/scene/frame.png", any(no_scene_handler))
+        .route("/api/scene/path.png", any(no_scene_handler));
 
     if let Some(dir) = dist_dir {
         info!("Serving static web studio frontend from {}", dir.display());

@@ -14,6 +14,9 @@ pub enum ToneMap {
     Agx,
     /// Blender 4.x AgX with the Punchy look (stronger contrast and saturation).
     AgxPunchy,
+    /// No curve: values above one are clipped and colours stay as they are, as the preview
+    /// renderer draws them.
+    Standard,
 }
 
 impl ToneMap {
@@ -22,6 +25,7 @@ impl ToneMap {
             ToneMap::Neutral => "neutral",
             ToneMap::Agx => "agx",
             ToneMap::AgxPunchy => "agx_punchy",
+            ToneMap::Standard => "standard",
         }
     }
 }
@@ -175,6 +179,8 @@ pub fn develop(img: &[V3], w: usize, h: usize, g: &Grade) -> Vec<u8> {
                     let m = agx_map([c.x, c.y, c.z], true);
                     v3(m[0], m[1], m[2])
                 }
+                // Clipped by the encoding below.
+                ToneMap::Standard => c,
             };
             let l = c.lum();
             c = V3::splat(l).lerp(c, g.saturation);

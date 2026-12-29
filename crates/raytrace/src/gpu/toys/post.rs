@@ -235,6 +235,7 @@ pub fn develop_with_tonemap(
                     let m = crate::post::agx_map([c.x, c.y, c.z], true);
                     v3(m[0], m[1], m[2])
                 }
+                crate::post::ToneMap::Standard => c,
             };
             // ordered, position-only dither so output does not depend on any clock
             // (interleaved gradient noise, J. Jimenez, SIGGRAPH 2014)

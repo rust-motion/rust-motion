@@ -52,6 +52,7 @@ pub fn artwork() -> Artwork {
                     sheen: 0.0,
                     sss: 0.0,
                     sss_radius: 0.0,
+                    ..Material::default()
                 }],
             );
         }
@@ -68,6 +69,7 @@ pub fn artwork() -> Artwork {
             sheen: 0.0,
             sss: 0.0,
             sss_radius: 0.0,
+            ..Material::default()
         },
         other: hex(0xd6c6f4),
         gradient: v3(0.09, -0.13, 0.0),
