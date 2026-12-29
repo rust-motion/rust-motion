@@ -570,10 +570,7 @@ impl GpuBvhSession {
                 "GpuBvhSession only implements AccelBackend::GpuBvh; use MetalRtSession for native MetalRT",
             ));
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
+        let instance = crate::gpu::instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
