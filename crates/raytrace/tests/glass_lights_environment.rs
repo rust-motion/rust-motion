@@ -469,6 +469,21 @@ fn an_absurdly_bright_environment_map_stays_finite() {
 }
 
 #[test]
+fn an_environment_map_over_8192_pixels_wide_is_refused() {
+    let path = std::env::temp_dir().join(format!("rm_env_{}.png", std::process::id()));
+    let load = |width| {
+        image::RgbImage::new(width, 1).save(&path).expect("write");
+        EnvMap::load(&path)
+    };
+    let widest = load(8192);
+    let wider = load(8193);
+    std::fs::remove_file(&path).expect("remove");
+    assert!(widest.is_ok(), "{widest:?}");
+    let error = wider.expect_err("too wide");
+    assert!(error.to_string().contains("environment map"), "{error}");
+}
+
+#[test]
 fn light_through_glass_is_counted_once() {
     // A pane covering the whole sky above the floor and the camera's view of it.
     let tint = v3(0.8, 0.6, 0.4);

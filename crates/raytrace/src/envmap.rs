@@ -10,6 +10,9 @@
 use crate::math::{v3, PI, V3};
 use std::path::Path;
 
+/// An image file wider or taller than this is refused before it is decoded.
+const MAX_SOURCE_SIDE: u32 = 8192;
+
 /// Larger maps are box filtered down to at most this size.
 const MAX_WIDTH: usize = 2048;
 const MAX_HEIGHT: usize = 1024;
@@ -139,17 +142,21 @@ impl EnvMap {
         })
     }
 
-    /// Loads a Radiance `.hdr` map (linear), or a PNG or JPEG (decoded from sRGB).
+    /// Loads a Radiance `.hdr` map (linear), or a PNG or JPEG (decoded from sRGB), of at most
+    /// 8192 pixels a side.
     pub fn load(path: &Path) -> Result<EnvMap, EnvMapError> {
         let read = |source| EnvMapError::Read {
             path: path.display().to_string(),
             source,
         };
-        let image = image::ImageReader::open(path)
+        let mut reader = image::ImageReader::open(path)
             .and_then(|r| r.with_guessed_format())
-            .map_err(|e| read(image::ImageError::IoError(e)))?
-            .decode()
-            .map_err(read)?;
+            .map_err(|e| read(image::ImageError::IoError(e)))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_SOURCE_SIDE);
+        limits.max_image_height = Some(MAX_SOURCE_SIDE);
+        reader.limits(limits);
+        let image = reader.decode().map_err(read)?;
         let linear = matches!(
             image.color(),
             image::ColorType::Rgb32F | image::ColorType::Rgba32F
