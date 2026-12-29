@@ -129,7 +129,8 @@ Version 2 documents do not have words for glass, cutouts or local lights yet. Th
 files and the Rust API.
 
 Where glass solids overlap, the one that a ray entered last is what it travels through; the
-camera is taken to be in air until a ray leaves a solid that it never entered. The primitives of
+camera is taken to be in air, unless a ray leaves a solid before it has entered any. A camera
+inside one solid that is itself inside another is not handled. The primitives of
 one glTF mesh are parts of one solid, so a closed mesh may be split between materials. Solids
 should not share a face: let a liquid overlap its glass slightly, or leave a gap between them.
 
