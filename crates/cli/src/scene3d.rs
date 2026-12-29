@@ -17,14 +17,15 @@ use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
 use rust_motion_raytrace::FrameState;
 use rust_motion_raytrace::{
     analyze_rgb, art, parse_any_document, render_artwork, Artwork, CameraMotion, CameraMove,
-    DocumentError, DocumentFamily, ExtDocument, FrameReport, ParsedDocument, SampleOverrides, Shot,
-    Tier, Timeline, ToneMap,
+    DocumentError, DocumentFamily, EnvMap, ExtDocument, FrameReport, ParsedDocument,
+    SampleOverrides, Shot, Tier, Timeline, ToneMap,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(feature = "gpu")]
@@ -213,6 +214,9 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
             args.seed.unwrap_or(artwork.seed),
         );
         validate_render_budget(rw, rh)?;
+        if let Some(map) = &args.env_map {
+            apply_env_map(&mut artwork, map, args)?;
+        }
         artwork.grade.exposure *= args.exposure;
         artwork.camera.aperture *= args.aperture;
         let (rendered, device_label) = match args.backend {
@@ -254,6 +258,9 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
                 args.seed.unwrap_or(artwork.seed),
             );
             validate_render_budget(rw, rh)?;
+            if let Some(map) = &args.env_map {
+                apply_env_map(&mut artwork, map, args)?;
+            }
             artwork.grade.exposure *= args.exposure;
             artwork.camera.aperture *= args.aperture;
             let (rendered, device_label) = match args.backend {
@@ -288,6 +295,12 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
             Ok(())
         }
         ParsedDocument::Gpu(ext) => {
+            if args.env_map.is_some() {
+                return Err(Scene3dFailure::validation(
+                    ENV_MAP_NEEDS_PATH_TRACER,
+                    "invalid_value",
+                ));
+            }
             run_inspect_gpu_doc(args, *ext, name, tier, overrides, started, json_mode)
         }
     }
@@ -643,8 +656,29 @@ fn validate_render_args(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> 
             "invalid_value",
         ));
     }
+    if args
+        .env_intensity
+        .is_some_and(|v| !v.is_finite() || v < 0.0)
+    {
+        return Err(Scene3dFailure::validation(
+            "--env-intensity must be a finite value >= 0",
+            "invalid_value",
+        ));
+    }
+    if args.env_rotation.is_some_and(|v| !v.is_finite()) {
+        return Err(Scene3dFailure::validation(
+            "--env-rotation must be a finite number of degrees",
+            "invalid_value",
+        ));
+    }
     if let Some(preset) = args.preset {
         if is_gpu_preset(preset) {
+            if args.env_map.is_some() {
+                return Err(Scene3dFailure::validation(
+                    ENV_MAP_NEEDS_PATH_TRACER,
+                    "invalid_value",
+                ));
+            }
             if args.noise.is_some()
                 || args.depth.is_some()
                 || args.multi_ggx
@@ -1279,6 +1313,12 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
             )
         }
         ParsedDocument::Gpu(ext) => {
+            if args.env_map.is_some() {
+                return Err(Scene3dFailure::validation(
+                    ENV_MAP_NEEDS_PATH_TRACER,
+                    "invalid_value",
+                ));
+            }
             if args.noise.is_some()
                 || args.depth.is_some()
                 || args.multi_ggx
@@ -1488,11 +1528,7 @@ impl AnimBackendSession {
                         &grade,
                         *denoise,
                     )
-                    .map_err(|msg| Scene3dFailure {
-                        exit_code: EXIT_GENERAL_ERROR,
-                        message: msg.to_string(),
-                        code: Some("material_graph_unsupported"),
-                    })?;
+                    .map_err(gpu_render_failure)?;
                 Ok(rust_motion_raytrace::Rendered {
                     rgb: out.rgb,
                     width: out.width,
@@ -1637,21 +1673,13 @@ fn render_scene_gpu_bvh(
             let session = GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?;
             session
                 .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
-                .map_err(|msg| Scene3dFailure {
-                    exit_code: EXIT_GENERAL_ERROR,
-                    message: msg.to_string(),
-                    code: Some("material_graph_unsupported"),
-                })?
+                .map_err(gpu_render_failure)?
         }
         Scene3dBackend::Optix => {
             let session = GpuBvhSession::new(AccelBackend::Optix).map_err(gpu_failure)?;
             session
                 .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
-                .map_err(|msg| Scene3dFailure {
-                    exit_code: EXIT_GENERAL_ERROR,
-                    message: msg.to_string(),
-                    code: Some("material_graph_unsupported"),
-                })?
+                .map_err(gpu_render_failure)?
         }
         Scene3dBackend::Cpu => unreachable!(),
     };
@@ -1679,6 +1707,27 @@ fn render_scene_gpu_bvh(
         message: format!("backend `{backend:?}` needs a GPU build: rebuild with --features gpu"),
         code: Some("gpu_unavailable"),
     })
+}
+
+const ENV_MAP_NEEDS_PATH_TRACER: &str =
+    "--env-map applies to CPU path-traced documents, hearts and quill";
+
+/// Puts the `--env-map` image around the scene, and returns what identifies it.
+fn apply_env_map(
+    artwork: &mut Artwork,
+    path: &Path,
+    args: &Scene3dRenderArgs,
+) -> Result<String, Scene3dFailure> {
+    let bytes = fs::read(path)
+        .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
+    let mut map = EnvMap::load(path)
+        .map_err(|e| Scene3dFailure::validation(e.to_string(), "invalid_value"))?;
+    let degrees = args.env_rotation.unwrap_or(0.0);
+    map.intensity = args.env_intensity.unwrap_or(1.0);
+    map.rotation = degrees.to_radians();
+    let tag = format!("env-map:{}:{}:{degrees}", sha256_hex(&bytes), map.intensity);
+    artwork.scene.env.map = Some(Arc::new(map));
+    Ok(tag)
 }
 
 fn run_cpu_preset_render(
@@ -1717,6 +1766,12 @@ fn run_cpu_render_inner(
     let started = Instant::now();
     artwork.grade.exposure *= args.exposure;
     artwork.camera.aperture *= args.aperture;
+    // The map is part of what a resumed animation must match, so it joins the source tag.
+    let source_tag = match &args.env_map {
+        Some(path) => format!("{source_tag}\n{}", apply_env_map(&mut artwork, path, args)?),
+        None => source_tag.to_string(),
+    };
+    let source_tag = source_tag.as_str();
 
     let tier = tier_of(args.tier);
     let overrides = SampleOverrides {
@@ -2112,6 +2167,19 @@ fn gpu_failure(error: GpuError) -> Scene3dFailure {
             code: Some("gpu_error"),
         },
         GpuError::Unsupported(_) => Scene3dFailure::validation(error.to_string(), "invalid_value"),
+    }
+}
+
+/// A scene that `gpu-bvh` cannot draw keeps the code it had; other failures are GPU failures.
+#[cfg(feature = "gpu")]
+fn gpu_render_failure(error: GpuError) -> Scene3dFailure {
+    match error {
+        GpuError::Unsupported(message) => Scene3dFailure {
+            exit_code: EXIT_GENERAL_ERROR,
+            message: message.to_string(),
+            code: Some("material_graph_unsupported"),
+        },
+        other => gpu_failure(other),
     }
 }
 

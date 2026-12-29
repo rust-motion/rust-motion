@@ -235,9 +235,9 @@ fn gltf_metallic_roughness_occlusion_alpha_mask_and_uv1_evaluate() {
         hit.material.roughness
     );
     assert!(
-        hit.material.f0 > 0.5,
-        "expected metallic F0 from B channel ~0.8, got {}",
-        hit.material.f0
+        approx(hit.material.metallic, 0.8, 0.03),
+        "expected metallic ~0.8 from B channel, got {}",
+        hit.material.metallic
     );
 }
 
@@ -465,6 +465,7 @@ fn custom_non_lowerable_material_graph_is_rejected_on_gpu() {
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
+        ..rust_motion_raytrace::Material::default()
     };
     builder.instance_with_graphs(
         "tri",
@@ -525,4 +526,147 @@ fn custom_non_lowerable_material_graph_is_rejected_on_gpu() {
     assert!(session
         .try_render_scene(&scene, &cam, &set, &grade, false)
         .is_err());
+}
+
+/// A square in the XY plane of glTF space (facing +Z there, toward the camera side in scene
+/// space), with texture coordinates, using one material.
+fn textured_square(materials: &str, extra: &str) -> String {
+    let mut bin = Vec::new();
+    for f in [
+        -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+    ] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in [0.0_f32, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for i in [0_u16, 1, 2, 0, 2, 3] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          {extra}
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": [{{"mesh": 0}}],
+          {materials},
+          "meshes": [{{"primitives": [{{
+            "attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "indices": 2, "material": 0
+          }}]}}],
+          "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{b64}"}}],
+          "bufferViews": [
+            {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
+            {{"buffer": 0, "byteOffset": 48, "byteLength": 32}},
+            {{"buffer": 0, "byteOffset": 80, "byteLength": 12}}
+          ],
+          "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}},
+            {{"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"}},
+            {{"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+          ]
+        }}"#,
+        bin.len()
+    )
+}
+
+#[test]
+fn transmission_ior_and_volume_extensions_make_glass() {
+    let json = textured_square(
+        r#""materials": [{
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.1},
+            "extensions": {
+              "KHR_materials_transmission": {"transmissionFactor": 0.9},
+              "KHR_materials_ior": {"ior": 1.33},
+              "KHR_materials_volume": {
+                "thicknessFactor": 0.2,
+                "attenuationDistance": 0.5,
+                "attenuationColor": [1.0, 0.5, 0.25]
+              }
+            }
+          }]"#,
+        r#""extensionsRequired": ["KHR_materials_transmission", "KHR_materials_ior",
+                                 "KHR_materials_volume"],"#,
+    );
+    let asset = load_gltf_json(&json).expect("glass glTF loads");
+    let flat = asset.materials[0].flat;
+    assert!(approx(flat.transmission, 0.9, 1e-6));
+    assert!(approx(flat.ior, 1.33, 1e-6));
+    assert!(!flat.thin_walled);
+    // exp(-sigma * distance) gives back the attenuation colour.
+    assert!(approx((-flat.absorption.y * 0.5).exp(), 0.5, 1e-5));
+    assert!(approx((-flat.absorption.z * 0.5).exp(), 0.25, 1e-5));
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    assert!(scene.has_transmission());
+    let lowered = asset.materials[0]
+        .graph
+        .lower_principled()
+        .expect("glass lowers for GPU");
+    assert!(approx(lowered.transmission, 0.9, 1e-6));
+}
+
+#[test]
+fn a_transmission_texture_is_refused_when_required_and_left_opaque_when_not() {
+    let materials = r#""materials": [{
+        "extensions": {
+          "KHR_materials_transmission": {
+            "transmissionFactor": 1.0,
+            "transmissionTexture": {"index": 0}
+          }
+        }
+      }]"#;
+    let required = textured_square(
+        materials,
+        r#""extensionsRequired": ["KHR_materials_transmission"],"#,
+    );
+    let error = load_gltf_json(&required).expect_err("the texture cannot be honoured");
+    assert!(error.to_string().contains("transmissionTexture"), "{error}");
+
+    let optional = textured_square(materials, "");
+    let asset = load_gltf_json(&optional).expect("an optional extension may be skipped");
+    assert_eq!(asset.materials[0].flat.transmission, 0.0);
+}
+
+#[test]
+fn an_unknown_required_extension_is_still_rejected() {
+    let json = textured_square(
+        r#""materials": [{}]"#,
+        r#""extensionsRequired": ["KHR_materials_clearcoat"],"#,
+    );
+    let error = load_gltf_json(&json).expect_err("unsupported");
+    assert!(
+        error.to_string().contains("KHR_materials_clearcoat"),
+        "{error}"
+    );
+}
+
+#[test]
+fn alpha_mask_cuts_the_surface_out_by_its_texture() {
+    // Opaque on the left, transparent on the right.
+    let png = encode_png_rgba8(2, 1, &[255, 255, 255, 255, 255, 255, 255, 0]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let json = textured_square(
+        &format!(
+            r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+               "textures": [{{"source": 0}}],
+               "materials": [{{
+                 "alphaMode": "MASK",
+                 "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}
+               }}]"#
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("masked glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    assert!(scene.has_cutouts());
+    let toward = v3(0.0, 1.0, 0.0);
+    let left = scene
+        .intersect(v3(-0.5, -3.0, 0.0), toward)
+        .expect("opaque half");
+    assert!(approx(left.t, 3.0, 1e-4), "{}", left.t);
+    assert!(
+        scene.intersect(v3(0.5, -3.0, 0.0), toward).is_none(),
+        "the transparent half is not there"
+    );
 }

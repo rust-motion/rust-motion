@@ -4,11 +4,13 @@
 
 ### Breaking changes
 
+- **`rust-motion-raytrace` material and scene types have new fields** (3D is a preview): `Material` adds `metallic`, `transmission`, `ior`, `absorption`, `thin_walled` and `unlit` and implements `Default`, so struct literals need `..Material::default()`; its `f0` is now the reflectance of the dielectric surface only. `LoweredMaterial` adds `transmission`, `ior` and `alpha_factor`, `SurfaceSample` adds `ior`, `MaterialGraph` adds `cutout`, `Hit` adds `front_face`, `Scene` adds `lights` and `Environment` adds `map`. `GpuBvhSession::try_render_scene` and `try_render_flattened` return `GpuError` instead of `&'static str`.
 - **3D viewports use physically based shading**: `Scene3D` content looks different. The CPU reference renderer resolves visibility with a depth buffer and 4× MSAA instead of drawing whole faces from back to front, shades every pixel with a GGX metallic/roughness model plus emissive light instead of one flat colour per face, clips faces at the near plane instead of dropping them, and draws shadows for lights with `casts_shadows`. Unlit materials cast no shadows, `MatCap` materials draw as a matte tint, wireframes are unlit, and a viewport no longer draws outside its rectangle. Planes, spheres, cylinders and tori have at most 1,024 segments in each direction. See [3D scene rendering](docs/user-guide/scene3d-rendering.md) and [ADR 0013](docs/adr/0013-scene3d-reference-rasterizer.md).
 - **`rust-motion validate-project` and `render-project` exit with 4 for a project that they reject**, as the [exit code contract](docs/user-guide/cli.md#1-exit-code-contract) and `validate` do; they exited with 1. A script that compares with 1 has to compare with 4, or with anything but 0. `render-project` also looks up the composition of every clip on the timeline before it renders.
 
 ### Added
 
+- **Glass, metals, cutouts, local lights and environment maps in the 3D path tracer**, on the `cpu`, `gpu-bvh` and `metal-rt` backends: rough dielectric transmission with refraction and absorption (thin-walled or solid), metals that reflect their own colour, alpha-mask cutouts, point, spot, directional and rectangular area lights, and importance-sampled equirectangular environment maps of up to 8192 pixels a side. Shadows through glass are straight and tinted; there are no caustics. Metal is opaque whatever its transmission. `gpu-bvh` compiles only the parts of its shader that a scene uses; on the Windows software adapter (WARP), whose compiler crashes on them, it refuses glass, environment maps and cutouts. `scene3d render` and `inspect` take `--env-map`, `--env-intensity` and `--env-rotation` for path-traced scenes. The glTF importer reads `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_volume` and `alphaMode: MASK`; a material with a `transmissionTexture` stays opaque, and a file that requires the extension for one is refused. See [Path-traced rendering](docs/user-guide/scene3d-render.md#materials-lights-and-environment).
 - **Pure-Rust glTF 2.0 importer, typed Material Graph IR, Animation Mixer and Skeletal Rigging (`rust-motion-raytrace`)**:
   - Added `gltf` (`load_gltf_json` for embedded `data:` base64 buffers, `load_glb` for binary GLB containers, and `GltfAsset::build_scene` / `default_camera`) supporting meshes (`POSITION`, `NORMAL`, `TEXCOORD_0`, `TANGENT`, `JOINTS_0`, `WEIGHTS_0`, `indices`), morph targets, PBR metallic-roughness materials, skins, node hierarchies and `STEP`/`LINEAR`/`CUBICSPLINE` animation clips with explicit size/bounds limits.
   - Added optional `uv` / `tangent` attributes and `MeshData::compute_tangents()`, plus `material_graph` (`TextureImage` with `Repeat`/`ClampToEdge`/`MirroredRepeat`, bilinear filtering, sRGB/linear loaders and tangent-space normal mapping; `MaterialGraph` typed DAG with cycle/type/texture validation and `compile_to_material`).
@@ -50,6 +52,10 @@
 
 ### Fixed
 
+- **glTF metals render as coloured metal** in the 3D path tracer: they reflect their base colour and have no diffuse layer.
+- **The CPU path tracer overflowed its stack** on a scene without any instance.
+- **`metal-rt` read past the end of short buffers**, and bound a buffer too small for the shader in a scene without instances.
+- **A cached 3D session kept old data** when only a material graph changed, and a cached `metal-rt` session also when a texture changed its pixels but not its size, or a mesh only its texture coordinates or tangents.
 - **GPU backends lost content under a moved null object**: inside a translucent or effect layer that is drawn on the CPU for the GPU, a `NullObject`'s transform was left out of the region to draw, so the content it moved was cut off or missing.
 - **Metal backend aborted the process** for a frame with a side over 16,384 pixels. It now returns an error.
 - **`wgpu` could draw a frame from the plan of another scene** when the two differed only in non-finite numbers (NaN or infinity).

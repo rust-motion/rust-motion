@@ -790,7 +790,7 @@ pub enum Scene3dBackend {
     /// Unified cross-vendor WGSL TLAS+BLAS SAH-BVH path tracer (`--features gpu`).
     #[value(name = "gpu-bvh", alias = "gpu")]
     GpuBvh,
-    /// Reserved for native Apple Silicon MetalRT hardware acceleration (not yet implemented).
+    /// Apple Silicon hardware ray tracing with MetalRT (`--features metal`).
     #[value(name = "metal-rt")]
     MetalRt,
     /// Reserved for NVIDIA OptiX hardware acceleration (not yet implemented).
@@ -896,7 +896,21 @@ pub struct Scene3dRenderArgs {
     #[arg(long, default_value_t = 18)]
     pub crf: u32,
 
-    /// Path-tracing backend for CPU-oracle scenes: cpu (default), gpu-bvh (wgpu compute BVH).
+    /// Equirectangular image (Radiance .hdr, PNG or JPEG) that replaces the sky and lights a
+    /// path-traced scene. The up axis is +Z and the middle column looks along +Y.
+    #[arg(long, value_name = "PATH")]
+    pub env_map: Option<PathBuf>,
+
+    /// Factor on every texel of the environment map (default 1).
+    #[arg(long, requires = "env_map")]
+    pub env_intensity: Option<f32>,
+
+    /// Turns the environment map counter-clockwise about the up axis, in degrees.
+    #[arg(long, requires = "env_map", allow_negative_numbers = true)]
+    pub env_rotation: Option<f32>,
+
+    /// Path-tracing backend for CPU-oracle scenes: cpu (default), gpu-bvh (wgpu compute BVH)
+    /// or metal-rt (Apple ray-tracing hardware).
     #[arg(long, value_enum, default_value_t = Scene3dBackend::Cpu)]
     pub backend: Scene3dBackend,
 
@@ -933,6 +947,9 @@ impl Scene3dRenderArgs {
             keep_frames: false,
             resume: false,
             crf: 18,
+            env_map: None,
+            env_intensity: None,
+            env_rotation: None,
             backend: Scene3dBackend::Cpu,
             out,
         }

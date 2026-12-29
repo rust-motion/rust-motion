@@ -10,7 +10,7 @@ readme.workspace   = true
 
 [dependencies]
 base64     = { workspace = true }
-image      = { workspace = true }
+image      = { workspace = true, features = ["hdr"] }
 libm       = { workspace = true }
 rayon      = { workspace = true }
 serde      = { workspace = true }
@@ -35,6 +35,7 @@ metal-rt = ["gpu", "dep:metal"]
 
 [dev-dependencies]
 criterion = { workspace = true }
+naga = { workspace = true }
 
 [[bench]]
 name    = "micro"
