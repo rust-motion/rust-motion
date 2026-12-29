@@ -147,6 +147,18 @@ sized to the model.
 does, and the lights are added to the studio environment. Textures are read from `TEXCOORD_0`
 only. Vertex colours are not read.
 
+Khronos' official [sample models](https://github.com/KhronosGroup/glTF-Sample-Assets) are not
+part of this repository. A script downloads a pinned set of them to try the importer with:
+
+```bash
+python3 scripts/samples/fetch_khronos.py    # into target/khronos-samples
+cargo run --release -p rust-motion-cli -- scene3d render \
+  target/khronos-samples/DamagedHelmet.glb --width 640 --height 360 -o out/helmet.png
+```
+
+Each model keeps its own license, which the script prints; DamagedHelmet includes CC-BY-NC-4.0
+work, which may not be used commercially.
+
 `--env-map` takes an equirectangular image for `hearts`, `quill` and version 2 CPU documents, up
 to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG or JPEG is decoded
 from sRGB. +Z is up, the top row is the zenith and the middle column looks along +Y.
