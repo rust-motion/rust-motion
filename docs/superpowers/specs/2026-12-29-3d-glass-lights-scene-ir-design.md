@@ -31,15 +31,21 @@ importing `.blend` files, binary assets in the repository.
   internal reflection, Beer-Lambert absorption inside a solid. A thin wall passes light
   straight through.
 - **Shadows through glass** are straight and tinted. This is an approximation without
-  caustics. To avoid counting a light twice, a path that leaves a diffuse surface and then
-  crosses glass does not collect sampled lights again.
+  caustics. A light that a bent ray can also find (softbox, environment map, area light) must
+  not count twice: past glass such a shadow ray adds only the diffuse share, and the bent ray
+  adds the specular share. Lights no ray can hit (point, spot, directional) keep both shares,
+  and give glass surfaces highlights through a rough reflection lobe.
+- **Metal is opaque**: the effective transmission is `transmission × (1 − metallic)`.
+- **The last bounce** is followed, when the scene has an environment map or area lights, by one
+  segment that only collects them, so that both sampling strategies are complete at any depth.
 - **Alpha mask** is a cutout applied during intersection, for camera and shadow rays alike.
 - **Lights**: point, spot, directional and rectangular area lights with next-event
   estimation. Point and spot lights take inverse-square falloff or a ranged falloff that
   matches `Scene3D`. Area lights are visible in reflections, not to the camera, and do not
   block light.
 - **Environment maps**: equirectangular HDR, +Z up, importance sampled from luminance times
-  `sin(theta)`, combined with BSDF sampling by multiple importance sampling.
+  `sin(theta)`, combined with BSDF sampling by multiple importance sampling. Files are limited
+  to 8192 pixels a side, and texels are clamped to a finite range.
 - **GPU**: `gpu-bvh` stays within eight storage buffers, so lights and the environment share
   its texture data buffer; `metal-rt` gives them a buffer of their own and applies cutouts in
   an intersection function.

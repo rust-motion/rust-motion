@@ -111,8 +111,8 @@ GPU backends with the CPU reference.
 
 | Feature | What it does | How a scene gets it |
 |---|---|---|
-| Glass | Rough dielectric with refraction, total internal reflection and absorption inside a solid; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
-| Metal | Reflects its own colour, without a diffuse layer | `Material::metallic`; glTF `metallicFactor` |
+| Glass | Rough dielectric with refraction, total internal reflection, highlights from the lights and absorption inside a solid; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
+| Metal | Reflects its own colour, without a diffuse layer; opaque whatever its transmission | `Material::metallic`; glTF `metallicFactor` |
 | Cutout | Points whose alpha is below the cutoff are not there, for camera and shadow rays | `MaterialGraph::cutout`; glTF `alphaMode: MASK` |
 | Unlit | Shows the base colour as it is | `Material::unlit` |
 | Local lights | Point, spot, directional and rectangular area lights | `SceneBuilder::light` |
@@ -121,11 +121,11 @@ GPU backends with the CPU reference.
 Version 2 documents do not have words for glass, cutouts or local lights yet. They come from glTF
 files and the Rust API.
 
-`--env-map` takes an equirectangular image for `hearts`, `quill` and version 2 CPU documents. A
-Radiance `.hdr` file is read as linear light; a PNG or JPEG is decoded from sRGB. +Z is up, the
-top row is the zenith and the middle column looks along +Y. `--env-intensity` multiplies the map
-and `--env-rotation` turns it about the up axis, in degrees. The softboxes of the look stay in
-the scene.
+`--env-map` takes an equirectangular image for `hearts`, `quill` and version 2 CPU documents, up
+to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG or JPEG is decoded
+from sRGB. +Z is up, the top row is the zenith and the middle column looks along +Y.
+`--env-intensity` multiplies the map and `--env-rotation` turns it about the up axis, in degrees.
+The softboxes of the look stay in the scene.
 
 ```bash
 cargo run --release -p rust-motion-cli -- scene3d render --preset hearts \
@@ -133,7 +133,9 @@ cargo run --release -p rust-motion-cli -- scene3d render --preset hearts \
 ```
 
 Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
-taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced.
+taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced. A glTF
+material with a `transmissionTexture` stays opaque, and a file that requires
+`KHR_materials_transmission` for one is refused.
 
 ## Quick start
 
