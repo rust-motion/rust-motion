@@ -70,6 +70,10 @@
       if (!response || !response.ok) {
         // A newer revision is on its way.
         if (response && response.status === 409) return;
+        // Show this revision's preview, not the path-traced picture of an older one.
+        release();
+        frame.src = "/api/scene/frame.png?rev=" + scene.revision + "&load=" + load;
+        note.hidden = false;
         badge.textContent = "Path traced: failed";
         error.textContent = "Path tracing: " + picture;
         error.hidden = false;

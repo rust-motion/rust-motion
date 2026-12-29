@@ -386,6 +386,12 @@ pub fn compile_timeline_frame(
     let mut camera = CameraPose::from(base_camera);
     camera.eye = camera.target + v3(sa * ce * new_dist, se * new_dist, ca * ce * new_dist);
     camera.focus = new_dist;
+    // The camera turns about the vertical as a whole. Without its up direction turning too, a
+    // view from straight above would not change.
+    let turn = cam_around_deg.to_radians();
+    let (st, ct) = (libm::sinf(turn), libm::cosf(turn));
+    let up = camera.up;
+    camera.up = v3(up.x * ct + up.z * st, up.y, up.z * ct - up.x * st);
 
     Ok(EvaluatedFrame {
         frame,

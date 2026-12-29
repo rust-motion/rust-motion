@@ -175,13 +175,20 @@ The path tracer reads the same document as the preview and frames it the same wa
 - A directional or point light is about as bright as in the preview, and a point light keeps its
   `range`. Ambient light becomes light from the sky, so it is shadowed where the sky is hidden.
 - The `background` colour is seen by the camera and reflected by nothing; it lights nothing.
-- With `"lights": []` the colours are drawn as they are, as in the preview.
-- A translucent colour, of a material or the background, is refused: the error names it. Use the
-  preview for such a scene.
+- Without a `background` colour the camera sees that sky, where the preview leaves the picture
+  transparent.
+- No tone curve is applied (`--tonemap standard`), so colours come out as in the preview and light
+  brighter than the screen is clipped. With `"lights": []` the colours are drawn as they are.
+- A flat surface, such as a plane, is seen from both sides; the preview hides its back.
+- A translucent colour, of a material or the background, is refused, and so is a camera `near` or
+  `far` that would cut into the scene: the error names it. Use the preview for such a scene.
+
+The command line traces on the CPU unless `--backend` says otherwise. The studio and the MCP
+server take the fastest backend that starts when none is named.
 
 | Backend | Runs on | Needs |
 |---|---|---|
-| `cpu` (default) | every machine; the [reference](../adr/0014-cpu-ray-tracer-is-the-3d-oracle.md) | |
+| `cpu` | every machine; the [reference](../adr/0014-cpu-ray-tracer-is-the-3d-oracle.md) | |
 | `gpu-bvh` | a GPU through `wgpu` | the `gpu` feature, which `rust-motion-cli` has by default |
 | `metal-rt` | Apple ray-tracing hardware | macOS and the `metal` feature |
 
@@ -212,7 +219,8 @@ the same state, and [the CLI guide](cli.md#scene-mode) describes the WebSocket:
 | `GET /api/scene/frame.png` | the last good picture, or 404 before there is one |
 | `GET /api/scene/path.png` | the same scene path traced, at most 1280 pixels on its longer side |
 
-The **Path traced** switch shows `path.png` after every save. The route takes `?backend=cpu`,
+The **Path traced** switch shows `path.png` after every save. Only the studio's own page, or a
+program that is not a browser, can ask for it. The route takes `?backend=cpu`,
 `gpu-bvh` or `metal-rt` (the fastest that starts without it) and `?spp=` from 1 to 1024 (16 on the
 CPU and 64 on a GPU without it). The response names the backend in `x-render-backend`. A scene that
 cannot be path traced answers 422 with the reason, which the page shows over the preview.
@@ -236,7 +244,7 @@ It speaks MCP over standard input and output, so give your client the path of
 
 | Tool | Arguments |
 |---|---|
-| `scene3d_render` | `max_side` (64 to 4096, default 1280); `renderer`: `preview` (default) or `path`; with `path`, `backend`, `spp` (1 to 4096, default 64) and `denoise` |
+| `scene3d_render` | `max_side` (64 to 4096, default 1280); `renderer`: `preview` (default) or `path`; with `path`, `backend` (the fastest that starts), `spp` (1 to 4096, default 64) and `denoise` |
 | `scene3d_export` | `output_path`, a new `.png` or `.mp4` file; `backend`, `spp`, `max_side`, `denoise`; for a video `duration` (up to 60 s, default 4), `fps` (1 to 60, default 30) and `orbit_deg` (default 360) |
 
 `scene3d_export` never overwrites a file. It renders every frame before it answers.

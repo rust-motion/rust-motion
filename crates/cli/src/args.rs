@@ -779,6 +779,8 @@ pub enum Scene3dToneMap {
     Agx,
     /// Blender 4.x AgX with the Punchy contrast/saturation look.
     AgxPunchy,
+    /// No curve: brighter than the screen shows is clipped, as in the preview renderer.
+    Standard,
 }
 
 /// Which renderer draws a version 1 scene document.
@@ -861,9 +863,10 @@ pub struct Scene3dRenderArgs {
     #[arg(long)]
     pub denoise: bool,
 
-    /// Tone-mapping curve: neutral (default), agx or agx-punchy (Blender 4.x AgX).
-    #[arg(long, value_enum, default_value_t = Scene3dToneMap::Neutral)]
-    pub tonemap: Scene3dToneMap,
+    /// Tone-mapping curve: neutral (default), agx, agx-punchy (Blender 4.x AgX) or standard (no
+    /// curve, the default for a version 1 scene document).
+    #[arg(long, value_enum)]
+    pub tonemap: Option<Scene3dToneMap>,
 
     /// Enable multi-scattering GGX energy compensation on the CPU path tracer (Cycles `multi_ggx`).
     #[arg(long, default_value_t = false)]
@@ -951,7 +954,7 @@ impl Scene3dRenderArgs {
             exposure: 1.0,
             aperture: 1.0,
             denoise: false,
-            tonemap: Scene3dToneMap::Neutral,
+            tonemap: None,
             multi_ggx: false,
             shadow_terminator: 0.0,
             duration: None,

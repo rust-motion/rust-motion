@@ -13,6 +13,8 @@
 //!   the preview, it casts shadows.
 //! - A solid background is what the camera sees behind the scene. Without one it sees the sky.
 //! - Without any light, surfaces keep their flat colour.
+//! - No tone curve is applied: colours brighter than the screen shows are clipped, as in the
+//!   preview.
 
 use crate::art::Artwork;
 use crate::lights::{Falloff, Light};
@@ -24,7 +26,8 @@ use rust_motion_rasterizer::mesh3d::{Mat4, Vec3};
 use rust_motion_rasterizer::scene::Color;
 use rust_motion_rasterizer::scene3d::document::ResolvedScene;
 use rust_motion_rasterizer::scene3d::{
-    triangulate, Light3DType, Material3D, Node3D, Scene3DBackground, Scene3DCamera, Scene3DLight,
+    triangulate, Geometry3D, Light3DType, Material3D, Node3D, Scene3DBackground, Scene3DCamera,
+    Scene3DLight,
 };
 
 /// The smallest roughness the preview draws.
@@ -76,9 +79,14 @@ fn linear(c: Color) -> V3 {
 pub fn artwork(resolved: &ResolvedScene) -> Result<Artwork, Unsupported> {
     let scene = &resolved.scene;
     let mut builder = SceneBuilder::new();
-    let lit = !scene.lights.is_empty();
+    let mut nodes = Nodes {
+        builder: &mut builder,
+        meshes: Vec::new(),
+        clip: Clip::of(&scene.camera),
+        lit: !scene.lights.is_empty(),
+    };
     for (index, node) in scene.nodes.iter().enumerate() {
-        add_node(&mut builder, node, index, Mat4::IDENTITY, lit)?;
+        nodes.add(node, index, Mat4::IDENTITY)?;
     }
 
     let mut sky = V3::ZERO;
@@ -106,7 +114,7 @@ pub fn artwork(resolved: &ResolvedScene) -> Result<Artwork, Unsupported> {
             bloom: 0.0,
             vignette: 0.0,
             saturation: 1.0,
-            tonemap: ToneMap::Neutral,
+            tonemap: ToneMap::Standard,
         },
         width: resolved.viewport.width as usize,
         height: resolved.viewport.height as usize,
@@ -114,38 +122,112 @@ pub fn artwork(resolved: &ResolvedScene) -> Result<Artwork, Unsupported> {
     })
 }
 
-fn add_node(
-    builder: &mut SceneBuilder,
-    node: &Node3D,
-    index: usize,
-    parent: Mat4,
+/// The way from `from` to `to`.
+fn between(from: Vec3, to: Vec3) -> Vec3 {
+    Vec3::new(to.x - from.x, to.y - from.y, to.z - from.z)
+}
+
+/// The preview's near and far planes, which the path tracer does not have.
+struct Clip {
+    eye: Vec3,
+    forward: Vec3,
+    near: f32,
+    far: f32,
+}
+
+impl Clip {
+    fn of(camera: &Scene3DCamera) -> Self {
+        Self {
+            eye: camera.position,
+            forward: between(camera.position, camera.target).normalize(),
+            near: camera.near_clip,
+            far: camera.far_clip,
+        }
+    }
+
+    /// The plane that would cut away part of a surface at `points`.
+    fn cutting(&self, world: &Mat4, points: &[Vec3]) -> Option<&'static str> {
+        points.iter().find_map(|&point| {
+            let depth = between(self.eye, world.transform_point(point)).dot(self.forward);
+            if depth > 0.0 && depth < self.near {
+                Some("a near plane that cuts the scene")
+            } else if depth > self.far {
+                Some("a far plane that cuts the scene")
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// A geometry that has been added, so that nodes that share it share its mesh.
+struct Added<'a> {
+    geometry: &'a Geometry3D,
+    /// `None` for a geometry without a triangle.
+    mesh: Option<usize>,
+    points: Vec<Vec3>,
+}
+
+struct Nodes<'a, 'b> {
+    builder: &'b mut SceneBuilder,
+    meshes: Vec<Added<'a>>,
+    clip: Clip,
     lit: bool,
-) -> Result<(), Unsupported> {
-    if !node.visible {
-        return Ok(());
-    }
-    let name = node.id.clone().unwrap_or_else(|| format!("node_{index}"));
-    if node.instancing.is_some() {
-        return Err(unsupported(name, "an instancing buffer"));
-    }
-    let world = node.world_matrix(&parent);
-    let material = material(&node.material, lit).map_err(|what| unsupported(&name, what))?;
-    let triangles = triangulate(&node.geometry.to_mesh());
-    if !triangles.indices.is_empty() {
-        let mut data = MeshData::default();
-        for (&p, &n) in triangles.positions.iter().zip(&triangles.normals) {
-            data.push(z_up(p), z_up(n));
+}
+
+impl<'a> Nodes<'a, '_> {
+    fn add(&mut self, node: &'a Node3D, index: usize, parent: Mat4) -> Result<(), Unsupported> {
+        if !node.visible {
+            return Ok(());
         }
-        for &t in triangles.indices.as_chunks::<3>().0 {
-            data.tri(t[0], t[1], t[2], 0);
+        let name = node.id.clone().unwrap_or_else(|| format!("node_{index}"));
+        if node.instancing.is_some() {
+            return Err(unsupported(name, "an instancing buffer"));
         }
-        let mesh = builder.mesh(data);
-        builder.instance_named(name, mesh, placement(&world), vec![material]);
+        let world = node.world_matrix(&parent);
+        let material =
+            material(&node.material, self.lit).map_err(|what| unsupported(&name, what))?;
+        let added = self.mesh(&node.geometry);
+        if let Some(mesh) = self.meshes[added].mesh {
+            if let Some(what) = self.clip.cutting(&world, &self.meshes[added].points) {
+                return Err(unsupported("camera", what));
+            }
+            self.builder
+                .instance_named(name, mesh, placement(&world), vec![material]);
+        }
+        for child in &node.children {
+            self.add(child, index, world)?;
+        }
+        Ok(())
     }
-    for child in &node.children {
-        add_node(builder, child, index, world, lit)?;
+
+    /// Where `geometry` is among the added ones, adding it first if it is new.
+    fn mesh(&mut self, geometry: &'a Geometry3D) -> usize {
+        if let Some(found) = self
+            .meshes
+            .iter()
+            .position(|added| added.geometry == geometry)
+        {
+            return found;
+        }
+        let triangles = triangulate(&geometry.to_mesh());
+        let mesh = (!triangles.indices.is_empty()).then(|| {
+            let mut data = MeshData::default();
+            for (&p, &n) in triangles.positions.iter().zip(&triangles.normals) {
+                data.push(z_up(p), z_up(n));
+            }
+            for &t in triangles.indices.as_chunks::<3>().0 {
+                data.tri(t[0], t[1], t[2], 0);
+            }
+            self.builder.mesh(data)
+        });
+        self.meshes.push(Added {
+            geometry,
+            mesh,
+            points: triangles.positions,
+        });
+        self.meshes.len() - 1
     }
-    Ok(())
 }
 
 /// The document's object-to-world matrix, for a mesh whose vertices are already turned +Z up.

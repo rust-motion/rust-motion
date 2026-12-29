@@ -251,3 +251,27 @@ async fn the_scene_page_offers_the_path_view() {
     assert!(page.contains("/api/scene/path.png"));
     assert!(!page.contains("innerHTML"));
 }
+
+#[tokio::test]
+async fn another_site_cannot_ask_for_the_path_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = studio_of(&dir, &scene("#ff0000")).await;
+
+    // A browser says where a request for a picture comes from, although it sends no Origin.
+    for (site, status) in [
+        ("cross-site", 403),
+        ("same-site", 403),
+        ("same-origin", 200),
+        ("none", 200),
+    ] {
+        let response = reqwest::Client::new()
+            .get(format!(
+                "http://{address}/api/scene/path.png?backend=cpu&spp=1"
+            ))
+            .header("sec-fetch-site", site)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{site}");
+    }
+}

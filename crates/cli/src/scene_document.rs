@@ -9,6 +9,7 @@ use rust_motion_rasterizer::security::{MediaRoot, MediaRootError};
 use rust_motion_raytrace::Artwork;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -95,15 +96,21 @@ pub(crate) fn path_scene(text: &str, folder: &Path) -> Result<PathScene, DrawErr
     let document = Scene3DDocument::from_json(text)?;
     let mut models = ModelCache::default();
     let mut source_tag = format!("document:{text}");
+    let mut tagged = HashSet::new();
     let resolved = resolve(&document, &mut |path: &str| {
         let file = model_file(folder, path)?;
-        let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
-        let digest: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        source_tag.push_str(&format!("\nmodel:{path}:{digest}"));
-        models.read(&file)
+        // Decoded before it is read for the tag: decoding refuses what must not be read, such
+        // as a FIFO or a file too large to hold.
+        let mesh = models.read(&file)?;
+        if tagged.insert(path.to_string()) {
+            let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            source_tag.push_str(&format!("\nmodel:{path}:{digest}"));
+        }
+        Ok(mesh)
     })?;
     let artwork = rust_motion_raytrace::scene_document::artwork(&resolved)
         .map_err(|error| DrawError::coded("unsupported", error))?;
@@ -148,7 +155,7 @@ pub(crate) fn model_file(folder: &Path, path: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{draw_scene, is_path_tracer_document};
+    use super::{draw_scene, is_path_tracer_document, path_scene};
     use std::path::Path;
 
     #[test]
@@ -175,5 +182,29 @@ mod tests {
             message.starts_with("[unsupported_version]") && message.contains("path-traced"),
             "{message}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_a_model_is_refused_and_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("fifo.gltf"))
+            .status();
+        assert!(made.unwrap().success());
+        let folder = dir.path().to_path_buf();
+        let (send, receive) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let text = r#"{"nodes":[{"id":"a","shape":{"type":"gltf","path":"fifo.gltf"}}]}"#;
+            let outcome = path_scene(text, &folder).map(|_| ());
+            let _ = send.send(outcome.map_err(|failure| failure.message));
+        });
+        let outcome = receive
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("it is waiting on the FIFO");
+
+        let message = outcome.expect_err("a FIFO is no model");
+        assert!(message.contains("not a file"), "{message}");
     }
 }

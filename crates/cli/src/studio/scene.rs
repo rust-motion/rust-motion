@@ -6,7 +6,7 @@ use super::MAX_REQUEST_BYTES;
 use crate::scene_document::{draw_scene, model_file, scene_folder};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
@@ -278,7 +278,23 @@ struct PathQuery {
 /// The most samples per pixel a request may ask for.
 const MAX_SPP: u32 = 1024;
 
-async fn path_frame(State(scene): State<SceneState>, Query(query): Query<PathQuery>) -> Response {
+async fn path_frame(
+    State(scene): State<SceneState>,
+    Query(query): Query<PathQuery>,
+    headers: HeaderMap,
+) -> Response {
+    // A picture on another site's page sends no Origin, and rendering one is expensive. A
+    // browser says where such a request comes from.
+    let elsewhere = headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none");
+    if elsewhere {
+        return super::error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the request does not come from the studio's own page",
+        );
+    }
     let invalid = |why: &str| super::error_response(StatusCode::BAD_REQUEST, "invalid_value", why);
     let backend = match query.backend.as_deref().map(TraceBackend::parse) {
         None => None,

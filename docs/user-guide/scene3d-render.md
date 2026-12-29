@@ -366,7 +366,8 @@ All four GPU SDF artworks now have editable coordinate-free version 2 JSON docum
 - [`examples/3d/cyberdeck.json`](../../examples/3d/cyberdeck.json) — `cyberdeck` (`crt_retro`:
   3D wireframe corridor, volumetric cumulus clouds, 8 live curved CRT monitors and backlit console)
 
-`scene3d render` also accepts `--tonemap neutral|agx|agx-punchy` (Blender 4.x AgX) across all
+`scene3d render` also accepts `--tonemap neutral|agx|agx-punchy|standard` (Blender 4.x AgX;
+`standard` applies no curve, and is the default for a version 1 scene document) across all
 renderers, plus `--multi-ggx` and `--shadow-terminator <0..1>` on the CPU path tracer. Tier-scaled
 MP4 outputs automatically round odd dimensions up to even values for H.264 YUV420.
 

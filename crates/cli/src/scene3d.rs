@@ -191,7 +191,7 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
         scale: args.scale,
         width: args.width,
         height: args.height,
-        tonemap: Some(tonemap_of(args.tonemap)),
+        tonemap: Some(tonemap_or_neutral(args.tonemap)),
         exposure: None,
         multi_ggx: args.multi_ggx.then_some(true),
         shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
@@ -328,7 +328,7 @@ fn run_inspect_gpu_preset(
         seed,
         exposure: args.exposure,
         denoise: is_toy_preset(preset) && args.denoise,
-        tonemap: tonemap_of(args.tonemap),
+        tonemap: tonemap_or_neutral(args.tonemap),
     };
     let session = GpuSession::for_preset(gpu_preset_of(preset)).map_err(gpu_failure)?;
     let state = FrameState::default();
@@ -377,7 +377,7 @@ fn run_inspect_gpu_doc(
         exposure: args.exposure,
         denoise: matches!(doc.family, DocumentFamily::Toys | DocumentFamily::Megacity)
             && args.denoise,
-        tonemap: tonemap_of(args.tonemap),
+        tonemap: tonemap_or_neutral(args.tonemap),
     };
     let session = GpuSession::for_document(&doc).map_err(gpu_failure)?;
     let state = FrameState::default();
@@ -562,7 +562,13 @@ fn tonemap_of(t: Scene3dToneMap) -> ToneMap {
         Scene3dToneMap::Neutral => ToneMap::Neutral,
         Scene3dToneMap::Agx => ToneMap::Agx,
         Scene3dToneMap::AgxPunchy => ToneMap::AgxPunchy,
+        Scene3dToneMap::Standard => ToneMap::Standard,
     }
+}
+
+/// The curve of a render that has none of its own.
+fn tonemap_or_neutral(tonemap: Option<Scene3dToneMap>) -> ToneMap {
+    tonemap.map_or(ToneMap::Neutral, tonemap_of)
 }
 
 fn round_even(n: usize) -> usize {
@@ -1851,7 +1857,7 @@ fn run_cpu_render_inner(
         scale: args.scale,
         width: args.width,
         height: args.height,
-        tonemap: Some(tonemap_of(args.tonemap)),
+        tonemap: args.tonemap.map(tonemap_of),
         exposure: None,
         multi_ggx: args.multi_ggx.then_some(true),
         shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
@@ -2003,7 +2009,7 @@ fn run_cpu_render_inner(
         use_denoise,
         overrides.depth,
         overrides.noise,
-        tonemap_of(args.tonemap),
+        args.tonemap.map_or(artwork.grade.tonemap, tonemap_of),
         args.multi_ggx,
         args.shadow_terminator,
         &tl,
@@ -2345,7 +2351,7 @@ fn run_gpu_common(
         scale: args.scale,
         width: args.width,
         height: args.height,
-        tonemap: Some(tonemap_of(args.tonemap)),
+        tonemap: Some(tonemap_or_neutral(args.tonemap)),
         exposure: None,
         multi_ggx: None,
         shadow_terminator: None,
@@ -2368,7 +2374,7 @@ fn run_gpu_common(
         seed,
         exposure: args.exposure,
         denoise,
-        tonemap: tonemap_of(args.tonemap),
+        tonemap: tonemap_or_neutral(args.tonemap),
     };
     let session = match &kind {
         GpuRenderKind::Preset(p) => GpuSession::for_preset(*p),
@@ -2480,7 +2486,7 @@ fn run_gpu_common(
         denoise,
         None,
         None,
-        tonemap_of(args.tonemap),
+        tonemap_or_neutral(args.tonemap),
         false,
         0.0,
         &tl,

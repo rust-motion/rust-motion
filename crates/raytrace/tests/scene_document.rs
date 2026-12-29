@@ -414,3 +414,99 @@ fn only_a_gpu_tracer_denoises() {
         assert_ne!(tracer.render(&art, &settings, true).unwrap(), raw);
     }
 }
+
+#[test]
+fn flat_colours_come_out_as_the_preview_draws_them() {
+    for (background, colour) in [
+        ("#202020", "#808080"),
+        ("#1a1a2e", "#ff0000"),
+        ("#ffffff", "#10304f"),
+    ] {
+        let scene = resolved(json!({
+            "viewport": { "width": 32, "height": 24 },
+            "background": background,
+            "lights": [],
+            "nodes": [ { "id": "block", "shape": { "type": "box", "size": [1.0, 1.0, 1.0] },
+                         "material": { "color": colour } } ]
+        }));
+        let picture = render_png(&scene, None).expect("the preview draws");
+        let expected = image::load_from_memory(&picture.png).unwrap().to_rgb8();
+        let art = artwork(&scene).expect("path traced");
+        let settings = Tier::Final.settings(32, 24, art.seed);
+        let mut tracer = Tracer::new(TraceBackend::Cpu).unwrap();
+
+        let got = tracer
+            .render(&art, &Settings { spp: 8, ..settings }, false)
+            .unwrap();
+
+        // The backdrop in a corner and the block in the middle.
+        for (x, y) in [(0, 0), (16, 12)] {
+            let pixel = &got[(y * 32 + x) as usize * 3..][..3];
+            let drawn = expected.get_pixel(x, y).0;
+            assert!(
+                pixel.iter().zip(drawn).all(|(&a, b)| a.abs_diff(b) <= 2),
+                "{background} {colour} at {x},{y}: {pixel:?} for {drawn:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn orbiting_a_top_view_turns_the_picture() {
+    let top = json!({
+        "camera": { "frame": { "view": "top" } },
+        "nodes": [ { "id": "bar", "shape": { "type": "box", "size": [2.0, 0.2, 0.4] } } ]
+    });
+
+    let (before, after) = moved(top, CameraMove::Orbit, 360.0);
+
+    // A quarter turn about the vertical: the eye stays above, and the picture turns under it.
+    assert_close(after.eye, before.eye);
+    assert!(
+        before.up.dot(after.up).abs() < 1.0e-3,
+        "{before:?} {after:?}"
+    );
+    assert!(after.up.z.abs() < 1.0e-3, "{after:?}");
+}
+
+#[test]
+fn nodes_of_one_geometry_share_a_mesh() {
+    let wedge = |id: &str, x: f32, colour: &str| {
+        json!({ "id": id, "shape": { "type": "gltf", "path": "wedge.glb" },
+                "material": { "color": colour }, "position": [x, 0.0, 0.0] })
+    };
+    let traced = |nodes: Value| {
+        artwork(&resolved(json!({ "nodes": nodes })))
+            .expect("path traced")
+            .scene
+    };
+
+    let one = traced(json!([wedge("a", 0.0, "#ff0000")]));
+    let three = traced(json!([
+        wedge("a", 0.0, "#ff0000"),
+        wedge("b", 2.0, "#00ff00"),
+        wedge("c", 4.0, "#0000ff")
+    ]));
+
+    assert_eq!(three.instance_count(), 3);
+    assert_eq!(three.unique_triangles(), one.unique_triangles());
+}
+
+#[test]
+fn a_clipping_plane_that_cuts_the_scene_is_refused() {
+    let looking = |camera: Value| {
+        resolved(json!({
+            "camera": camera,
+            "nodes": [ { "id": "ball", "shape": { "type": "sphere", "radius": 0.5 } } ]
+        }))
+    };
+    let camera = json!({ "position": [0.0, 0.0, 3.0], "target": [0.0, 0.0, 0.0] });
+    assert!(artwork(&looking(camera.clone())).is_ok());
+
+    for (plane, at) in [("near", 2.8), ("far", 3.0)] {
+        let mut cut = camera.clone();
+        cut[plane] = json!(at);
+        let message = artwork(&looking(cut)).err().expect("refused").to_string();
+        assert!(message.contains(plane), "{message}");
+    }
+}

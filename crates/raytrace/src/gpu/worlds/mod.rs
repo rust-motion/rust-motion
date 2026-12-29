@@ -573,6 +573,7 @@ fn finish_world_cinema(
                 ToneMap::Agx => agx_map(shaded, false),
                 ToneMap::AgxPunchy => agx_map(shaded, true),
                 ToneMap::Neutral => neutral_map(shaded),
+                ToneMap::Standard => shaded,
             };
             let n = (52.982_918 * (0.067_110_56 * fx + 0.005_837_15 * fy).fract()).fract() - 0.5;
             for ch in mapped {

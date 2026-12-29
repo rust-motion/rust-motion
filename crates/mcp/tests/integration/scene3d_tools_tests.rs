@@ -520,7 +520,7 @@ fn render_with_the_path_renderer_returns_a_path_traced_image() {
     let traced = raw(
         &mut server,
         "scene3d_render",
-        json!({ "renderer": "path", "spp": 8 }),
+        json!({ "renderer": "path", "backend": "cpu", "spp": 8 }),
     );
 
     assert_eq!(traced["isError"], false, "{traced}");
@@ -620,14 +620,36 @@ fn the_cpu_path_tracer_does_not_denoise() {
     let text = error(
         &mut server,
         "scene3d_render",
-        json!({ "renderer": "path", "spp": 4, "denoise": true }),
+        json!({ "renderer": "path", "backend": "cpu", "spp": 4, "denoise": true }),
     );
     assert!(text.contains("denoise"), "{text}");
     let text = error(
         &mut server,
         "scene3d_export",
-        json!({ "output_path": "a.png", "spp": 4, "denoise": true }),
+        json!({ "output_path": "a.png", "backend": "cpu", "spp": 4, "denoise": true }),
     );
     assert!(text.contains("denoise"), "{text}");
     assert!(!dir.path().join("a.png").exists());
+}
+
+#[test]
+fn the_path_renderer_takes_the_fastest_backend_when_none_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = ball_server(dir.path());
+    let fastest = rust_motion_raytrace::Tracer::best().backend().name();
+
+    let traced = raw(
+        &mut server,
+        "scene3d_render",
+        json!({ "renderer": "path", "spp": 4 }),
+    );
+    let written = ok(
+        &mut server,
+        "scene3d_export",
+        json!({ "output_path": "ball.png", "spp": 4 }),
+    );
+
+    let summary = traced["content"][0]["text"].as_str().expect("text");
+    assert!(summary.contains(fastest), "{fastest}: {summary}");
+    assert_eq!(written["backend"], fastest);
 }
