@@ -231,6 +231,13 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo test --locked --release -p rust-motion-raytrace --features ${{ runner.os == 'macOS' && 'metal-rt' || 'gpu' }} --test glass_lights_environment --test adaptive --test gpu_sampler --test metal_rt_memory -- --nocapture
 
+      # FXC, the DirectX 12 compiler, has miscompiled the path tracer's shader, and only with
+      # its optimizer on, which debug builds switch off. So WARP runs the comparisons that are
+      # cheap enough optimized.
+      - name: Path tracer on WARP, optimized
+        if: runner.os == 'Windows'
+        run: cargo test --locked --release -p rust-motion-raytrace --features gpu --test gpu_bvh --test adaptive -- --nocapture --test-threads=1
+
       # CPU, WGPU and (on macOS) Metal against the same fixtures and hand-computed pixels.
       - name: Renderer conformance
         run: cargo test --locked -p rust-motion-rasterizer --features ${{ matrix.features }} --test conformance -- --nocapture
