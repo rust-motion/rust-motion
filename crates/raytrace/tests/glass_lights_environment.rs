@@ -1,0 +1,491 @@
+//! Glass, metals, cutouts, local lights and environment maps, each against a value that can be
+//! worked out by hand.
+
+use rust_motion_raytrace::{
+    render, v3, Affine, AlphaCutout, Camera, EnvMap, Environment, Ground, Light, Material,
+    MaterialGraph, MaterialNode, MeshData, Scene, SceneBuilder, Settings, TextureImage, V3,
+};
+
+const PI: f32 = std::f32::consts::PI;
+
+/// A rectangle `center ± u ± v`, facing `u × v`, with texture coordinates running along `u`.
+fn quad(center: V3, u: V3, v: V3) -> MeshData {
+    let mut data = MeshData::default();
+    let n = u.cross(v).norm();
+    let a = data.push_uv(center - u - v, n, [0.0, 0.0]);
+    let b = data.push_uv(center + u - v, n, [1.0, 0.0]);
+    let c = data.push_uv(center + u + v, n, [1.0, 1.0]);
+    let d = data.push_uv(center - u + v, n, [0.0, 1.0]);
+    data.tri(a, b, c, 0);
+    data.tri(a, c, d, 0);
+    data
+}
+
+/// A closed box of half extents `h`, faces pointing outward.
+fn cuboid(h: V3) -> MeshData {
+    let mut data = MeshData::default();
+    let (x, y, z) = (v3(h.x, 0.0, 0.0), v3(0.0, h.y, 0.0), v3(0.0, 0.0, h.z));
+    for (c, u, v) in [
+        (x, y, z),
+        (-x, z, y),
+        (y, z, x),
+        (-y, x, z),
+        (z, x, y),
+        (-z, y, x),
+    ] {
+        let face = quad(c, u, v);
+        let base = data.pos.len() as u32;
+        for i in 0..face.pos.len() {
+            data.push_uv(face.pos[i], face.nrm[i], face.uv[i]);
+        }
+        for (t, slot) in face.tris {
+            data.tri(base + t[0], base + t[1], base + t[2], slot);
+        }
+    }
+    data
+}
+
+fn sphere(radius: f32, rings: u32) -> MeshData {
+    let mut data = MeshData::default();
+    let around = rings * 2;
+    for i in 0..=rings {
+        let theta = PI * i as f32 / rings as f32;
+        for j in 0..=around {
+            let phi = 2.0 * PI * j as f32 / around as f32;
+            let n = v3(
+                theta.sin() * phi.cos(),
+                theta.sin() * phi.sin(),
+                theta.cos(),
+            );
+            data.push(n * radius, n);
+        }
+    }
+    for i in 0..rings {
+        for j in 0..around {
+            let a = i * (around + 1) + j;
+            let b = a + around + 1;
+            data.tri(a, b, b + 1, 0);
+            data.tri(a, b + 1, a + 1, 0);
+        }
+    }
+    data
+}
+
+fn matte(albedo: f32) -> Material {
+    Material {
+        base: V3::splat(albedo),
+        roughness: 1.0,
+        f0: 0.0,
+        ..Material::default()
+    }
+}
+
+fn glass() -> Material {
+    Material {
+        base: V3::splat(1.0),
+        roughness: 0.02,
+        transmission: 1.0,
+        ..Material::default()
+    }
+}
+
+fn floor(z: f32, material: Material) -> Ground {
+    Ground {
+        z,
+        material,
+        other: material.base,
+        gradient: V3::ZERO,
+    }
+}
+
+fn sky(radiance: f32) -> Environment {
+    Environment::new(V3::splat(radiance), V3::splat(radiance), Vec::new())
+}
+
+fn camera(eye: V3, target: V3) -> Camera {
+    let forward = (target - eye).norm();
+    Camera {
+        eye,
+        target,
+        up: if forward.z.abs() > 0.99 {
+            v3(0.0, 1.0, 0.0)
+        } else {
+            v3(0.0, 0.0, 1.0)
+        },
+        fov: 1.0,
+        aperture: 0.0,
+        focus: (target - eye).len(),
+    }
+}
+
+/// What is left of a matte floor's albedo seen at 45 degrees under an even sky: Schlick's term
+/// for the view direction, and `1 - 1 / 21` for it averaged over the incoming light.
+fn matte_under_sky() -> f32 {
+    (1.0 - (1.0 - 0.5f32.sqrt()).powi(5)) * (20.0 / 21.0)
+}
+
+/// The mean radiance over a narrow view.
+fn look(scene: &Scene, eye: V3, target: V3, spp: u32) -> V3 {
+    let settings = Settings {
+        width: 4,
+        height: 4,
+        spp,
+        noise: 0.0,
+        depth: 6,
+        seed: 1,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let (pixels, _) = render(scene, &camera(eye, target), &settings);
+    let count = pixels.len() as f32;
+    pixels.into_iter().fold(V3::ZERO, |a, b| a + b) * (1.0 / count)
+}
+
+fn assert_near(got: V3, expected: V3, tolerance: f32) {
+    for (g, e) in [
+        (got.x, expected.x),
+        (got.y, expected.y),
+        (got.z, expected.z),
+    ] {
+        assert!(
+            (g - e).abs() <= tolerance * e.max(0.02),
+            "got {got:?}, expected {expected:?}"
+        );
+    }
+}
+
+fn place(data: MeshData, material: Material) -> (SceneBuilder, usize) {
+    let mut b = SceneBuilder::new();
+    let mesh = b.mesh(data);
+    b.instance(
+        mesh,
+        Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO),
+        vec![material],
+    );
+    (b, mesh)
+}
+
+#[test]
+fn clear_glass_neither_adds_nor_removes_light() {
+    let (b, _) = place(sphere(1.0, 48), glass());
+    let scene = b.finish(Ground::none(), sky(1.0));
+    // Through the middle, and near the rim where most of the light is reflected.
+    for x in [0.0f32, 0.9] {
+        let got = look(&scene, v3(x, -6.0, 0.0), v3(x, 0.0, 0.0), 2048);
+        assert_near(got, V3::splat(1.0), 0.02);
+    }
+}
+
+#[test]
+fn a_glass_solid_absorbs_light_by_beer_lambert() {
+    let sigma = v3(0.5, 1.0, 2.0);
+    // An index of one leaves no reflection and no bending, so only absorption acts.
+    let material = Material {
+        ior: 1.0,
+        absorption: sigma,
+        ..glass()
+    };
+    let (b, _) = place(cuboid(v3(1.0, 0.5, 1.0)), material);
+    let scene = b.finish(Ground::none(), sky(1.0));
+    let got = look(&scene, v3(0.0, -6.0, 0.0), V3::ZERO, 256);
+    let expected = v3((-sigma.x).exp(), (-sigma.y).exp(), (-sigma.z).exp());
+    assert_near(got, expected, 0.01);
+}
+
+#[test]
+fn a_thin_pane_tints_without_refracting() {
+    let tint = v3(1.0, 0.5, 0.25);
+    let pane = Material {
+        base: tint,
+        ior: 1.0,
+        thin_walled: true,
+        ..glass()
+    };
+    let (b, _) = place(quad(V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)), pane);
+    let scene = b.finish(Ground::none(), sky(1.0));
+    assert_near(look(&scene, v3(0.0, -6.0, 0.0), V3::ZERO, 256), tint, 0.01);
+    let (from, toward) = (v3(0.0, -2.0, 0.0), v3(0.0, 1.0, 0.0));
+    assert_near(scene.transmittance(from, toward, f32::MAX), tint, 1e-4);
+    // An any-hit query still counts the pane, and nothing beyond `max_t` blocks.
+    assert!(scene.occluded(from, toward));
+    assert_near(scene.transmittance(from, toward, 1.0), V3::splat(1.0), 1e-4);
+}
+
+#[test]
+fn a_thin_pane_of_glass_dims_shadow_rays_by_its_reflectance() {
+    let pane = Material {
+        thin_walled: true,
+        ..glass()
+    };
+    let (b, _) = place(quad(V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)), pane);
+    let scene = b.finish(Ground::none(), sky(1.0));
+    let got = scene.transmittance(v3(0.0, -2.0, 0.0), v3(0.0, 1.0, 0.0), f32::MAX);
+    // Both faces of a pane with 4 % reflectance pass 1 - 2 x 0.04 / 1.04 of the light.
+    assert_near(got, V3::splat(1.0 - 0.08 / 1.04), 1e-4);
+}
+
+#[test]
+fn a_metal_reflects_its_own_colour() {
+    let base = v3(1.0, 0.6, 0.2);
+    let metal = Material {
+        base,
+        roughness: 0.02,
+        metallic: 1.0,
+        ..Material::default()
+    };
+    let (b, _) = place(quad(V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)), metal);
+    let scene = b.finish(Ground::none(), sky(1.0));
+    let got = look(&scene, v3(0.0, -6.0, 0.0), V3::ZERO, 512);
+    assert_near(got, base, 0.02);
+}
+
+#[test]
+fn an_unlit_surface_shows_its_colour() {
+    let base = v3(0.2, 0.7, 0.4);
+    let (b, _) = place(
+        quad(V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)),
+        Material {
+            base,
+            unlit: true,
+            ..Material::default()
+        },
+    );
+    let scene = b.finish(Ground::none(), sky(9.0));
+    assert_near(look(&scene, v3(0.0, -6.0, 0.0), V3::ZERO, 16), base, 1e-4);
+}
+
+/// A front quad whose right half is transparent, over an opaque back quad.
+fn cutout_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let alpha =
+        TextureImage::new(2, 1, vec![[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0]]).expect("texture");
+    let texture = b.add_texture(alpha);
+    let mut graph = MaterialGraph::new("leaf");
+    let base = graph.push(MaterialNode::ConstantColor(v3(1.0, 0.0, 0.0)));
+    let rough = graph.push(MaterialNode::ConstantFloat(1.0));
+    let out = graph.push(MaterialNode::PrincipledBsdf {
+        base_color: base,
+        roughness: rough,
+        metallic: None,
+        emission: None,
+        normal: None,
+        sheen: 0.0,
+        sss: 0.0,
+        sss_radius: 0.0,
+        transmission: 0.0,
+        ior: 1.5,
+    });
+    graph.set_output(out);
+    graph.cutout = Some(AlphaCutout {
+        cutoff: 0.5,
+        factor: 1.0,
+        texture: Some(texture),
+    });
+    let graph = b.add_material_graph(graph);
+    let still = Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO);
+    let front = b.mesh(quad(V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)));
+    b.instance_with_graphs("leaf", front, still, vec![matte(0.5)], vec![Some(graph)]);
+    let back = b.mesh(quad(
+        v3(0.0, 1.0, 0.0),
+        v3(1.0, 0.0, 0.0),
+        v3(0.0, 0.0, 1.0),
+    ));
+    b.instance(back, still, vec![matte(0.25)]);
+    b.finish(Ground::none(), sky(1.0))
+}
+
+#[test]
+fn an_alpha_cutout_is_not_there_for_camera_or_shadow_rays() {
+    let scene = cutout_scene();
+    assert!(scene.has_cutouts());
+    let forward = v3(0.0, 1.0, 0.0);
+    // Texel centres: opaque at a quarter of the width, transparent at three quarters.
+    let solid = scene
+        .intersect(v3(-0.5, -2.0, 0.0), forward)
+        .expect("opaque half");
+    assert!((solid.t - 2.0).abs() < 1e-4, "{}", solid.t);
+    let open = scene
+        .intersect(v3(0.5, -2.0, 0.0), forward)
+        .expect("back quad");
+    assert!((open.t - 3.0).abs() < 1e-4, "{}", open.t);
+    assert!(scene.occluded_within(v3(-0.5, -2.0, 0.0), forward, 2.5));
+    assert!(!scene.occluded_within(v3(0.5, -2.0, 0.0), forward, 2.5));
+}
+
+/// The radiance of the floor under the given lights, seen from straight above.
+fn lit_floor(lights: &[Light], blocker: Option<f32>, env: Environment) -> V3 {
+    let mut b = SceneBuilder::new();
+    if let Some(z) = blocker {
+        let mesh = b.mesh(quad(v3(0.0, 0.0, z), v3(0.3, 0.0, 0.0), v3(0.0, 0.3, 0.0)));
+        b.instance(
+            mesh,
+            Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO),
+            vec![matte(0.0)],
+        );
+    }
+    for &light in lights {
+        b.light(light);
+    }
+    let scene = b.finish(floor(0.0, matte(0.5)), env);
+    // From under any blocker, so that it shadows the floor without hiding it.
+    look(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, 4096)
+}
+
+fn point(height: f32) -> Light {
+    Light::Point {
+        position: v3(0.0, 0.0, height),
+        intensity: v3(8.0, 4.0, 2.0),
+        radius: 0.0,
+        falloff: rust_motion_raytrace::Falloff::InverseSquare { range: None },
+    }
+}
+
+#[test]
+fn a_point_light_follows_the_inverse_square_law() {
+    let got = lit_floor(&[point(2.0)], None, sky(0.0));
+    assert_near(got, v3(8.0, 4.0, 2.0) * (0.5 / PI / 4.0), 0.01);
+}
+
+#[test]
+fn only_what_is_between_a_surface_and_a_light_shadows_it() {
+    let lit = lit_floor(&[point(2.0)], None, sky(0.0));
+    let beyond = lit_floor(&[point(2.0)], Some(3.0), sky(0.0));
+    assert_near(beyond, lit, 0.01);
+    let between = lit_floor(&[point(2.0)], Some(1.0), sky(0.0));
+    assert!(between.max_comp() < 1e-4, "{between:?}");
+}
+
+#[test]
+fn a_spot_light_lights_only_its_cone() {
+    let spot = |direction: V3| Light::Spot {
+        position: v3(0.0, 0.0, 2.0),
+        direction,
+        intensity: V3::splat(8.0),
+        radius: 0.0,
+        falloff: rust_motion_raytrace::Falloff::InverseSquare { range: None },
+        cos_inner: 0.95,
+        cos_outer: 0.9,
+    };
+    let inside = lit_floor(&[spot(v3(0.0, 0.0, -1.0))], None, sky(0.0));
+    assert_near(inside, V3::splat(8.0 * 0.5 / PI / 4.0), 0.01);
+    let aside = lit_floor(&[spot(v3(1.0, 0.0, 0.0))], None, sky(0.0));
+    assert_eq!(aside, V3::ZERO);
+}
+
+#[test]
+fn a_directional_light_follows_the_cosine_law() {
+    let toward = v3(0.0, 0.6, 0.8);
+    let sun = Light::Directional {
+        toward,
+        irradiance: V3::splat(3.0),
+        angle: 0.0,
+    };
+    let got = lit_floor(&[sun], None, sky(0.0));
+    assert_near(got, V3::splat(3.0 * 0.8 * 0.5 / PI), 0.01);
+}
+
+#[test]
+fn a_large_area_light_matches_the_rectangle_form_factor() {
+    // A 4 x 4 light one metre above the point, emitting downward.
+    let light = Light::Area {
+        center: v3(0.0, 0.0, 1.0),
+        half_u: v3(0.0, 2.0, 0.0),
+        half_v: v3(2.0, 0.0, 0.0),
+        radiance: V3::splat(1.0),
+    };
+    let got = lit_floor(&[light], None, sky(0.0));
+    // The rectangle integrated directly, with Schlick's term for each incoming direction.
+    let n = 1000;
+    let step = 4.0 / n as f64;
+    let mut irradiance = 0.0f64;
+    for i in 0..n {
+        for j in 0..n {
+            let x = (i as f64 + 0.5) * step - 2.0;
+            let y = (j as f64 + 0.5) * step - 2.0;
+            let r2 = x * x + y * y + 1.0;
+            let cos = 1.0 / r2.sqrt();
+            irradiance += (1.0 - (1.0 - cos).powi(5)) * cos * cos / r2 * step * step;
+        }
+    }
+    let view = 1.0 - (1.0 - 0.5f64.sqrt()).powi(5);
+    let expected = (irradiance * view * 0.5 / std::f64::consts::PI) as f32;
+    assert_near(got, V3::splat(expected), 0.015);
+}
+
+fn flat_map(value: V3) -> EnvMap {
+    EnvMap::new(32, 16, vec![value; 512]).expect("map")
+}
+
+#[test]
+fn a_uniform_environment_map_lights_a_matte_floor_by_its_albedo() {
+    let value = v3(2.0, 1.0, 0.5);
+    let got = lit_floor(&[], None, sky(0.0).with_map(flat_map(value)));
+    assert_near(got, value * (0.5 * matte_under_sky()), 0.01);
+}
+
+#[test]
+fn light_through_glass_is_counted_once() {
+    // A pane covering the whole sky above the floor and the camera's view of it.
+    let tint = v3(0.8, 0.6, 0.4);
+    let pane = Material {
+        base: tint,
+        ior: 1.0,
+        thin_walled: true,
+        ..glass()
+    };
+    let (b, _) = place(
+        quad(
+            v3(0.0, 0.0, 1.0),
+            v3(1000.0, 0.0, 0.0),
+            v3(0.0, 1000.0, 0.0),
+        ),
+        pane,
+    );
+    let scene = b.finish(
+        floor(0.0, matte(0.5)),
+        sky(0.0).with_map(flat_map(V3::splat(1.0))),
+    );
+    let got = look(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, 4096);
+    // The camera is under the pane, so the only crossing is the light's.
+    assert_near(got, tint * (0.5 * matte_under_sky()), 0.01);
+}
+
+#[test]
+fn new_features_do_not_depend_on_thread_count() {
+    let mut b = SceneBuilder::new();
+    let still = Affine::srt(1.0, 0.0, 0.0, 0.0, V3::ZERO);
+    let ball = b.mesh(sphere(0.5, 16));
+    b.instance(ball, still, vec![glass()]);
+    b.light(Light::facing(
+        v3(1.0, -1.0, 2.0),
+        V3::ZERO,
+        0.5,
+        0.5,
+        V3::splat(8.0),
+    ));
+    b.light(point(1.5));
+    let env = sky(0.2).with_map(flat_map(V3::splat(0.4)));
+    let scene = b.finish(floor(-0.5, matte(0.6)), env);
+    let settings = Settings {
+        width: 16,
+        height: 16,
+        spp: 8,
+        noise: 0.0,
+        depth: 4,
+        seed: 9,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let cam = Camera {
+        fov: 30.0,
+        ..camera(v3(0.0, -4.0, 1.0), V3::ZERO)
+    };
+    let (many, _) = render(&scene, &cam, &settings);
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("pool");
+    let (single, _) = one.install(|| render(&scene, &cam, &settings));
+    assert_eq!(many, single);
+    assert!(many.iter().all(|p| p.max_comp().is_finite()));
+}

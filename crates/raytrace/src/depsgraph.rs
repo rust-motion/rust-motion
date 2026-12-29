@@ -12,7 +12,7 @@
 //! - geometry change -> rebuild affected BLAS and TLAS
 
 use crate::math::V3;
-use crate::scene::Scene;
+use crate::scene::{Material, Scene};
 use std::ops::{BitOr, BitOrAssign};
 
 /// Bitmask of subsystems that changed since the last evaluated frame.
@@ -94,6 +94,26 @@ fn fnv_f32(hash: &mut u64, v: f32) {
     fnv_u64(hash, u64::from(bits));
 }
 
+fn fnv_material(hash: &mut u64, m: &Material) {
+    fnv_v3(hash, m.base);
+    fnv_v3(hash, m.absorption);
+    for value in [
+        m.roughness,
+        m.f0,
+        m.glow,
+        m.grain,
+        m.sheen,
+        m.sss,
+        m.sss_radius,
+        m.metallic,
+        m.transmission,
+        m.ior,
+    ] {
+        fnv_f32(hash, value);
+    }
+    fnv_u64(hash, u64::from(m.thin_walled) | (u64::from(m.unlit) << 1));
+}
+
 #[inline]
 fn fnv_v3(hash: &mut u64, v: V3) {
     fnv_f32(hash, v.x);
@@ -138,25 +158,14 @@ impl SceneSignature {
 
             fnv_u64(&mut mat_h, inst.materials.len() as u64);
             for m in &inst.materials {
-                fnv_v3(&mut mat_h, m.base);
-                fnv_f32(&mut mat_h, m.roughness);
-                fnv_f32(&mut mat_h, m.f0);
-                fnv_f32(&mut mat_h, m.glow);
-                fnv_f32(&mut mat_h, m.grain);
-                fnv_f32(&mut mat_h, m.sheen);
-                fnv_f32(&mut mat_h, m.sss);
-                fnv_f32(&mut mat_h, m.sss_radius);
+                fnv_material(&mut mat_h, m);
             }
         }
 
-        let gm = &scene.ground.material;
-        fnv_v3(&mut mat_h, gm.base);
+        fnv_material(&mut mat_h, &scene.ground.material);
         fnv_v3(&mut mat_h, scene.ground.other);
         fnv_v3(&mut mat_h, scene.ground.gradient);
         fnv_f32(&mut mat_h, scene.ground.z);
-        fnv_f32(&mut mat_h, gm.roughness);
-        fnv_f32(&mut mat_h, gm.f0);
-        fnv_f32(&mut mat_h, gm.grain);
 
         let mut light_h = BASIS;
         fnv_v3(&mut light_h, scene.env.zenith);
@@ -168,6 +177,17 @@ impl SceneSignature {
             fnv_f32(&mut light_h, b.hv);
             fnv_v3(&mut light_h, b.radiance);
             fnv_u64(&mut light_h, u64::from(b.reflect_only));
+        }
+        if let Some(map) = &scene.env.map {
+            fnv_u64(&mut light_h, map.fingerprint());
+            fnv_f32(&mut light_h, map.intensity);
+            fnv_f32(&mut light_h, map.rotation);
+        }
+        fnv_u64(&mut light_h, scene.lights.len() as u64);
+        for light in &scene.lights {
+            for word in light.words() {
+                fnv_f32(&mut light_h, word);
+            }
         }
 
         Self {

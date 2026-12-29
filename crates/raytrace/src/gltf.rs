@@ -10,7 +10,7 @@ use crate::anim_clip::{
     MorphWeightCurve, Quat, QuatCurve, TargetId, TransformTrack, TrsPose,
 };
 use crate::material_graph::{
-    AlphaMode, ColorChannel, MaterialGraph, MaterialNode, TextureImage, WrapMode,
+    AlphaCutout, AlphaMode, ColorChannel, MaterialGraph, MaterialNode, TextureImage, WrapMode,
 };
 use crate::math::{v3, Affine, V3};
 use crate::render::Camera;
@@ -299,7 +299,90 @@ struct RawMaterial {
     alpha_cutoff: Option<f32>,
     #[serde(default, rename = "doubleSided")]
     double_sided: bool,
+    #[serde(default)]
+    extensions: RawMaterialExtensions,
 }
+
+#[derive(Deserialize, Default)]
+struct RawMaterialExtensions {
+    #[serde(default, rename = "KHR_materials_transmission")]
+    transmission: Option<RawTransmission>,
+    #[serde(default, rename = "KHR_materials_ior")]
+    ior: Option<RawIor>,
+    #[serde(default, rename = "KHR_materials_volume")]
+    volume: Option<RawVolume>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTransmission {
+    #[serde(default, rename = "transmissionFactor")]
+    factor: f32,
+    #[serde(default, rename = "transmissionTexture")]
+    texture: Option<RawTextureInfo>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawIor {
+    #[serde(default)]
+    ior: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawVolume {
+    #[serde(default, rename = "thicknessFactor")]
+    thickness: f32,
+    #[serde(default, rename = "attenuationDistance")]
+    attenuation_distance: Option<f32>,
+    #[serde(default, rename = "attenuationColor")]
+    attenuation_color: Option<[f32; 3]>,
+}
+
+/// The glass part of a material: what `KHR_materials_transmission`, `_ior` and `_volume` say.
+struct Glass {
+    transmission: f32,
+    ior: f32,
+    absorption: V3,
+    thin_walled: bool,
+}
+
+fn glass_of(ext: &RawMaterialExtensions) -> Glass {
+    // A transmission texture picks out which parts are glass. Without it the whole surface
+    // would turn to glass, so a textured material stays opaque.
+    let transmission = match &ext.transmission {
+        Some(t) if t.texture.is_none() && t.factor.is_finite() => t.factor.clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let ior = ext
+        .ior
+        .as_ref()
+        .and_then(|i| i.ior)
+        .filter(|i| i.is_finite() && *i >= 1.0)
+        .unwrap_or(1.5);
+    let solid = ext.volume.as_ref().filter(|v| v.thickness > 0.0);
+    let absorption = solid
+        .and_then(|v| {
+            let distance = v
+                .attenuation_distance
+                .filter(|d| *d > 0.0 && d.is_finite())?;
+            let [r, g, b] = v.attenuation_color.unwrap_or([1.0; 3]);
+            let sigma = |c: f32| -libm::logf(c.clamp(1e-4, 1.0)) / distance;
+            Some(v3(sigma(r), sigma(g), sigma(b)))
+        })
+        .unwrap_or(V3::ZERO);
+    Glass {
+        transmission,
+        ior,
+        absorption,
+        thin_walled: solid.is_none(),
+    }
+}
+
+/// Extensions a document may list in `extensionsRequired`.
+const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "KHR_materials_ior",
+    "KHR_materials_transmission",
+    "KHR_materials_volume",
+];
 
 #[derive(Deserialize, Default)]
 struct RawPbr {
@@ -734,7 +817,11 @@ fn parse_raw_gltf(
             return Err(GltfError::UnsupportedAssetVersion(asset.version.clone()));
         }
     }
-    if let Some(ext) = raw.extensions_required.first() {
+    if let Some(ext) = raw
+        .extensions_required
+        .iter()
+        .find(|ext| !SUPPORTED_EXTENSIONS.contains(&ext.as_str()))
+    {
         return Err(GltfError::UnsupportedExtension(ext.clone()));
     }
     if raw.nodes.len() > MAX_NODES {
@@ -1343,6 +1430,7 @@ fn build_material(
         }
         None => em_factor,
     };
+    let glass = glass_of(&rm.extensions);
     let n_normal = nrm_tex.map(|ti| {
         graph.push(MaterialNode::NormalMap {
             texture: ti,
@@ -1359,21 +1447,33 @@ fn build_material(
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
-        transmission: 0.0,
-        ior: 1.5,
+        transmission: glass.transmission,
+        ior: glass.ior,
     });
     graph.set_output(out);
+    if let AlphaMode::Mask { cutoff } = alpha_mode {
+        graph.cutout = Some(AlphaCutout {
+            cutoff,
+            factor: bc[3],
+            texture: bc_tex,
+        });
+    }
 
-    let f0 = 0.04 * (1.0 - metallic) + base_color.lum().clamp(0.04, 1.0) * metallic;
     let flat = Material {
         base: base_color,
         roughness,
-        f0,
+        f0: ((glass.ior - 1.0) / (glass.ior + 1.0)).powi(2),
+        metallic,
+        transmission: glass.transmission,
+        ior: glass.ior,
+        absorption: glass.absorption,
+        thin_walled: glass.thin_walled,
         glow: 0.0,
         grain: 0.0,
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
+        ..Material::default()
     };
 
     Ok(GltfMaterial {
@@ -1484,6 +1584,7 @@ fn default_material() -> Material {
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
+        ..Material::default()
     }
 }
 
@@ -1762,6 +1863,7 @@ impl GltfAsset {
                 sheen: 0.0,
                 sss: 0.0,
                 sss_radius: 0.0,
+                ..Material::default()
             },
             other: v3(0.16, 0.17, 0.20),
             gradient: v3(0.15, 0.15, 0.0),

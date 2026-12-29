@@ -156,6 +156,10 @@ impl Bvh {
         mut t_max: f32,
         mut hit: impl FnMut(usize, usize, f32) -> f32,
     ) {
+        // The root of an empty tree has no children; walking it would never end.
+        if self.order.is_empty() {
+            return;
+        }
         let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         let slab = |b: &Aabb, t_max: f32| -> f32 {
             let a = (b.min - o) * inv;

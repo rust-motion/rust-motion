@@ -1,5 +1,5 @@
-//! Path tracer: GGX coat over Lambert, next-event estimation on softboxes with MIS, thin-lens
-//! camera.
+//! Path tracer: GGX coat over Lambert, metals and rough glass, next-event estimation on
+//! softboxes, environment maps and local lights with MIS, thin-lens camera.
 //!
 //! Published methods used here: Schlick's Fresnel approximation (1994), the GGX distribution and
 //! its Smith masking term (Walter et al., "Microfacet Models for Refraction through Rough
@@ -7,9 +7,10 @@
 //! Visible Normals", 2018; see `visible_normal`) and the power heuristic for multiple importance
 //! sampling (Veach, "Robust Monte Carlo Methods for Light Transport Simulation", 1997).
 
+use crate::dielectric;
 use crate::math::{basis, v3, PI, V3};
 use crate::rng::Sampler;
-use crate::scene::{Hit, Material, Scene};
+use crate::scene::{Hit, Material, Scene, Shadow};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +91,27 @@ fn fresnel(f0: f32, c: f32) -> f32 {
     f0 + (1.0 - f0) * m2 * m2 * m
 }
 
+fn fresnel_rgb(f0: V3, c: f32) -> V3 {
+    let m = (1.0 - c).clamp(0.0, 1.0);
+    let m2 = m * m;
+    f0 + (V3::splat(1.0) - f0) * (m2 * m2 * m)
+}
+
+/// Specular reflectance at normal incidence, per channel: a metal reflects its own colour.
+fn specular_f0(m: &Material) -> V3 {
+    V3::splat(m.f0).lerp(m.base, m.metallic.clamp(0.0, 1.0))
+}
+
+/// Probability of sampling the specular lobe.
+fn specular_probability(m: &Material, v: V3) -> f32 {
+    let dielectric = (fresnel(m.f0, v.z) * 3.0 + 0.12).clamp(0.15, 0.8);
+    if m.metallic > 0.0 {
+        dielectric + (0.95 - dielectric) * m.metallic.min(1.0)
+    } else {
+        dielectric
+    }
+}
+
 fn d_ggx(nh: f32, a2: f32) -> f32 {
     let d = nh * nh * (a2 - 1.0) + 1.0;
     a2 / (PI * d * d)
@@ -109,13 +131,20 @@ fn eval(m: &Material, spec_p: f32, v: V3, l: V3) -> (V3, V3, f32) {
     let a2 = a * a;
     let h = (v + l).norm();
     let d = d_ggx(h.z, a2);
-    let f = fresnel(m.f0, v.dot(h).max(0.0));
     let (gv, gl) = (g1(v.z, a2), g1(l.z, a2));
-    let spec = d * f * gv * gl / (4.0 * v.z);
+    let spec = if m.metallic > 0.0 {
+        fresnel_rgb(specular_f0(m), v.dot(h).max(0.0)) * (d * gv * gl / (4.0 * v.z))
+    } else {
+        let f = fresnel(m.f0, v.dot(h).max(0.0));
+        V3::splat(d * f * gv * gl / (4.0 * v.z))
+    };
     let keep = (1.0 - fresnel(m.f0, v.z)) * (1.0 - fresnel(m.f0, l.z));
-    let diff = m.base * (keep * l.z / PI);
+    let mut diff = m.base * (keep * l.z / PI);
+    if m.metallic > 0.0 {
+        diff *= 1.0 - m.metallic.min(1.0);
+    }
     let pdf = spec_p * d * gv / (4.0 * v.z) + (1.0 - spec_p) * l.z / PI;
-    (diff, V3::splat(spec), pdf)
+    (diff, spec, pdf)
 }
 
 /// A GGX micronormal drawn from the distribution of normals visible from `v`, in the local frame
@@ -238,8 +267,12 @@ fn eval_with_opts(m: &Material, spec_p: f32, v: V3, l: V3, multi_ggx: bool) -> (
     if multi_ggx && l.z > 0.0 && v.z > 0.0 {
         let a = (m.roughness * m.roughness).max(0.002);
         let ev = ggx_dir_albedo(v.z, a);
-        let ms = 1.0 + m.f0 * (1.0 - ev) / ev.max(0.05);
-        spec *= ms;
+        if m.metallic > 0.0 {
+            spec *= V3::splat(1.0) + specular_f0(m) * ((1.0 - ev) / ev.max(0.05));
+        } else {
+            let ms = 1.0 + m.f0 * (1.0 - ev) / ev.max(0.05);
+            spec *= ms;
+        }
     }
     if m.sheen > 0.0 && l.z > 0.0 && v.z > 0.0 {
         let sheen = eval_sheen(m, v, l);
@@ -306,6 +339,51 @@ fn random_walk_sss(
     (exit_p, entry_ng, atten)
 }
 
+/// Glass interfaces a path may cross on top of its `depth` bounces.
+const MAX_GLASS_EVENTS: u32 = 16;
+
+/// Where a path goes after meeting glass, in the local frame of the surface.
+struct GlassBounce {
+    l: V3,
+    weight: V3,
+    reflected: bool,
+}
+
+/// Reflects or refracts at a rough glass interface, chosen by its Fresnel reflectance.
+fn sample_glass(m: &Material, front_face: bool, v: V3, s: &mut Sampler) -> Option<GlassBounce> {
+    let a = (m.roughness * m.roughness).max(0.002);
+    let (x, y) = s.next2();
+    let h = visible_normal(v, a, x, y);
+    let ior = m.ior.max(1.0);
+    let eta = if m.thin_walled || front_face {
+        1.0 / ior
+    } else {
+        ior
+    };
+    let mut reflectance = dielectric::fresnel(v.dot(h), eta);
+    if m.thin_walled {
+        reflectance = dielectric::thin_pane_fresnel(reflectance);
+    }
+    let reflected = s.next1() < reflectance;
+    let (l, tint) = if reflected {
+        (dielectric::reflect(v, h), V3::splat(1.0))
+    } else if m.thin_walled {
+        (dielectric::through_pane(dielectric::reflect(v, h)), m.base)
+    } else {
+        // The colour tints light once, on its way into the solid.
+        let tint = if front_face { m.base } else { V3::splat(1.0) };
+        (dielectric::refract(v, h, eta)?, tint)
+    };
+    if reflected != (l.z > 0.0) || l.z == 0.0 {
+        return None;
+    }
+    Some(GlassBounce {
+        l,
+        weight: tint * g1(l.z.abs(), a * a),
+        reflected,
+    })
+}
+
 fn trace(
     scene: &Scene,
     mut o: V3,
@@ -320,15 +398,55 @@ fn trace(
     // Throughput through the specular lobe of the last bounce, for reflection-only cards.
     let mut glossy = V3::splat(1.0);
     let mut last_pdf = 0.0;
-    for bounce in 0..depth {
-        let hit: Hit = match scene.intersect(o, d) {
+    // Surface bounces taken, which `depth` limits, and glass interfaces met.
+    let (mut bounce, mut glass_events) = (0u32, 0u32);
+    // Whether this ray came from the camera or from glass, so that no light sample competes
+    // with what it finds.
+    let mut specular = true;
+    // Whether the ray left a lit surface, and whether it has crossed glass since. Shadow rays
+    // go straight through glass, so sampled lights found along such a path are already counted.
+    let (mut lit_vertex, mut behind_glass) = (false, false);
+    while bounce < depth && glass_events <= MAX_GLASS_EVENTS {
+        let found = scene.intersect(o, d);
+        let counted = lit_vertex && behind_glass;
+        // Area lights are found by bounced rays, never by the camera itself.
+        if !scene.lights.is_empty() && bounce + glass_events > 0 && !counted {
+            let reach = found.as_ref().map_or(f32::MAX, |h| h.t);
+            for light in &scene.lights {
+                let Some((t, radiance, pdf)) = light.hit(o, d) else {
+                    continue;
+                };
+                if t >= reach {
+                    continue;
+                }
+                let w = if specular {
+                    1.0
+                } else {
+                    power_heuristic(last_pdf, pdf)
+                };
+                let c = through * radiance * w;
+                out += if bounce > 1 { clamp_lum(c, 6.0) } else { c };
+            }
+        }
+        let hit: Hit = match found {
             Some(h) => h,
             None => {
-                let mut l = scene.env.sky_radiance(d);
+                let mut l = match &scene.env.map {
+                    None => scene.env.sky_radiance(d),
+                    Some(_) if counted => V3::ZERO,
+                    Some(map) => {
+                        let w = if specular || !map.has_light() {
+                            1.0
+                        } else {
+                            power_heuristic(last_pdf, map.pdf(d))
+                        };
+                        map.radiance(d) * w
+                    }
+                };
                 let (lit, card) = scene.env.box_radiance(d);
                 let mut c = V3::ZERO;
-                if lit.max_comp() > 0.0 || card.max_comp() > 0.0 {
-                    let w = if bounce == 0 {
+                if !counted && (lit.max_comp() > 0.0 || card.max_comp() > 0.0) {
+                    let w = if specular {
                         1.0
                     } else {
                         power_heuristic(last_pdf, scene.env.pdf(d))
@@ -342,6 +460,12 @@ fn trace(
             }
         };
         let m = hit.material;
+        // A back face of glass means the ray has just crossed the inside of the solid.
+        if m.transmission > 0.0 && !m.thin_walled && !hit.front_face {
+            let left = dielectric::absorb(m.absorption, hit.t);
+            through *= left;
+            glossy *= left;
+        }
         let n = hit.ns;
         let (tx, ty) = basis(n);
         let w = -d;
@@ -353,19 +477,54 @@ fn trace(
         if hit.emission.max_comp() > 0.0 {
             out += through * hit.emission;
         }
+        if m.unlit {
+            out += through * m.base;
+            break;
+        }
         if m.glow > 0.0 {
             // Brightens the grazing rim with the object's own colour.
             let rim = 1.0 - v.z;
             out += through * m.base * (m.glow * (0.25 + rim * rim));
         }
-        let spec_p = (fresnel(m.f0, v.z) * 3.0 + 0.12).clamp(0.15, 0.8);
+        if m.transmission > 0.0 && (m.transmission >= 1.0 || s.next1() < m.transmission) {
+            let Some(next) = sample_glass(&m, hit.front_face, v, s) else {
+                break;
+            };
+            d = (tx * next.l.x + ty * next.l.y + n * next.l.z).norm();
+            if next.reflected != (d.dot(hit.ng) > 0.0) {
+                break;
+            }
+            let step = hit.ng * (1e-4 + hit.t * 2e-6);
+            o = if next.reflected {
+                hit.p + step
+            } else {
+                hit.p - step
+            };
+            through *= next.weight;
+            if next.reflected {
+                glossy = through;
+            } else {
+                glossy *= next.weight;
+                behind_glass = true;
+            }
+            specular = true;
+            glass_events += 1;
+            if glass_events > 4 {
+                let q = through.max_comp().min(0.95);
+                if s.next1() >= q {
+                    break;
+                }
+                through *= 1.0 / q;
+                glossy *= 1.0 / q;
+            }
+            continue;
+        }
+        let spec_p = specular_probability(&m, v);
         let start = hit.p + hit.ng * (1e-4 + hit.t * 2e-6);
 
-        // Direct light from the softboxes.
-        {
-            let pick = s.next1();
-            let (x, y) = s.next2();
-            let ld = scene.env.sample(pick, x, y);
+        // Whether a light direction is above the surface, in the local frame, how much of it the
+        // shadow terminator keeps and where its shadow ray starts.
+        let facing = |ld: V3| -> Option<(V3, f32, V3)> {
             let l = v3(ld.dot(tx), ld.dot(ty), ld.dot(n));
             let ng_dot = ld.dot(hit.ng);
             // Cycles-style shadow terminator softening when shading normal faces light across a
@@ -385,22 +544,93 @@ fn trace(
             } else {
                 0.0
             };
-            if l.z > 0.0 && term_w > 0.0 {
-                let term_lift = if shadow_terminator > 0.0 && ng_dot < 0.15 {
-                    let slope = (1.0 - hit.ng.dot(hit.ns).clamp(0.0, 1.0)).max(0.0);
-                    shadow_terminator * slope * 0.012
-                } else {
-                    0.0
-                };
-                let shadow_start = start + hit.ng * term_lift;
-                let (diff, spec, bp) = eval_with_opts(&m, spec_p, v, l, multi_ggx);
-                let lp = scene.env.pdf(ld);
-                let (lit, card) = scene.env.box_radiance(ld);
-                let value = ((diff + spec) * lit + spec * card) * term_w;
-                if lp > 0.0 && value.max_comp() > 1e-6 && !scene.occluded(shadow_start, ld) {
-                    let c = through * value * (power_heuristic(lp, bp) / lp);
-                    out += if bounce > 0 { clamp_lum(c, 6.0) } else { c };
+            if l.z <= 0.0 || term_w <= 0.0 {
+                return None;
+            }
+            let term_lift = if shadow_terminator > 0.0 && ng_dot < 0.15 {
+                let slope = (1.0 - hit.ng.dot(hit.ns).clamp(0.0, 1.0)).max(0.0);
+                shadow_terminator * slope * 0.012
+            } else {
+                0.0
+            };
+            Some((l, term_w, start + hit.ng * term_lift))
+        };
+        let limit = |c: V3| if bounce > 0 { clamp_lum(c, 6.0) } else { c };
+
+        // Direct light from the softboxes.
+        {
+            let pick = s.next1();
+            let (x, y) = s.next2();
+            if !scene.env.boxes.is_empty() {
+                let ld = scene.env.sample(pick, x, y);
+                if let Some((l, term_w, shadow_start)) = facing(ld) {
+                    let (diff, spec, bp) = eval_with_opts(&m, spec_p, v, l, multi_ggx);
+                    let lp = scene.env.pdf(ld);
+                    let (lit, card) = scene.env.box_radiance(ld);
+                    let value = ((diff + spec) * lit + spec * card) * term_w;
+                    if lp > 0.0 && value.max_comp() > 1e-6 {
+                        match scene.shadow(shadow_start, ld, f32::MAX) {
+                            Some(Shadow::Clear) => {
+                                out += limit(through * value * (power_heuristic(lp, bp) / lp));
+                            }
+                            // Only this sample finds light through glass.
+                            Some(Shadow::Glass(pass)) => {
+                                out += limit(through * value * pass * (1.0 / lp));
+                            }
+                            None => {}
+                        }
+                    }
                 }
+            }
+        }
+
+        // Direct light from the environment map.
+        if let Some(map) = scene.env.map.as_ref().filter(|map| map.has_light()) {
+            let (x, y) = s.next2();
+            if let Some((ld, lp)) = map.sample(x, y) {
+                if let Some((l, term_w, shadow_start)) = facing(ld) {
+                    let (diff, spec, bp) = eval_with_opts(&m, spec_p, v, l, multi_ggx);
+                    let value = (diff + spec) * map.radiance(ld) * term_w;
+                    if value.max_comp() > 1e-6 {
+                        match scene.shadow(shadow_start, ld, f32::MAX) {
+                            Some(Shadow::Clear) => {
+                                out += limit(through * value * (power_heuristic(lp, bp) / lp));
+                            }
+                            Some(Shadow::Glass(pass)) => {
+                                out += limit(through * value * pass * (1.0 / lp));
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Direct light from the local lights.
+        for light in &scene.lights {
+            let u = if light.needs_random() {
+                s.next2()
+            } else {
+                (0.0, 0.0)
+            };
+            let Some(sample) = light.sample(start, u) else {
+                continue;
+            };
+            let Some((l, term_w, shadow_start)) = facing(sample.dir) else {
+                continue;
+            };
+            let (diff, spec, bp) = eval_with_opts(&m, spec_p, v, l, multi_ggx);
+            let value = (diff + spec) * sample.value * term_w;
+            if value.max_comp() <= 1e-6 {
+                continue;
+            }
+            match scene.shadow(shadow_start, sample.dir, sample.distance) {
+                Some(Shadow::Clear) => {
+                    let w = sample.pdf.map_or(1.0, |lp| power_heuristic(lp, bp));
+                    out += limit(through * value * w);
+                }
+                Some(Shadow::Glass(pass)) => out += limit(through * value * pass),
+                None => {}
             }
         }
 
@@ -425,29 +655,33 @@ fn trace(
                 }
                 through *= 1.0 / q;
             }
-            continue;
-        }
-        let l = sample_dir(&m, spec_p, v, pick, x, y);
-        let (diff, spec, pdf) = eval_with_opts(&m, spec_p, v, l, multi_ggx);
-        if pdf <= 1e-8 {
-            break;
-        }
-        glossy = through * (spec / pdf);
-        through *= (diff + spec) / pdf;
-        d = (tx * l.x + ty * l.y + n * l.z).norm();
-        if d.dot(hit.ng) <= 0.0 {
-            break;
-        }
-        o = start;
-        last_pdf = pdf;
-        if bounce >= 2 {
-            let q = through.max_comp().min(0.95);
-            if s.next1() >= q {
+        } else {
+            let l = sample_dir(&m, spec_p, v, pick, x, y);
+            let (diff, spec, pdf) = eval_with_opts(&m, spec_p, v, l, multi_ggx);
+            if pdf <= 1e-8 {
                 break;
             }
-            through *= 1.0 / q;
-            glossy *= 1.0 / q;
+            glossy = through * (spec / pdf);
+            through *= (diff + spec) / pdf;
+            d = (tx * l.x + ty * l.y + n * l.z).norm();
+            if d.dot(hit.ng) <= 0.0 {
+                break;
+            }
+            o = start;
+            last_pdf = pdf;
+            if bounce >= 2 {
+                let q = through.max_comp().min(0.95);
+                if s.next1() >= q {
+                    break;
+                }
+                through *= 1.0 / q;
+                glossy *= 1.0 / q;
+            }
         }
+        specular = false;
+        lit_vertex = true;
+        behind_glass = false;
+        bounce += 1;
     }
     out
 }
@@ -609,6 +843,7 @@ mod tests {
                 sheen: 0.0,
                 sss: 0.0,
                 sss_radius: 0.0,
+                ..Material::default()
             };
             let v = view(theta, 2.1);
             let spec_p = 0.4;
@@ -647,6 +882,7 @@ mod tests {
             sheen: 0.0,
             sss: 0.0,
             sss_radius: 0.0,
+            ..Material::default()
         };
         let v = view(0.6, 0.3);
         let [single] = integrate(|l| [f64::from(eval_with_opts(&m, 0.8, v, l, false).1.x)]);
@@ -672,6 +908,7 @@ mod tests {
             sheen: 0.0,
             sss: 0.0,
             sss_radius: 0.0,
+            ..Material::default()
         };
         let sheen_mat = Material {
             sheen: 1.0,

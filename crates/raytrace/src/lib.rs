@@ -21,12 +21,15 @@ pub mod anim_clip;
 pub mod art;
 pub mod denoise;
 pub mod depsgraph;
+mod dielectric;
 pub mod document;
 pub mod document_ext;
+pub mod envmap;
 pub mod eval;
 pub mod gltf;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod lights;
 pub mod material_graph;
 pub mod math;
 pub mod post;
@@ -53,6 +56,7 @@ pub use document::{
     Viewport,
 };
 pub use document_ext::{DocumentFamily, ExtDocument};
+pub use envmap::{EnvMap, EnvMapError};
 pub use eval::{
     apply_evaluated_nodes, compile_timeline_frame, validate_timeline_targets, CameraPose,
     EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose, NodeTransform,
@@ -61,9 +65,10 @@ pub use gltf::{
     load_glb, load_gltf_json, GltfAsset, GltfError, GltfMaterial, GltfMesh, GltfNode, GltfPrimitive,
 };
 pub use inspect::{analyze_rgb, FrameReport, InspectWarning};
+pub use lights::{Falloff, Light};
 pub use material_graph::{
-    AlphaMode, ColorChannel, LoweredMaterial, MaterialError, MaterialGraph, MaterialNode, NodeRef,
-    SocketType, SocketValue, SurfaceSample, TextureImage, WrapMode,
+    AlphaCutout, AlphaMode, ColorChannel, LoweredMaterial, MaterialError, MaterialGraph,
+    MaterialNode, NodeRef, SocketType, SocketValue, SurfaceSample, TextureImage, WrapMode,
 };
 pub use math::{hex, v3, Affine, V3};
 pub use post::{agx_map, develop, Grade, ToneMap};
@@ -73,7 +78,7 @@ pub use rig::{
     mat4_transform_point, mat4_transform_vector, retarget_pose, solve_fabrik_ik, BoneMap,
     IkSolution, Joint, MorphTarget, Skeleton, SkeletonError, SkinVertex,
 };
-pub use scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
+pub use scene::{Environment, Ground, Hit, Material, MeshData, Scene, SceneBuilder, Softbox};
 pub use timeline::{Action, ActionVerb, CameraMotion, CameraMove, FrameState, Shot, Timeline};
 
 /// A rendered RGB8 frame and the sample settings that produced it.
