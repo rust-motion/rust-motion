@@ -33,6 +33,7 @@
 
 ### Changed
 
+- **`--noise` works on `gpu-bvh` and `metal-rt`**: a path-traced pixel stops sampling once its error estimate is below the threshold, as on the CPU; the GPU backends used to take every sample. `GpuRendered` adds `mean_spp`, and `rust-motion-raytrace` adds `Film`, the undeveloped sums that `Tracer::trace` returns, and `resolve_overrides`, the settings and grade a tier and its overrides give.
 - **Maturity levels** ([ADR 0015](docs/adr/0015-maturity-levels-and-3d-preview.md)): the `wgpu` GPU backend is production ready. 3D (`rust-motion scene3d`, the scene document formats, `rust-motion-raytrace`, the studio scene mode and the `scene3d_*` MCP tools) is a preview, which may change in any minor release; `SceneNode::Scene3D` stays stable.
 - **Every command has a maturity level** ([ADR 0016](docs/adr/0016-command-maturity-levels.md)): `list-compositions` and `validate-project` are stable. `studio`, `mcp`, `font` and `skill` are a preview, so their commands, APIs, tools and Rust exports may change in any minor release. `webcodecs-drift` and the editing tools of the `rust-motion-mcp` server are experimental.
 - **README rewritten** in all four languages around installing, writing a video, agents, the GPU backend, the 3D preview and maturity levels.

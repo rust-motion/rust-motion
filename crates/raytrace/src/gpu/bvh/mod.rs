@@ -25,6 +25,17 @@ mod shader;
 
 /// Samples traced per compute dispatch batch for progressive accumulation and responsive scheduling.
 const BVH_BATCH: u32 = 16;
+
+/// The size of the accumulation buffer: a sum per pixel, and with a noise threshold the pixel's
+/// error estimate after all of them.
+fn accum_bytes(set: &Settings) -> u64 {
+    let sums = set.width.max(1) as u64 * set.height.max(1) as u64 * 16;
+    if set.noise > 0.0 {
+        sums * 2
+    } else {
+        sums
+    }
+}
 const MAX_SOFTBOXES: usize = 16;
 
 /// Hardware/software ray-tracing acceleration backend selection.
@@ -723,6 +734,14 @@ impl GpuBvhSession {
                  use --backend cpu or metal-rt",
             ));
         }
+        if accum_bytes(set) > u64::from(limits.max_storage_buffer_binding_size)
+            || accum_bytes(set) > limits.max_buffer_size
+        {
+            return Err(GpuError::Unsupported(
+                "gpu-bvh: the picture is larger than the adapter's storage buffer binding size; \
+                 render a smaller size, without a noise threshold, or with --backend cpu",
+            ));
+        }
         let pipeline = self.pipeline(Features::of(&flat.tables))?;
         Ok(self.trace(&pipeline, scene, flat, cam, set, guides))
     }
@@ -799,7 +818,7 @@ impl GpuBvhSession {
                 if set.multi_ggx { 1.0 } else { 0.0 },
                 set.shadow_terminator,
                 gpu_ground_z(scene.ground.z),
-                0.0,
+                set.noise.max(0.0),
             ],
             tables: flat.tables,
             cam_eye: [cam.eye.x, cam.eye.y, cam.eye.z, half],
@@ -878,7 +897,7 @@ impl GpuBvhSession {
         let out_size = u64::from(width) * u64::from(height) * 16;
         let accum = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bvh_accum"),
-            size: out_size,
+            size: accum_bytes(set),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });

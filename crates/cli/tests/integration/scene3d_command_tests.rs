@@ -537,3 +537,44 @@ fn a_clip_is_only_for_a_model() {
     assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
     assert!(stderr(&output).contains("--clip"), "{}", stderr(&output));
 }
+
+#[test]
+fn a_noise_threshold_stops_the_gpu_backends_early() {
+    let dir = tempfile::tempdir().unwrap();
+    // A still and two frames: the CLI renders them along different paths.
+    for (model, out) in [
+        (square_gltf(false), "out.png"),
+        (square_gltf(true), "frames"),
+    ] {
+        let output = render_model(
+            dir.path(),
+            &model,
+            &[
+                "--backend",
+                "gpu-bvh",
+                "--width",
+                "64",
+                "--height",
+                "48",
+                "--spp",
+                "512",
+                "--noise",
+                "0.05",
+                "--fps",
+                "2",
+                "--json",
+                "-o",
+                out,
+            ],
+        );
+        if stderr(&output).contains("no GPU adapter") {
+            return;
+        }
+        assert!(output.status.success(), "{}", stderr(&output));
+        if out == "out.png" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let mean = report["mean_spp"].as_f64().expect("mean_spp");
+            assert!((96.0..300.0).contains(&mean), "{mean}");
+        }
+    }
+}

@@ -144,13 +144,15 @@ pub fn validate_cpu_timeline(_timeline: &Timeline) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Renders an artwork at the given tier, applying optional sample overrides.
-pub fn render_artwork(
+/// The settings and grade that draw `artwork` at `tier`: the tier's defaults, the artwork's
+/// grade and seed, and what `overrides` replaces.
+#[must_use]
+pub fn resolve_overrides(
     artwork: &Artwork,
     tier: Tier,
     seed: Option<u32>,
     overrides: SampleOverrides,
-) -> Rendered {
+) -> (Settings, Grade) {
     let width = artwork.width;
     let height = artwork.height;
     let mut settings = tier.settings(width, height, seed.unwrap_or(artwork.seed));
@@ -190,6 +192,17 @@ pub fn render_artwork(
     if let Some(exposure) = overrides.exposure {
         grade.exposure *= exposure;
     }
+    (settings, grade)
+}
+
+/// Renders an artwork at the given tier, applying optional sample overrides.
+pub fn render_artwork(
+    artwork: &Artwork,
+    tier: Tier,
+    seed: Option<u32>,
+    overrides: SampleOverrides,
+) -> Rendered {
+    let (settings, grade) = resolve_overrides(artwork, tier, seed, overrides);
     let (img, mean_spp) = render::render(&artwork.scene, &artwork.camera, &settings);
     let rgb = post::develop(&img, settings.width, settings.height, &grade);
     Rendered {

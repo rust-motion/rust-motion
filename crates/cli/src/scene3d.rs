@@ -16,9 +16,10 @@ use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::FrameState;
 use rust_motion_raytrace::{
-    analyze_rgb, art, load_glb, load_gltf_json, parse_any_document, render_artwork, Artwork,
-    CameraMotion, CameraMove, DocumentError, DocumentFamily, EnvMap, ExtDocument, FrameReport,
-    Grade, ParsedDocument, SampleOverrides, Scene, Shot, Tier, Timeline, ToneMap,
+    analyze_rgb, art, load_glb, load_gltf_json, parse_any_document, render_artwork,
+    resolve_overrides, Artwork, CameraMotion, CameraMove, DocumentError, DocumentFamily, EnvMap,
+    ExtDocument, FrameReport, Grade, ParsedDocument, SampleOverrides, Scene, Shot, Tier, Timeline,
+    ToneMap,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1652,7 +1653,7 @@ enum AnimBackendSession {
     Cpu,
     #[cfg(feature = "gpu")]
     GpuBvh {
-        session: GpuBvhSession,
+        session: Box<GpuBvhSession>,
         flattened: Box<rust_motion_raytrace::gpu::FlattenedScene>,
         denoise: bool,
     },
@@ -1673,7 +1674,8 @@ impl AnimBackendSession {
             Scene3dBackend::Cpu => Ok(Self::Cpu),
             #[cfg(feature = "gpu")]
             Scene3dBackend::GpuBvh => {
-                let session = GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?;
+                let session =
+                    Box::new(GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?);
                 let flattened = Box::new(rust_motion_raytrace::gpu::flatten_scene(&artwork.scene));
                 Ok(Self::GpuBvh {
                     session,
@@ -1740,8 +1742,7 @@ impl AnimBackendSession {
                 flattened,
                 denoise,
             } => {
-                let (settings, grade) =
-                    resolved_cpu_settings_and_grade(artwork, tier, seed, overrides);
+                let (settings, grade) = resolve_overrides(artwork, tier, Some(seed), overrides);
                 let out = session
                     .try_render_flattened(
                         &artwork.scene,
@@ -1763,8 +1764,7 @@ impl AnimBackendSession {
             }
             #[cfg(all(target_os = "macos", feature = "metal"))]
             Self::MetalRt { session, denoise } => {
-                let (settings, grade) =
-                    resolved_cpu_settings_and_grade(artwork, tier, seed, overrides);
+                let (settings, grade) = resolve_overrides(artwork, tier, Some(seed), overrides);
                 let out = session
                     .try_render_scene_cached(
                         &artwork.scene,
@@ -1792,47 +1792,6 @@ impl AnimBackendSession {
 }
 
 #[cfg(feature = "gpu")]
-fn resolved_cpu_settings_and_grade(
-    artwork: &Artwork,
-    tier: Tier,
-    seed: u32,
-    overrides: SampleOverrides,
-) -> (rust_motion_raytrace::Settings, rust_motion_raytrace::Grade) {
-    let mut settings = tier.settings(artwork.width, artwork.height, seed);
-    if let Some(spp) = overrides.spp {
-        settings.spp = spp.max(1);
-    }
-    if let Some(depth) = overrides.depth {
-        settings.depth = depth.max(1);
-    }
-    if let Some(scale) = overrides.scale {
-        let scale = scale.max(0.01);
-        settings.width = ((artwork.width as f32 * scale).round() as usize).max(1);
-        settings.height = ((artwork.height as f32 * scale).round() as usize).max(1);
-    }
-    if let Some(w) = overrides.width {
-        settings.width = w.max(1);
-    }
-    if let Some(h) = overrides.height {
-        settings.height = h.max(1);
-    }
-    if let Some(multi_ggx) = overrides.multi_ggx {
-        settings.multi_ggx = multi_ggx;
-    }
-    if let Some(st) = overrides.shadow_terminator {
-        settings.shadow_terminator = st.clamp(0.0, 1.0);
-    }
-    let grade = rust_motion_raytrace::Grade {
-        exposure: artwork.grade.exposure * overrides.exposure.unwrap_or(1.0),
-        bloom: artwork.grade.bloom,
-        vignette: artwork.grade.vignette,
-        saturation: artwork.grade.saturation,
-        tonemap: overrides.tonemap.unwrap_or(artwork.grade.tonemap),
-    };
-    (settings, grade)
-}
-
-#[cfg(feature = "gpu")]
 fn render_scene_gpu_bvh(
     artwork: &Artwork,
     tier: Tier,
@@ -1841,37 +1800,7 @@ fn render_scene_gpu_bvh(
     backend: Scene3dBackend,
     denoise: bool,
 ) -> Result<rust_motion_raytrace::Rendered, Scene3dFailure> {
-    let mut settings = tier.settings(artwork.width, artwork.height, seed.unwrap_or(artwork.seed));
-    if let Some(spp) = overrides.spp {
-        settings.spp = spp.max(1);
-    }
-    if let Some(depth) = overrides.depth {
-        settings.depth = depth.max(1);
-    }
-    if let Some(scale) = overrides.scale {
-        let scale = scale.max(0.01);
-        settings.width = ((artwork.width as f32 * scale).round() as usize).max(1);
-        settings.height = ((artwork.height as f32 * scale).round() as usize).max(1);
-    }
-    if let Some(w) = overrides.width {
-        settings.width = w.max(1);
-    }
-    if let Some(h) = overrides.height {
-        settings.height = h.max(1);
-    }
-    if let Some(multi_ggx) = overrides.multi_ggx {
-        settings.multi_ggx = multi_ggx;
-    }
-    if let Some(st) = overrides.shadow_terminator {
-        settings.shadow_terminator = st.clamp(0.0, 1.0);
-    }
-    let grade = rust_motion_raytrace::Grade {
-        exposure: artwork.grade.exposure * overrides.exposure.unwrap_or(1.0),
-        bloom: artwork.grade.bloom,
-        vignette: artwork.grade.vignette,
-        saturation: artwork.grade.saturation,
-        tonemap: overrides.tonemap.unwrap_or(artwork.grade.tonemap),
-    };
+    let (settings, grade) = resolve_overrides(artwork, tier, seed, overrides);
     let out = match backend {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         Scene3dBackend::MetalRt => {

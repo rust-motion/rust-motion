@@ -412,7 +412,18 @@ impl MetalRtSession {
         };
 
         self.sync_cache(scene, flags, n_pixels, out_bytes);
-        let cache = self.cache.as_ref().expect("cache populated by sync_cache");
+        let cache = self.cache.as_mut().expect("cache populated by sync_cache");
+        // With a noise threshold the pixels' error estimates lie after their sums.
+        let accum_bytes = if set.noise > 0.0 {
+            out_bytes * 2
+        } else {
+            out_bytes
+        };
+        if cache.accum_buf.length() < accum_bytes {
+            cache.accum_buf = self
+                .device
+                .new_buffer(accum_bytes, MTLResourceOptions::StorageModeShared);
+        }
 
         let forward = (cam.target - cam.eye).norm();
         let right = forward.cross(cam.up).norm();
@@ -460,7 +471,7 @@ impl MetalRtSession {
                 if set.multi_ggx { 1.0 } else { 0.0 },
                 set.shadow_terminator,
                 gpu_ground_z(scene.ground.z),
-                0.0,
+                set.noise.max(0.0),
             ],
             tables,
             cam_eye: [cam.eye.x, cam.eye.y, cam.eye.z, half],
