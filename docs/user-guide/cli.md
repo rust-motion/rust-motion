@@ -423,6 +423,7 @@ The studio reads the file five times a second or so, and draws it again when it,
 | `GET /api/status` | `"mode": "scene"`, the file as `project`, `revision` |
 | `GET /api/scene` | `{revision, error, width, height, has_frame}`; `revision` grows with every change |
 | `GET /api/scene/frame.png` | The last good picture, or 404 before there is one |
+| `GET /api/scene/path.png` | The same scene [path traced](scene3d-documents.md#live-preview) |
 
 `/ws` sends `{"type": "scene", ...}` with the fields of `GET /api/scene`, once the file has been read and after every change. It takes no messages: each one is answered with `{"type": "error", "code": "scene_mode", "message": "..."}`, with its `request_id`. The routes of project mode (`/api/project` and below it, `/api/frame` and `/api/compositions`) answer 404 with the code `scene_mode`.
 
@@ -513,6 +514,8 @@ A failed call has `isError` set and a text that starts with `Error: [code]`, wit
 | version 2, or `--preset` | path-traced PNG, frame sequence or MP4 | [Path-traced rendering](scene3d-render.md) |
 
 `check`, `explain` and `inspect` read version 2 documents only.
+
+A path-traced render can take its sky from an image with `--env-map`, adjusted by `--env-intensity` and `--env-rotation` (degrees); see [materials, lights and environment](scene3d-render.md#materials-lights-and-environment).
 
 ```bash
 rust-motion scene3d render scene.json -o scene.png

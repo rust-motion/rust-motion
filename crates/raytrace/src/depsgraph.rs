@@ -11,8 +11,9 @@
 //! - transform-only change -> update instance buffers and TLAS only (BLAS stays resident)
 //! - geometry change -> rebuild affected BLAS and TLAS
 
+use crate::material_graph::{MaterialGraph, UvTransform};
 use crate::math::V3;
-use crate::scene::Scene;
+use crate::scene::{Material, Scene};
 use std::ops::{BitOr, BitOrAssign};
 
 /// Bitmask of subsystems that changed since the last evaluated frame.
@@ -94,6 +95,73 @@ fn fnv_f32(hash: &mut u64, v: f32) {
     fnv_u64(hash, u64::from(bits));
 }
 
+fn fnv_material(hash: &mut u64, m: &Material) {
+    fnv_v3(hash, m.base);
+    fnv_v3(hash, m.absorption);
+    for value in [
+        m.roughness,
+        m.f0,
+        m.glow,
+        m.grain,
+        m.sheen,
+        m.sss,
+        m.sss_radius,
+        m.metallic,
+        m.transmission,
+        m.ior,
+    ] {
+        fnv_f32(hash, value);
+    }
+    fnv_u64(hash, u64::from(m.thin_walled) | (u64::from(m.unlit) << 1));
+}
+
+/// The parts of a material graph that reach the backends: the cutout and what the graph lowers
+/// to. A graph that does not lower is only traced by the CPU, which keeps no cache.
+fn fnv_graph(hash: &mut u64, graph: &MaterialGraph) {
+    if let Some(cutout) = graph.cutout {
+        fnv_f32(hash, cutout.cutoff);
+        fnv_f32(hash, cutout.factor);
+        fnv_u64(hash, cutout.texture.map_or(0, |t| t as u64 + 1));
+        fnv_transform(hash, cutout.transform);
+    }
+    let Some(lowered) = graph.lower_principled() else {
+        fnv_u64(hash, 0);
+        return;
+    };
+    fnv_v3(hash, lowered.base_color);
+    fnv_v3(hash, lowered.emission);
+    for value in [
+        lowered.roughness,
+        lowered.metallic,
+        lowered.f0,
+        lowered.transmission,
+        lowered.ior,
+        lowered.normal_scale,
+        lowered.sheen,
+        lowered.sss,
+        lowered.sss_radius,
+    ] {
+        fnv_f32(hash, value);
+    }
+    for texture in [
+        lowered.base_color_tex,
+        lowered.metallic_roughness_tex,
+        lowered.normal_tex,
+        lowered.emissive_tex,
+    ] {
+        fnv_u64(hash, texture.map_or(0, |t| t as u64 + 1));
+    }
+    for transform in lowered.uv_transforms {
+        fnv_transform(hash, transform);
+    }
+}
+
+fn fnv_transform(hash: &mut u64, t: UvTransform) {
+    for value in [t.offset[0], t.offset[1], t.rotation, t.scale[0], t.scale[1]] {
+        fnv_f32(hash, value);
+    }
+}
+
 #[inline]
 fn fnv_v3(hash: &mut u64, v: V3) {
     fnv_f32(hash, v.x);
@@ -119,6 +187,17 @@ impl SceneSignature {
             for &n in &mesh.data.nrm {
                 fnv_v3(&mut geom_h, n);
             }
+            fnv_u64(&mut geom_h, mesh.data.uv.len() as u64);
+            for &uv in &mesh.data.uv {
+                fnv_f32(&mut geom_h, uv[0]);
+                fnv_f32(&mut geom_h, uv[1]);
+            }
+            fnv_u64(&mut geom_h, mesh.data.tangent.len() as u64);
+            for &t in &mesh.data.tangent {
+                for value in t {
+                    fnv_f32(&mut geom_h, value);
+                }
+            }
             for &(tri, slot) in &mesh.data.tris {
                 fnv_u64(&mut geom_h, u64::from(tri[0]));
                 fnv_u64(&mut geom_h, u64::from(tri[1]));
@@ -138,25 +217,20 @@ impl SceneSignature {
 
             fnv_u64(&mut mat_h, inst.materials.len() as u64);
             for m in &inst.materials {
-                fnv_v3(&mut mat_h, m.base);
-                fnv_f32(&mut mat_h, m.roughness);
-                fnv_f32(&mut mat_h, m.f0);
-                fnv_f32(&mut mat_h, m.glow);
-                fnv_f32(&mut mat_h, m.grain);
-                fnv_f32(&mut mat_h, m.sheen);
-                fnv_f32(&mut mat_h, m.sss);
-                fnv_f32(&mut mat_h, m.sss_radius);
+                fnv_material(&mut mat_h, m);
+            }
+            for graph in &inst.material_graphs {
+                match graph.and_then(|g| scene.material_graphs.get(g)) {
+                    Some(graph) => fnv_graph(&mut mat_h, graph),
+                    None => fnv_u64(&mut mat_h, 0),
+                }
             }
         }
 
-        let gm = &scene.ground.material;
-        fnv_v3(&mut mat_h, gm.base);
+        fnv_material(&mut mat_h, &scene.ground.material);
         fnv_v3(&mut mat_h, scene.ground.other);
         fnv_v3(&mut mat_h, scene.ground.gradient);
         fnv_f32(&mut mat_h, scene.ground.z);
-        fnv_f32(&mut mat_h, gm.roughness);
-        fnv_f32(&mut mat_h, gm.f0);
-        fnv_f32(&mut mat_h, gm.grain);
 
         let mut light_h = BASIS;
         fnv_v3(&mut light_h, scene.env.zenith);
@@ -168,6 +242,17 @@ impl SceneSignature {
             fnv_f32(&mut light_h, b.hv);
             fnv_v3(&mut light_h, b.radiance);
             fnv_u64(&mut light_h, u64::from(b.reflect_only));
+        }
+        if let Some(map) = &scene.env.map {
+            fnv_u64(&mut light_h, map.fingerprint());
+            fnv_f32(&mut light_h, map.intensity);
+            fnv_f32(&mut light_h, map.rotation);
+        }
+        fnv_u64(&mut light_h, scene.lights.len() as u64);
+        for light in &scene.lights {
+            for word in light.words() {
+                fnv_f32(&mut light_h, word);
+            }
         }
 
         Self {
@@ -262,7 +347,81 @@ impl SceneDepsGraph {
 mod tests {
     use super::*;
     use crate::art;
+    use crate::material_graph::{AlphaCutout, MaterialNode};
     use crate::math::{v3, Affine};
+
+    #[test]
+    fn a_change_inside_a_material_graph_marks_materials_dirty() {
+        let mut scene = art::hearts().scene;
+        scene.material_graphs.push(MaterialGraph::default());
+        scene.instances[0].material_graphs = vec![Some(scene.material_graphs.len() - 1)];
+        let mut dg = SceneDepsGraph::new();
+        dg.evaluate(&scene);
+        assert!(dg.evaluate(&scene).is_empty());
+
+        scene.material_graphs.last_mut().expect("graph").cutout = Some(AlphaCutout {
+            cutoff: 0.5,
+            factor: 1.0,
+            texture: None,
+            transform: UvTransform::IDENTITY,
+        });
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::MATERIALS));
+    }
+
+    #[test]
+    fn a_moved_texture_marks_materials_dirty() {
+        let graph_at = |offset| {
+            let mut graph = MaterialGraph::new("placed");
+            let uv = graph.push(MaterialNode::TexCoord);
+            let uv = graph.push(MaterialNode::TransformUv {
+                uv,
+                transform: UvTransform {
+                    offset: [offset, 0.0],
+                    ..UvTransform::IDENTITY
+                },
+            });
+            let base = graph.push(MaterialNode::ImageTexture {
+                texture: 0,
+                uv: Some(uv),
+            });
+            let rough = graph.push(MaterialNode::ConstantFloat(0.5));
+            let out = graph.push(MaterialNode::PrincipledBsdf {
+                base_color: base,
+                roughness: rough,
+                metallic: None,
+                emission: None,
+                normal: None,
+                sheen: 0.0,
+                sss: 0.0,
+                sss_radius: 0.0,
+                transmission: 0.0,
+                ior: 1.5,
+            });
+            graph.set_output(out);
+            graph
+        };
+        let mut scene = art::hearts().scene;
+        scene.material_graphs.push(graph_at(0.0));
+        scene.instances[0].material_graphs = vec![Some(scene.material_graphs.len() - 1)];
+        let mut dg = SceneDepsGraph::new();
+        dg.evaluate(&scene);
+        assert!(dg.evaluate(&scene).is_empty());
+
+        *scene.material_graphs.last_mut().expect("graph") = graph_at(0.5);
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::MATERIALS));
+    }
+
+    #[test]
+    fn texture_coordinates_are_part_of_the_geometry() {
+        let mut scene = art::hearts().scene;
+        let count = scene.meshes[0].data.pos.len();
+        scene.meshes[0].data.uv = vec![[0.0, 0.0]; count];
+        let mut dg = SceneDepsGraph::new();
+        dg.evaluate(&scene);
+
+        scene.meshes[0].data.uv[0] = [1.0, 0.0];
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::GEOMETRY));
+    }
 
     #[test]
     fn depsgraph_classifies_camera_material_transform_and_geometry_changes() {

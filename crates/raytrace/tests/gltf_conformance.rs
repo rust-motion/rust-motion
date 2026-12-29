@@ -9,11 +9,12 @@
 
 use base64::Engine as _;
 use image::ImageEncoder as _;
-use rust_motion_raytrace::{apply_skinning, load_gltf_json, v3, AlphaMode, SkinVertex};
+use rust_motion_raytrace::{
+    apply_skinning, load_gltf_json, render, v3, AlphaMode, Falloff, Light, Settings, SkinVertex, V3,
+};
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::{
-    develop, render, MaterialGraph, MaterialNode, MeshData, SceneBuilder, Settings, Softbox,
-    ToneMap,
+    develop, MaterialGraph, MaterialNode, MeshData, SceneBuilder, Softbox, ToneMap,
 };
 
 fn encode_png_rgba8(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
@@ -235,9 +236,9 @@ fn gltf_metallic_roughness_occlusion_alpha_mask_and_uv1_evaluate() {
         hit.material.roughness
     );
     assert!(
-        hit.material.f0 > 0.5,
-        "expected metallic F0 from B channel ~0.8, got {}",
-        hit.material.f0
+        approx(hit.material.metallic, 0.8, 0.03),
+        "expected metallic ~0.8 from B channel, got {}",
+        hit.material.metallic
     );
 }
 
@@ -320,6 +321,8 @@ fn build_textured_pbr_gltf_json() -> String {
             "pbrMetallicRoughness": {{
               "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
               "baseColorTexture": {{"index": 0}},
+              "metallicFactor": 0.4,
+              "roughnessFactor": 0.5,
               "metallicRoughnessTexture": {{"index": 1}}
             }},
             "normalTexture": {{"index": 2, "scale": 0.6}},
@@ -465,6 +468,7 @@ fn custom_non_lowerable_material_graph_is_rejected_on_gpu() {
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
+        ..rust_motion_raytrace::Material::default()
     };
     builder.instance_with_graphs(
         "tri",
@@ -525,4 +529,942 @@ fn custom_non_lowerable_material_graph_is_rejected_on_gpu() {
     assert!(session
         .try_render_scene(&scene, &cam, &set, &grade, false)
         .is_err());
+}
+
+/// A square in the XY plane of glTF space (facing +Z there, toward the camera side in scene
+/// space), with texture coordinates, using one material.
+fn textured_square(materials: &str, extra: &str) -> String {
+    textured_square_with_nodes(materials, extra, r#"[{"mesh": 0}]"#)
+}
+
+/// [`textured_square`] with its own nodes, of which node 0 is in the scene.
+fn textured_square_with_nodes(materials: &str, extra: &str, nodes: &str) -> String {
+    let mut bin = Vec::new();
+    for f in [
+        -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+    ] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in [0.0_f32, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for i in [0_u16, 1, 2, 0, 2, 3] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          {extra}
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": {nodes},
+          {materials},
+          "meshes": [{{"primitives": [{{
+            "attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "indices": 2, "material": 0
+          }}]}}],
+          "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{b64}"}}],
+          "bufferViews": [
+            {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
+            {{"buffer": 0, "byteOffset": 48, "byteLength": 32}},
+            {{"buffer": 0, "byteOffset": 80, "byteLength": 12}}
+          ],
+          "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}},
+            {{"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"}},
+            {{"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+          ]
+        }}"#,
+        bin.len()
+    )
+}
+
+#[test]
+fn transmission_ior_and_volume_extensions_make_glass() {
+    let json = textured_square(
+        r#""materials": [{
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.1},
+            "extensions": {
+              "KHR_materials_transmission": {"transmissionFactor": 0.9},
+              "KHR_materials_ior": {"ior": 1.33},
+              "KHR_materials_volume": {
+                "thicknessFactor": 0.2,
+                "attenuationDistance": 0.5,
+                "attenuationColor": [1.0, 0.5, 0.25]
+              }
+            }
+          }]"#,
+        r#""extensionsRequired": ["KHR_materials_transmission", "KHR_materials_ior",
+                                 "KHR_materials_volume"],"#,
+    );
+    let asset = load_gltf_json(&json).expect("glass glTF loads");
+    let flat = asset.materials[0].flat;
+    assert!(approx(flat.transmission, 0.9, 1e-6));
+    assert!(approx(flat.ior, 1.33, 1e-6));
+    assert!(!flat.thin_walled);
+    // exp(-sigma * distance) gives back the attenuation colour.
+    assert!(approx((-flat.absorption.y * 0.5).exp(), 0.5, 1e-5));
+    assert!(approx((-flat.absorption.z * 0.5).exp(), 0.25, 1e-5));
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    assert!(scene.has_transmission());
+    let lowered = asset.materials[0]
+        .graph
+        .lower_principled()
+        .expect("glass lowers for GPU");
+    assert!(approx(lowered.transmission, 0.9, 1e-6));
+}
+
+#[test]
+fn a_transmission_texture_is_refused_when_required_and_left_opaque_when_not() {
+    let materials = r#""materials": [{
+        "extensions": {
+          "KHR_materials_transmission": {
+            "transmissionFactor": 1.0,
+            "transmissionTexture": {"index": 0}
+          }
+        }
+      }]"#;
+    let required = textured_square(
+        materials,
+        r#""extensionsRequired": ["KHR_materials_transmission"],"#,
+    );
+    let error = load_gltf_json(&required).expect_err("the texture cannot be honoured");
+    assert!(error.to_string().contains("transmissionTexture"), "{error}");
+
+    let optional = textured_square(materials, "");
+    let asset = load_gltf_json(&optional).expect("an optional extension may be skipped");
+    assert_eq!(asset.materials[0].flat.transmission, 0.0);
+}
+
+#[test]
+fn an_unknown_required_extension_is_still_rejected() {
+    let json = textured_square(
+        r#""materials": [{}]"#,
+        r#""extensionsRequired": ["KHR_materials_clearcoat"],"#,
+    );
+    let error = load_gltf_json(&json).expect_err("unsupported");
+    assert!(
+        error.to_string().contains("KHR_materials_clearcoat"),
+        "{error}"
+    );
+}
+
+#[test]
+fn alpha_mask_cuts_the_surface_out_by_its_texture() {
+    // Opaque on the left, transparent on the right.
+    let png = encode_png_rgba8(2, 1, &[255, 255, 255, 255, 255, 255, 255, 0]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let json = textured_square(
+        &format!(
+            r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+               "textures": [{{"source": 0}}],
+               "materials": [{{
+                 "alphaMode": "MASK",
+                 "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}
+               }}]"#
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("masked glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    assert!(scene.has_cutouts());
+    let toward = v3(0.0, 1.0, 0.0);
+    let left = scene
+        .intersect(v3(-0.5, -3.0, 0.0), toward)
+        .expect("opaque half");
+    assert!(approx(left.t, 3.0, 1e-4), "{}", left.t);
+    assert!(
+        scene.intersect(v3(0.5, -3.0, 0.0), toward).is_none(),
+        "the transparent half is not there"
+    );
+}
+
+/// The hit in the middle of [`textured_square`], seen from the front.
+fn hit_square(json: &str) -> rust_motion_raytrace::scene::Hit {
+    let asset = load_gltf_json(json).expect("glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    scene
+        .intersect(v3(0.1, -3.0, 0.1), v3(0.0, 1.0, 0.0))
+        .expect("hit the square")
+}
+
+/// One 1x1 image as texture 0.
+fn one_texel(rgba: [u8; 4]) -> String {
+    let png = encode_png_rgba8(1, 1, &rgba);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    format!(
+        r#""images": [{{"uri": "data:image/png;base64,{b64}"}}], "textures": [{{"source": 0}}]"#
+    )
+}
+
+#[test]
+fn the_default_base_colour_factor_is_white() {
+    let json = textured_square(r#""materials": [{}]"#, "");
+    let base = hit_square(&json).material.base;
+    assert!(approx(base.x, 1.0, 1e-6), "{base:?}");
+    assert!(approx(base.y, 1.0, 1e-6), "{base:?}");
+    assert!(approx(base.z, 1.0, 1e-6), "{base:?}");
+}
+
+#[test]
+fn metallic_and_roughness_factors_scale_their_texture() {
+    // Roughness 0.8 in green, metallic 1.0 in blue.
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"pbrMetallicRoughness": {{
+                 "metallicFactor": 0.25,
+                 "roughnessFactor": 0.5,
+                 "metallicRoughnessTexture": {{"index": 0}}
+               }}}}]"#,
+            one_texel([0, 204, 255, 255])
+        ),
+        "",
+    );
+    let material = hit_square(&json).material;
+    assert!(approx(material.roughness, 0.4, 1e-3), "{material:?}");
+    assert!(approx(material.metallic, 0.25, 1e-3), "{material:?}");
+    let lowered = load_gltf_json(&json).expect("loads").materials[0]
+        .graph
+        .lower_principled()
+        .expect("lowers for GPU");
+    assert!(approx(lowered.roughness, 0.5, 1e-6));
+    assert!(approx(lowered.metallic, 0.25, 1e-6));
+    assert_eq!(lowered.metallic_roughness_tex, Some(0));
+}
+
+/// Renders the asset's default view on the CPU and on every GPU backend that starts, and
+/// compares the pictures, which it returns.
+#[cfg(feature = "gpu")]
+fn assert_gpu_matches_cpu(json: &str, max_mae: f64) -> Vec<Vec<u8>> {
+    use rust_motion_raytrace::{TraceBackend, Tracer};
+
+    let asset = load_gltf_json(json).expect("loads");
+    let art = rust_motion_raytrace::Artwork {
+        scene: asset.build_scene(None, 0.0).expect("scene builds"),
+        camera: asset.default_camera(),
+        grade: rust_motion_raytrace::Grade {
+            exposure: 1.0,
+            bloom: 0.0,
+            vignette: 0.0,
+            saturation: 1.0,
+            tonemap: ToneMap::Standard,
+        },
+        width: 48,
+        height: 48,
+        seed: 7,
+    };
+    let settings = Settings {
+        width: 48,
+        height: 48,
+        spp: 128,
+        noise: 0.0,
+        depth: 4,
+        seed: 7,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let cpu = Tracer::new(TraceBackend::Cpu)
+        .expect("cpu")
+        .render(&art, &settings, false)
+        .expect("renders");
+    let mut pictures = vec![cpu];
+    for backend in [TraceBackend::GpuBvh, TraceBackend::MetalRt] {
+        let Ok(mut tracer) = Tracer::new(backend) else {
+            continue;
+        };
+        let gpu = match tracer.render(&art, &settings, false) {
+            Ok(picture) => picture,
+            // The Windows software adapter refuses glass, environment maps and cutouts.
+            Err(error) if error.contains("(WARP)") => {
+                println!("SKIPPED {backend:?}: {error}");
+                continue;
+            }
+            Err(error) => panic!("{backend:?}: {error}"),
+        };
+        let (mae, _) = mae_and_psnr(&pictures[0], &gpu);
+        eprintln!("{backend:?} vs CPU: MAE={mae:.4}");
+        assert!(mae < max_mae, "{backend:?} diverged: MAE={mae:.4}");
+        pictures.push(gpu);
+    }
+    pictures
+}
+
+/// The factors must reach the shaders: a texture that says "rough metal" under factors that say
+/// "smooth dielectric" renders nothing like the texture alone.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_apply_metallic_roughness_factors() {
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"pbrMetallicRoughness": {{
+                 "baseColorFactor": [0.8, 0.1, 0.1, 1.0],
+                 "metallicFactor": 0.0,
+                 "roughnessFactor": 0.1,
+                 "metallicRoughnessTexture": {{"index": 0}}
+               }}}}]"#,
+            one_texel([0, 255, 255, 255])
+        ),
+        "",
+    );
+    assert_gpu_matches_cpu(&json, 0.012);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_draw_unlit_and_strongly_emissive_materials() {
+    let unlit = textured_square(
+        &format!(
+            r#"{}, "materials": [{{
+                 "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}},
+                 "extensions": {{"KHR_materials_unlit": {{}}}}
+               }}]"#,
+            one_texel([255, 188, 0, 255])
+        ),
+        "",
+    );
+    // The colour of an unlit surface does not depend on light or chance, so every backend
+    // develops exactly it.
+    for picture in assert_gpu_matches_cpu(&unlit, 0.012) {
+        let centre = &picture[(24 * 48 + 24) * 3..][..3];
+        for (got, want) in centre.iter().zip([255_u8, 188, 0]) {
+            assert!(got.abs_diff(want) <= 1, "{centre:?}");
+        }
+    }
+    let emissive = textured_square(
+        r#""materials": [{
+            "pbrMetallicRoughness": {"baseColorFactor": [0.0, 0.0, 0.0, 1.0]},
+            "emissiveFactor": [1.0, 0.5, 0.25],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 0.75}}
+          }]"#,
+        "",
+    );
+    assert_gpu_matches_cpu(&emissive, 0.012);
+}
+
+#[test]
+fn emissive_strength_multiplies_the_emission_and_may_exceed_one() {
+    let json = textured_square(
+        r#""materials": [{
+            "emissiveFactor": [1.0, 0.5, 0.25],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 6.0}}
+          }]"#,
+        r#""extensionsRequired": ["KHR_materials_emissive_strength"],"#,
+    );
+    let emission = hit_square(&json).emission;
+    assert!(approx(emission.x, 6.0, 1e-5), "{emission:?}");
+    assert!(approx(emission.y, 3.0, 1e-5), "{emission:?}");
+    assert!(approx(emission.z, 1.5, 1e-5), "{emission:?}");
+}
+
+#[test]
+fn an_unlit_material_shows_its_base_colour_and_nothing_else() {
+    // Unlit shows base colour times texture, whatever the PBR fields and the lights say.
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{
+                 "emissiveFactor": [1.0, 1.0, 1.0],
+                 "pbrMetallicRoughness": {{
+                   "baseColorFactor": [0.5, 1.0, 1.0, 1.0],
+                   "baseColorTexture": {{"index": 0}},
+                   "metallicFactor": 1.0
+                 }},
+                 "extensions": {{
+                   "KHR_materials_unlit": {{}},
+                   "KHR_materials_emissive_strength": {{"emissiveStrength": 9.0}}
+                 }}
+               }}]"#,
+            one_texel([255, 188, 0, 255])
+        ),
+        r#""extensionsRequired": ["KHR_materials_unlit"],"#,
+    );
+    let hit = hit_square(&json);
+    assert!(hit.material.unlit);
+    assert!(approx(hit.material.base.x, 0.5, 1e-5), "{:?}", hit.material);
+    assert!(
+        approx(hit.material.base.y, 0.5029, 2e-3),
+        "{:?}",
+        hit.material
+    );
+    assert!(approx(hit.material.base.z, 0.0, 1e-5), "{:?}", hit.material);
+    assert_eq!(hit.emission, V3::ZERO);
+
+    // Rendered, the picture is the colour itself: not the lit, rough metal it would be.
+    let asset = load_gltf_json(&json).expect("loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let settings = Settings {
+        width: 1,
+        height: 1,
+        spp: 16,
+        noise: 0.0,
+        depth: 3,
+        seed: 3,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let camera = rust_motion_raytrace::Camera {
+        eye: v3(0.0, -3.0, 0.0),
+        target: V3::ZERO,
+        up: v3(0.0, 0.0, 1.0),
+        fov: 10.0,
+        aperture: 0.0,
+        focus: 3.0,
+    };
+    let (linear, _) = render(&scene, &camera, &settings);
+    assert!(approx(linear[0].x, 0.5, 1e-3), "{:?}", linear[0]);
+    assert!(approx(linear[0].y, 0.5029, 3e-3), "{:?}", linear[0]);
+}
+
+/// glTF normal maps are +Y up: green above the middle tilts the normal toward the top of the
+/// image (v = 0), with the tangents of the file or with computed ones.
+#[test]
+fn a_computed_tangent_frame_keeps_the_green_channel_up() {
+    // A normal tilted 45 degrees toward the top of the image.
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"normalTexture": {{"index": 0}}}}]"#,
+            one_texel([128, 218, 218, 255])
+        ),
+        "",
+    );
+    let hit = hit_square(&json);
+    // The top of the square is +z in scene space.
+    assert!(approx(hit.ns.z, 0.707, 0.02), "{:?}", hit.ns);
+}
+
+/// An image of four solid quarters as texture 0: red and green on top, blue and white below.
+fn four_colours() -> String {
+    let texels: Vec<u8> = (0..64)
+        .flat_map(|i| match (i % 8 >= 4, i / 8 >= 4) {
+            (false, false) => [255, 0, 0, 255],
+            (true, false) => [0, 255, 0, 255],
+            (false, true) => [0, 0, 255, 255],
+            (true, true) => [255, 255, 255, 255],
+        })
+        .collect();
+    let png = encode_png_rgba8(8, 8, &texels);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    format!(
+        r#""images": [{{"uri": "data:image/png;base64,{b64}"}}], "textures": [{{"source": 0}}]"#
+    )
+}
+
+/// The base colour at the middle of the top left quarter of the square, where the texture
+/// coordinates are (0.25, 0.25), with `transform` on the base colour texture.
+fn colour_at_top_left(transform: &str) -> [f32; 3] {
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{
+                 "index": 0, "extensions": {{"KHR_texture_transform": {transform}}}
+               }}}}}}]"#,
+            four_colours()
+        ),
+        r#""extensionsRequired": ["KHR_texture_transform"],"#,
+    );
+    let asset = load_gltf_json(&json).expect("glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let base = scene
+        .intersect(v3(-0.5, -3.0, 0.5), v3(0.0, 1.0, 0.0))
+        .expect("hit the square")
+        .material
+        .base;
+    [base.x, base.y, base.z]
+}
+
+fn assert_colour(got: [f32; 3], want: [f32; 3]) {
+    for (g, w) in got.iter().zip(want) {
+        assert!(approx(*g, w, 1e-3), "got {got:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn texture_transform_scales_turns_and_then_moves_the_coordinates() {
+    assert_colour(colour_at_top_left("{}"), [1.0, 0.0, 0.0]);
+    assert_colour(
+        colour_at_top_left(r#"{"offset": [0.5, 0.0]}"#),
+        [0.0, 1.0, 0.0],
+    );
+    // A quarter turn counter-clockwise on the image takes (u, v) to (v, -u).
+    assert_colour(
+        colour_at_top_left(r#"{"rotation": 1.5707963}"#),
+        [0.0, 0.0, 1.0],
+    );
+    assert_colour(
+        colour_at_top_left(r#"{"scale": [3.0, 1.0], "rotation": 1.5707963, "offset": [0.5, 0.0]}"#),
+        [0.0, 1.0, 0.0],
+    );
+}
+
+#[test]
+fn every_texture_slot_and_the_cutout_keep_their_own_transform() {
+    let slot = |offset: f32| {
+        format!(
+            r#"{{"index": 0, "extensions": {{"KHR_texture_transform": {{"offset": [{offset}, 0.0]}}}}}}"#
+        )
+    };
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{
+                 "alphaMode": "MASK",
+                 "pbrMetallicRoughness": {{
+                   "baseColorTexture": {}, "metallicRoughnessTexture": {}
+                 }},
+                 "normalTexture": {}, "emissiveTexture": {}, "emissiveFactor": [1.0, 1.0, 1.0]
+               }}]"#,
+            four_colours(),
+            slot(0.1),
+            slot(0.2),
+            slot(0.3),
+            slot(0.4)
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("glTF loads");
+    let graph = &asset.materials[0].graph;
+    let lowered = graph.lower_principled().expect("lowers for GPU");
+    let offsets = lowered.uv_transforms.map(|t| t.offset[0]);
+    assert_eq!(offsets, [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(graph.cutout.expect("mask").transform.offset, [0.1, 0.0]);
+}
+
+#[test]
+fn a_cutout_follows_the_texture_transform() {
+    // Opaque on the left, transparent on the right.
+    let png = encode_png_rgba8(2, 1, &[255, 255, 255, 255, 255, 255, 255, 0]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let json = textured_square(
+        &format!(
+            r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+               "textures": [{{"source": 0}}],
+               "materials": [{{
+                 "alphaMode": "MASK",
+                 "pbrMetallicRoughness": {{"baseColorTexture": {{
+                   "index": 0,
+                   "extensions": {{"KHR_texture_transform": {{"offset": [0.5, 0.0]}}}}
+                 }}}}
+               }}]"#
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("glTF loads");
+    let scene = asset.build_scene(None, 0.0).expect("scene builds");
+    let toward = v3(0.0, 1.0, 0.0);
+    assert!(scene.intersect(v3(-0.5, -3.0, 0.0), toward).is_none());
+    assert!(scene.intersect(v3(0.5, -3.0, 0.0), toward).is_some());
+}
+
+/// Turning a normal map turns the directions it stores with it.
+#[test]
+fn a_turned_normal_map_turns_its_normals() {
+    // A normal tilted toward the top of the image, turned a quarter.
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{"normalTexture": {{
+                 "index": 0,
+                 "extensions": {{"KHR_texture_transform": {{"rotation": 1.5707963}}}}
+               }}}}]"#,
+            one_texel([128, 218, 218, 255])
+        ),
+        "",
+    );
+    let hit = hit_square(&json);
+    // The image turned counter-clockwise in texture coordinates, so its top now points along
+    // +u, which is +x here.
+    assert!(approx(hit.ns.x, 0.707, 0.02), "{:?}", hit.ns);
+    assert!(approx(hit.ns.z, 0.0, 0.02), "{:?}", hit.ns);
+}
+
+#[test]
+fn a_texture_transform_on_another_uv_set_is_refused_when_required_and_skipped_when_not() {
+    let materials = format!(
+        r#"{}, "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{
+             "index": 0,
+             "extensions": {{"KHR_texture_transform": {{"offset": [0.5, 0.0], "texCoord": 1}}}}
+           }}}}}}]"#,
+        four_colours()
+    );
+    let required = textured_square(
+        &materials,
+        r#""extensionsRequired": ["KHR_texture_transform"],"#,
+    );
+    let error = load_gltf_json(&required).expect_err("TEXCOORD_1 is not read");
+    assert!(error.to_string().contains("texCoord"), "{error}");
+
+    let asset = load_gltf_json(&textured_square(&materials, "")).expect("skipped");
+    let lowered = asset.materials[0].graph.lower_principled().expect("lowers");
+    assert_eq!(lowered.uv_transforms[0].offset, [0.0, 0.0]);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_apply_texture_transforms() {
+    let slot = |transform: &str| {
+        format!(r#"{{"index": 0, "extensions": {{"KHR_texture_transform": {transform}}}}}"#)
+    };
+    let json = textured_square(
+        &format!(
+            r#"{}, "materials": [{{
+                 "pbrMetallicRoughness": {{
+                   "baseColorTexture": {}, "metallicFactor": 0.0
+                 }},
+                 "normalTexture": {}
+               }}]"#,
+            four_colours(),
+            slot(r#"{"offset": [0.25, 0.5], "rotation": 0.6, "scale": [1.5, -0.75]}"#),
+            slot(r#"{"rotation": 1.1, "scale": [2.0, -2.0]}"#)
+        ),
+        "",
+    );
+    assert_gpu_matches_cpu(&json, 0.012);
+}
+
+/// A file with only nodes, carrying the lights of `KHR_lights_punctual`.
+fn lit_nodes(lights: &str, nodes: &str) -> String {
+    format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          "extensionsUsed": ["KHR_lights_punctual"],
+          "extensionsRequired": ["KHR_lights_punctual"],
+          "extensions": {{"KHR_lights_punctual": {{"lights": {lights}}}}},
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": {nodes}
+        }}"#
+    )
+}
+
+fn lights_of(json: &str) -> Vec<Light> {
+    load_gltf_json(json)
+        .expect("glTF loads")
+        .build_scene(None, 0.0)
+        .expect("scene builds")
+        .lights
+}
+
+fn close(a: V3, b: [f32; 3]) -> bool {
+    approx(a.x, b[0], 1e-5) && approx(a.y, b[1], 1e-5) && approx(a.z, b[2], 1e-5)
+}
+
+/// Units: candela and lux divided by 683, the photometric constant that Blender's exporter and
+/// importer use.
+#[test]
+fn punctual_lights_take_their_place_from_their_node() {
+    // The root is turned -90 degrees about x, so local -z points down (glTF -y).
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let json = lit_nodes(
+        r#"[
+          {"type": "directional", "intensity": 683.0, "color": [1.0, 0.5, 0.25]},
+          {"type": "point", "intensity": 1366.0, "range": 7.0},
+          {"type": "spot", "intensity": 683.0,
+           "spot": {"innerConeAngle": 0.2, "outerConeAngle": 0.5}},
+          {"type": "spot", "intensity": 683.0, "spot": {}}
+        ]"#,
+        &format!(
+            r#"[
+              {{"children": [1, 2, 3, 4]}},
+              {{"rotation": [-{s}, 0.0, 0.0, {s}], "extensions": {{"KHR_lights_punctual": {{"light": 0}}}}}},
+              {{"translation": [1.0, 2.0, 3.0], "extensions": {{"KHR_lights_punctual": {{"light": 1}}}}}},
+              {{"translation": [0.0, 4.0, 0.0], "rotation": [-{s}, 0.0, 0.0, {s}],
+                "scale": [2.0, 2.0, 2.0], "extensions": {{"KHR_lights_punctual": {{"light": 2}}}}}},
+              {{"extensions": {{"KHR_lights_punctual": {{"light": 3}}}}}}
+            ]"#
+        ),
+    );
+    let lights = lights_of(&json);
+    assert_eq!(lights.len(), 4);
+    let mut checked = 0;
+    for light in lights {
+        match light {
+            Light::Directional {
+                toward,
+                irradiance,
+                angle,
+            } => {
+                // Light travels down (-z in scene space), so it is toward +z.
+                assert!(close(toward, [0.0, 0.0, 1.0]), "{toward:?}");
+                assert!(close(irradiance, [1.0, 0.5, 0.25]), "{irradiance:?}");
+                assert_eq!(angle, 0.0);
+                checked += 1;
+            }
+            Light::Point {
+                position,
+                intensity,
+                radius,
+                falloff,
+            } => {
+                // glTF (1, 2, 3) is (1, -3, 2) in the scene.
+                assert!(close(position, [1.0, -3.0, 2.0]), "{position:?}");
+                assert!(close(intensity, [2.0; 3]), "{intensity:?}");
+                assert_eq!(radius, 0.0);
+                assert_eq!(falloff, Falloff::InverseSquare { range: Some(7.0) });
+                checked += 1;
+            }
+            Light::Spot {
+                position,
+                direction,
+                cos_inner,
+                cos_outer,
+                falloff,
+                ..
+            } => {
+                assert_eq!(falloff, Falloff::InverseSquare { range: None });
+                if approx(cos_outer, 0.5_f32.cos(), 1e-5) {
+                    assert!(approx(cos_inner, 0.2_f32.cos(), 1e-5));
+                    // Neither the scale nor the parent turns the cone anywhere else.
+                    assert!(close(position, [0.0, 0.0, 4.0]), "{position:?}");
+                    assert!(close(direction, [0.0, 0.0, -1.0]), "{direction:?}");
+                } else {
+                    // The defaults: a hard inner angle of 0 and 45 degrees outside.
+                    assert!(approx(cos_inner, 1.0, 1e-6));
+                    assert!(approx(cos_outer, std::f32::consts::FRAC_PI_4.cos(), 1e-5));
+                    // Unturned, -z in glTF is +y in the scene.
+                    assert!(close(direction, [0.0, 1.0, 0.0]), "{direction:?}");
+                }
+                checked += 1;
+            }
+            Light::Area { .. } => panic!("glTF has no area lights"),
+        }
+    }
+    assert_eq!(checked, 4);
+}
+
+#[test]
+fn only_lights_of_reachable_nodes_are_lit() {
+    let json = lit_nodes(
+        r#"[{"type": "point"}]"#,
+        r#"[{}, {"extensions": {"KHR_lights_punctual": {"light": 0}}}]"#,
+    );
+    assert!(lights_of(&json).is_empty());
+}
+
+#[test]
+fn malformed_punctual_lights_are_refused() {
+    let node = r#"[{"extensions": {"KHR_lights_punctual": {"light": 0}}}]"#;
+    for (lights, message) in [
+        (r#"[]"#, "missing light"),
+        (r#"[{"type": "laser"}]"#, "type"),
+        (r#"[{"type": "spot"}]"#, "spot"),
+        (
+            r#"[{"type": "spot", "spot": {"innerConeAngle": 0.6, "outerConeAngle": 0.5}}]"#,
+            "cone",
+        ),
+        (r#"[{"type": "point", "range": 0.0}]"#, "range"),
+        (r#"[{"type": "point", "intensity": -1.0}]"#, "intensity"),
+    ] {
+        let error = load_gltf_json(&lit_nodes(lights, node)).expect_err(lights);
+        assert!(error.to_string().contains(message), "{lights}: {error}");
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_light_the_scene_with_punctual_lights() {
+    // A spot above the square's face, pointing at it, and a warm point light beside it.
+    let json = textured_square_with_nodes(
+        r#""materials": [{"pbrMetallicRoughness": {"metallicFactor": 0.0}}]"#,
+        r#""extensions": {"KHR_lights_punctual": {"lights": [
+             {"type": "spot", "intensity": 2000.0,
+              "spot": {"innerConeAngle": 0.3, "outerConeAngle": 0.6}},
+             {"type": "point", "intensity": 700.0, "color": [1.0, 0.4, 0.1], "range": 4.0}
+           ]}},"#,
+        r#"[{"mesh": 0, "children": [1, 2]},
+            {"translation": [0.3, 0.2, 1.5], "extensions": {"KHR_lights_punctual": {"light": 0}}},
+            {"translation": [-1.2, 0.0, 0.5], "extensions": {"KHR_lights_punctual": {"light": 1}}}]"#,
+    );
+    let pictures = assert_gpu_matches_cpu(&json, 0.012);
+    // The lights are there: without them the picture is darker.
+    let dark = textured_square(
+        r#""materials": [{"pbrMetallicRoughness": {"metallicFactor": 0.0}}]"#,
+        "",
+    );
+    let unlit_mean = |rgb: &[u8]| rgb.iter().map(|&v| f64::from(v)).sum::<f64>() / rgb.len() as f64;
+    let without = assert_gpu_matches_cpu(&dark, 0.012);
+    assert!(unlit_mean(&pictures[0]) > unlit_mean(&without[0]) + 3.0);
+}
+
+/// Models ship 4K textures: DamagedHelmet alone has five 2048x2048 images.
+#[test]
+fn a_4096_square_texture_loads() {
+    let png = encode_png_rgba8(4096, 4096, &vec![128; 4096 * 4096 * 4]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let json = textured_square(
+        &format!(
+            r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+               "textures": [{{"source": 0}}],
+               "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}]"#
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("a 4K texture fits");
+    assert_eq!(asset.textures[0].width, 4096);
+}
+
+/// Textures past wgpu's default storage binding (128 MiB) still render, or are refused by name
+/// on an adapter that cannot bind them.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_bvh_binds_textures_larger_than_the_default_limit() {
+    use rust_motion_raytrace::{TraceBackend, Tracer};
+
+    let png = encode_png_rgba8(3000, 3000, &vec![200; 3000 * 3000 * 4]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let json = textured_square(
+        &format!(
+            r#""images": [{{"uri": "data:image/png;base64,{b64}"}}],
+               "textures": [{{"source": 0}}],
+               "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}]"#
+        ),
+        "",
+    );
+    let asset = load_gltf_json(&json).expect("loads");
+    let art = rust_motion_raytrace::Artwork {
+        scene: asset.build_scene(None, 0.0).expect("scene builds"),
+        camera: asset.default_camera(),
+        grade: rust_motion_raytrace::Grade {
+            exposure: 1.0,
+            bloom: 0.0,
+            vignette: 0.0,
+            saturation: 1.0,
+            tonemap: ToneMap::Standard,
+        },
+        width: 16,
+        height: 16,
+        seed: 1,
+    };
+    let settings = Settings {
+        width: 16,
+        height: 16,
+        spp: 4,
+        noise: 0.0,
+        depth: 2,
+        seed: 1,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let Ok(mut tracer) = Tracer::new(TraceBackend::GpuBvh) else {
+        return;
+    };
+    match tracer.render(&art, &settings, false) {
+        Ok(picture) => assert_eq!(picture.len(), 16 * 16 * 3),
+        Err(error) => assert!(error.contains("binding"), "{error}"),
+    }
+}
+
+/// The ground colour at `(x, y)` times `scale`, under the square scaled by `scale`.
+fn ground_base(scale: f32, x: f32, y: f32) -> V3 {
+    let nodes = format!(r#"[{{"mesh": 0, "scale": [{scale}, {scale}, {scale}]}}]"#);
+    let json = textured_square_with_nodes(r#""materials": [{}]"#, "", &nodes);
+    load_gltf_json(&json)
+        .expect("loads")
+        .build_scene(None, 0.0)
+        .expect("scene builds")
+        .intersect(v3(x, y, 10.0) * scale, v3(0.0, 0.0, -1.0))
+        .expect("hit the ground")
+        .material
+        .base
+}
+
+#[test]
+fn the_ground_looks_the_same_under_a_model_of_any_size() {
+    for (x, y) in [(-2.0, -1.0), (0.5, -1.5), (2.0, 2.0)] {
+        let one = ground_base(1.0, x, y);
+        for scale in [0.01, 100.0] {
+            let other = ground_base(scale, x, y);
+            assert!(
+                (one - other).len() < 1e-4,
+                "at ({x}, {y}), scale {scale}: {one:?} against {other:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_default_view_is_as_close_to_a_small_model_as_to_a_large_one() {
+    // A square 2 cm across.
+    let camera = |scale: f32| {
+        let nodes = format!(r#"[{{"mesh": 0, "scale": [{scale}, {scale}, {scale}]}}]"#);
+        let json = textured_square_with_nodes(r#""materials": [{}]"#, "", &nodes);
+        load_gltf_json(&json).expect("loads").default_camera()
+    };
+    let (one, small) = (camera(1.0), camera(0.01));
+    let (from_one, from_small) = (one.eye - one.target, small.eye - small.target);
+    assert!(
+        (from_one * 0.01 - from_small).len() < 1e-5,
+        "{from_small:?} against {from_one:?}"
+    );
+}
+
+#[test]
+fn a_spot_light_may_have_a_hard_edge() {
+    let json = lit_nodes(
+        r#"[{"type": "spot", "spot": {"innerConeAngle": 0.5, "outerConeAngle": 0.5}}]"#,
+        r#"[{"extensions": {"KHR_lights_punctual": {"light": 0}}}]"#,
+    );
+    assert_eq!(lights_of(&json).len(), 1);
+}
+
+#[test]
+fn a_skin_cannot_list_more_joints_than_there_can_be_nodes() {
+    let joints = vec!["0"; 16_385].join(",");
+    let json = format!(
+        r#"{{"asset": {{"version": "2.0"}}, "nodes": [{{}}], "skins": [{{"joints": [{joints}]}}]}}"#
+    );
+    let error = load_gltf_json(&json).expect_err("too many joints");
+    assert!(error.to_string().contains("joint"), "{error}");
+}
+
+/// A 2x2 square, standing up, that rises 3 units in one second.
+fn rising_square() -> String {
+    let mut bin = Vec::new();
+    for f in [
+        -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+    ] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for i in [0_u16, 1, 2, 0, 2, 3] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    for f in [0.0_f32, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": [{{"mesh": 0}}],
+          "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1}}]}}],
+          "animations": [{{
+            "channels": [{{"sampler": 0, "target": {{"node": 0, "path": "translation"}}}}],
+            "samplers": [{{"input": 2, "output": 3}}]
+          }}],
+          "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{b64}"}}],
+          "bufferViews": [
+            {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
+            {{"buffer": 0, "byteOffset": 48, "byteLength": 12}},
+            {{"buffer": 0, "byteOffset": 60, "byteLength": 8}},
+            {{"buffer": 0, "byteOffset": 68, "byteLength": 24}}
+          ],
+          "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}},
+            {{"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}},
+            {{"bufferView": 2, "componentType": 5126, "count": 2, "type": "SCALAR"}},
+            {{"bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC3"}}
+          ]
+        }}"#,
+        bin.len()
+    )
+}
+
+#[test]
+fn the_ground_stays_put_while_a_model_animates() {
+    let asset = load_gltf_json(&rising_square()).expect("loads");
+    for time in [0.0, 0.5] {
+        let scene = asset.build_scene(Some(0), time).expect("scene builds");
+        assert!(
+            approx(scene.ground.z, -1.0, 1e-6),
+            "at {time} s: {}",
+            scene.ground.z
+        );
+    }
 }

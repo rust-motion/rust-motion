@@ -11,6 +11,7 @@ mod provider;
 pub mod scene3d;
 pub mod session;
 pub mod tools;
+pub mod trace;
 
 pub use provider::{text_content, ToolProvider};
 
@@ -244,7 +245,7 @@ impl ToolProvider for Arc<Mutex<McpSession>> {
     }
 
     fn instructions(&self) -> &str {
-        "Video/audio editing server: create projects, edit timeline tracks and clips, apply color grading, and add captions. Register media with asset_import before using it in clips. preview_frame decodes image and video assets but is not a final render, and render_composition is not implemented. For 3D, describe a scene with scene3d_create (nodes, relations such as place.on and place.next_to, camera framing), edit it with scene3d_apply and check the facts it returns; positions are resolved by the engine. scene3d_render draws the scene as an image so that you can look at it; it is a CPU preview, not a final render. 3D scenes are not placed on the timeline by this server yet."
+        "Video/audio editing server: create projects, edit timeline tracks and clips, apply color grading, and add captions. Register media with asset_import before using it in clips. preview_frame decodes image and video assets but is not a final render, and render_composition is not implemented. For 3D, describe a scene with scene3d_create (nodes, relations such as place.on and place.next_to, camera framing), edit it with scene3d_apply and check the facts it returns; positions are resolved by the engine. scene3d_render draws the scene as an image so that you can look at it: a fast preview, or with renderer path a path-traced picture with shadows, reflections and indirect light. scene3d_export path traces the scene into a new PNG, or an MP4 in which the camera circles it, inside the media root. 3D scenes are not placed on the timeline by this server yet."
     }
 
     fn tools(&self) -> Vec<tools::ToolDef> {
@@ -266,7 +267,10 @@ impl ToolProvider for Arc<Mutex<McpSession>> {
                 report.remove("image_data_url");
             }
             let heading = if tool_name == "scene3d_render" {
-                "3D scene (CPU preview)".to_string()
+                match result.get("backend").and_then(Value::as_str) {
+                    Some(backend) => format!("3D scene (path traced on {backend})"),
+                    None => "3D scene (CPU preview)".to_string(),
+                }
             } else {
                 let label = match result.get("preview_kind").and_then(Value::as_str) {
                     Some("media") => "Media",

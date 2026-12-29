@@ -4,7 +4,10 @@
 //! Uses `metal = "0.33"` directly on macOS so Apple Silicon RT cores execute BVH traversal and
 //! ray-triangle intersection in silicon:
 //! - Camera-only changes reuse vertex buffers, material buffers, BLAS and TLAS verbatim.
-//! - Material-only changes upload only `rt_mat_buf` (BLAS and TLAS stay resident).
+//! - Material-only changes upload only `rt_mat_buf` (BLAS stays resident; TLAS too unless an
+//!   instance gains or loses an alpha cutout).
+//! - Light and environment changes upload only `scene_data_buf`.
+//! - Texture changes upload only the atlas.
 //! - Transform-only changes update instance buffers and rebuild/refit TLAS only (BLAS stays
 //!   resident).
 //! - Geometry changes rebuild BLAS and TLAS.
@@ -12,20 +15,29 @@
 //! Per ADR 0014, the CPU path tracer remains the reference oracle.
 
 use crate::depsgraph::{DepsGraphStats, DirtyFlags, SceneDepsGraph};
+use crate::film::{Film, Guides};
+use crate::gpu::bvh::{
+    append_scene_tables, backdrop_uniform, gpu_ground_z, gpu_material, pack_texture_atlas,
+    GpuMaterial, GpuSceneTables,
+};
 use crate::gpu::{GpuError, GpuRendered};
-use crate::math::{v3, PI, V3};
-use crate::post::{develop, Grade};
+use crate::material_graph::TextureImage;
+use crate::math::PI;
+use crate::post::Grade;
 use crate::render::{Camera, Settings};
 use crate::scene::Scene;
+use metal::objc::rc::autoreleasepool;
 use metal::{
     AccelerationStructure, AccelerationStructureGeometryDescriptor,
     AccelerationStructureTriangleGeometryDescriptor, Array, Buffer, CommandQueue, CompileOptions,
-    ComputePipelineState, Device, InstanceAccelerationStructureDescriptor,
+    ComputePipelineDescriptor, ComputePipelineState, Device, FunctionHandle,
+    InstanceAccelerationStructureDescriptor, IntersectionFunctionTable,
+    IntersectionFunctionTableDescriptor, LinkedFunctions,
     MTLAccelerationStructureInstanceDescriptor, MTLAccelerationStructureInstanceOptions,
     MTLAttributeFormat, MTLIndexType, MTLResourceOptions, MTLResourceUsage, MTLSize,
     PrimitiveAccelerationStructureDescriptor,
 };
-use std::ffi::c_void;
+use std::sync::Arc;
 
 /// Samples traced per Metal compute batch.
 const METAL_RT_BATCH: u32 = 32;
@@ -34,20 +46,10 @@ const MAX_SOFTBOXES: usize = 16;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RtInstance {
-    c0: [f32; 4],
+    c0: [f32; 4], // w: 1 when the mesh has texture coordinates
     c1: [f32; 4],
     c2: [f32; 4],
     offsets: [u32; 4], // idx_offset, vtx_offset, tri_mat_offset, mat_offset
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RtMaterial {
-    base_rough: [f32; 4],
-    props: [f32; 4],
-    emission_metal: [f32; 4],
-    tex_ids: [i32; 4],
-    tex_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -65,65 +67,72 @@ struct RtParams {
     size: [u32; 4],
     cfg: [u32; 4],
     flags: [f32; 4],
+    tables: GpuSceneTables,
     cam_eye: [f32; 4],
     cam_fwd: [f32; 4],
     cam_right: [f32; 4],
     cam_up: [f32; 4],
     sky_zenith: [f32; 4],
     sky_horizon: [f32; 4],
+    backdrop: [f32; 4],
     ground_other: [f32; 4],
     ground_grad: [f32; 4],
     ground_base: [f32; 4],
     ground_props: [f32; 4],
+    ground_extra: [f32; 4],
+    ground_absorb_cutoff: [f32; 4],
     boxes: [RtSoftbox; MAX_SOFTBOXES],
 }
 
+/// A shared buffer holding `data`, long enough for one element even when `data` is empty (Metal
+/// requires that of a bound argument); bytes past the data are zero.
 fn buffer_from_slice<T>(device: &Device, data: &[T]) -> Buffer {
-    let bytes = std::mem::size_of_val(data).max(16) as u64;
-    if data.is_empty() {
-        return device.new_buffer(bytes, MTLResourceOptions::StorageModeShared);
+    let len = std::mem::size_of_val(data);
+    let size = len.max(std::mem::size_of::<T>()).max(16);
+    let buffer = device.new_buffer(size as u64, MTLResourceOptions::StorageModeShared);
+    // SAFETY: the new StorageModeShared buffer holds `size >= len` writable bytes that nothing
+    // else refers to yet, and `data` holds `len` readable bytes.
+    unsafe {
+        let contents = buffer.contents().cast::<u8>();
+        std::ptr::write_bytes(contents, 0, size);
+        std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), contents, len);
     }
-    device.new_buffer_with_data(
-        data.as_ptr() as *const c_void,
-        bytes,
-        MTLResourceOptions::StorageModeShared,
-    )
+    buffer
 }
 
-fn pack_materials(scene: &Scene) -> Vec<RtMaterial> {
-    let mut rt_materials: Vec<RtMaterial> = Vec::new();
-    for inst in &scene.instances {
-        for (slot, m) in inst.materials.iter().enumerate() {
-            if let Some(lm) = scene.lowered_material_for(inst, slot) {
-                rt_materials.push(RtMaterial {
-                    base_rough: [
-                        lm.base_color.x,
-                        lm.base_color.y,
-                        lm.base_color.z,
-                        lm.roughness,
-                    ],
-                    props: [lm.f0, 0.0, 0.0, lm.sheen],
-                    emission_metal: [lm.emission.x, lm.emission.y, lm.emission.z, lm.metallic],
-                    tex_ids: [
-                        lm.base_color_tex.map_or(-1, |i| i as i32),
-                        lm.metallic_roughness_tex.map_or(-1, |i| i as i32),
-                        lm.normal_tex.map_or(-1, |i| i as i32),
-                        lm.emissive_tex.map_or(-1, |i| i as i32),
-                    ],
-                    tex_params: [lm.normal_scale, 0.0, 0.0, 0.0],
-                });
-            } else {
-                rt_materials.push(RtMaterial {
-                    base_rough: [m.base.x, m.base.y, m.base.z, m.roughness],
-                    props: [m.f0, m.glow, m.grain, m.sheen],
-                    emission_metal: [0.0; 4],
-                    tex_ids: [-1; 4],
-                    tex_params: [1.0, 0.0, 0.0, 0.0],
-                });
-            }
-        }
-    }
-    rt_materials
+fn pack_materials(scene: &Scene) -> Vec<GpuMaterial> {
+    scene
+        .instances
+        .iter()
+        .flat_map(|inst| {
+            inst.materials
+                .iter()
+                .enumerate()
+                .map(|(slot, m)| gpu_material(m, scene.lowered_material_for(inst, slot)))
+        })
+        .collect()
+}
+
+/// The lights and environment tables, in a buffer of their own.
+fn pack_scene_data(scene: &Scene) -> (Vec<[f32; 4]>, GpuSceneTables) {
+    let mut data = Vec::new();
+    let tables = append_scene_tables(&mut data, scene);
+    (data, tables)
+}
+
+/// Which instances have an alpha cutout, and so must call the intersection function.
+fn cutout_flags(scene: &Scene) -> Vec<bool> {
+    scene.instances.iter().map(|i| i.has_cutout).collect()
+}
+
+/// Whether the atlas built from `cached` still holds what `textures` say. A shared texture is
+/// known to be the same; otherwise the texels are compared, which costs little beside tracing.
+fn same_textures(cached: &[Arc<TextureImage>], textures: &[Arc<TextureImage>]) -> bool {
+    cached.len() == textures.len()
+        && cached
+            .iter()
+            .zip(textures)
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
 }
 
 fn pack_instances(
@@ -147,14 +156,20 @@ fn pack_instances(
                 [w.t.x, w.t.y, w.t.z],
             ],
             options: MTLAccelerationStructureInstanceOptions::DisableTriangleCulling
-                | MTLAccelerationStructureInstanceOptions::Opaque,
+                | if inst.has_cutout {
+                    MTLAccelerationStructureInstanceOptions::NonOpaque
+                } else {
+                    MTLAccelerationStructureInstanceOptions::Opaque
+                },
             mask: 0xff,
             intersection_function_table_offset: 0,
             acceleration_structure_index: inst.mesh as u32,
         });
         let inv = &inst.to_object;
+        let data = &scene.meshes[inst.mesh].data;
+        let has_uv = f32::from(u8::from(data.uv.len() == data.pos.len()));
         rt_instances.push(RtInstance {
-            c0: [inv.c0.x, inv.c0.y, inv.c0.z, 0.0],
+            c0: [inv.c0.x, inv.c0.y, inv.c0.z, has_uv],
             c1: [inv.c1.x, inv.c1.y, inv.c1.z, 0.0],
             c2: [inv.c2.x, inv.c2.y, inv.c2.z, 0.0],
             offsets: [idx_off, vtx_off, tm_off, mat_off],
@@ -179,6 +194,11 @@ struct MetalRtCache {
     rt_mat_buf: Buffer,
     tex_atlas_buf: Buffer,
     tex_table_buf: Buffer,
+    /// The textures in the atlas.
+    textures: Vec<Arc<TextureImage>>,
+    scene_data_buf: Buffer,
+    tables: GpuSceneTables,
+    cutout_flags: Vec<bool>,
     tlas: AccelerationStructure,
     tlas_size: u64,
     scratch: Buffer,
@@ -189,6 +209,8 @@ struct MetalRtCache {
     guide_a_buf: Buffer,
     guide_n_buf: Buffer,
     params_buf: Buffer,
+    /// Holds `cutout_intersection`; this cache's buffers are bound into it before every render.
+    cutout_table: IntersectionFunctionTable,
 }
 
 /// Reusable Apple Silicon hardware ray-tracing session (`MTLAccelerationStructure`).
@@ -199,8 +221,11 @@ pub struct MetalRtSession {
     device: Device,
     queue: CommandQueue,
     pipeline: ComputePipelineState,
+    /// `cutout_intersection`, for the function table of each cache.
+    cutout: FunctionHandle,
     depsgraph: SceneDepsGraph,
-    cache: Option<MetalRtCache>,
+    /// Boxed to keep the session small for callers that hold it in an enum.
+    cache: Option<Box<MetalRtCache>>,
     pub adapter: String,
 }
 
@@ -221,13 +246,26 @@ impl MetalRtSession {
         let func = lib
             .get_function("metal_rt_main", None)
             .map_err(GpuError::Device)?;
-        let pipeline = device
-            .new_compute_pipeline_state_with_function(&func)
+        let cutout = lib
+            .get_function("cutout_intersection", None)
             .map_err(GpuError::Device)?;
+        let linked = LinkedFunctions::new();
+        linked.set_functions(&[&cutout]);
+        let descriptor = ComputePipelineDescriptor::new();
+        descriptor.set_compute_function(Some(&func));
+        descriptor.set_linked_functions(&linked);
+        let pipeline = device
+            .new_compute_pipeline_state(&descriptor)
+            .map_err(GpuError::Device)?;
+        let cutout = pipeline
+            .function_handle_with_function(&cutout)
+            .ok_or_else(|| GpuError::Device("no handle for cutout_intersection".to_owned()))?
+            .to_owned();
         Ok(Self {
             device,
             queue,
             pipeline,
+            cutout,
             depsgraph: SceneDepsGraph::new(),
             cache: None,
             adapter,
@@ -274,13 +312,39 @@ impl MetalRtSession {
         grade: &Grade,
         denoise: bool,
     ) -> Result<GpuRendered, &'static str> {
+        let film = self.try_trace_cached(scene, cam, set, denoise)?;
+        Ok(self.rendered(&film, set, grade, denoise))
+    }
+
+    /// Traces `scene` into a [`Film`] that is not yet developed, so that several traces add up
+    /// to one picture, reusing what [`Self::try_render_scene_cached`] cached. `guides` keeps
+    /// what the denoiser needs.
+    pub fn try_trace_cached(
+        &mut self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        guides: bool,
+    ) -> Result<Film, &'static str> {
         if scene.has_unsupported_gpu_materials() {
             return Err(
                 "metal-rt backend does not support this custom MaterialGraph topology; use --backend cpu",
             );
         }
-        #[allow(deprecated)]
-        Ok(self.render_scene_cached(scene, cam, set, grade, denoise))
+        Ok(self.trace(scene, cam, set, guides))
+    }
+
+    fn rendered(&self, film: &Film, set: &Settings, grade: &Grade, denoise: bool) -> GpuRendered {
+        GpuRendered {
+            rgb: film.develop(grade, denoise),
+            width: film.width(),
+            height: film.height(),
+            max_spp: set.spp.max(1),
+            mean_spp: film.mean_spp(),
+            seed: set.seed,
+            adapter: self.adapter.clone(),
+            denoised: denoise,
+        }
     }
 
     /// Convenience one-shot wrapper for callers that only hold `&self`.
@@ -304,6 +368,7 @@ impl MetalRtSession {
             device: self.device.clone(),
             queue: self.queue.clone(),
             pipeline: self.pipeline.clone(),
+            cutout: self.cutout.clone(),
             depsgraph: SceneDepsGraph::new(),
             cache: None,
             adapter: self.adapter.clone(),
@@ -327,10 +392,20 @@ impl MetalRtSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
-        assert!(
-            !scene.has_unsupported_gpu_materials(),
-            "metal-rt backend does not support this custom MaterialGraph topology; call try_render_scene_cached or use --backend cpu"
-        );
+        let film = self
+            .try_trace_cached(scene, cam, set, denoise)
+            .unwrap_or_else(|e| panic!("{e}"));
+        self.rendered(&film, set, grade, denoise)
+    }
+
+    fn trace(&mut self, scene: &Scene, cam: &Camera, set: &Settings, guides: bool) -> Film {
+        // Command buffers, encoders and the arrays of a build are autoreleased and hold what
+        // they refer to, and the threads that render have no pool of their own: without this
+        // one every scene that was ever built would stay in memory.
+        autoreleasepool(|| self.trace_in_pool(scene, cam, set, guides))
+    }
+
+    fn trace_in_pool(&mut self, scene: &Scene, cam: &Camera, set: &Settings, guides: bool) -> Film {
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
         let spp = set.spp.max(1);
@@ -345,7 +420,18 @@ impl MetalRtSession {
         };
 
         self.sync_cache(scene, flags, n_pixels, out_bytes);
-        let cache = self.cache.as_ref().expect("cache populated by sync_cache");
+        let cache = self.cache.as_mut().expect("cache populated by sync_cache");
+        // With a noise threshold the pixels' error estimates lie after their sums.
+        let accum_bytes = if set.noise > 0.0 {
+            out_bytes * 2
+        } else {
+            out_bytes
+        };
+        if cache.accum_buf.length() < accum_bytes {
+            cache.accum_buf = self
+                .device
+                .new_buffer(accum_bytes, MTLResourceOptions::StorageModeShared);
+        }
 
         let forward = (cam.target - cam.eye).norm();
         let right = forward.cross(cam.up).norm();
@@ -377,6 +463,10 @@ impl MetalRtSession {
         }
 
         let gm = &scene.ground.material;
+        let ground = gpu_material(gm, None);
+        let mut tables = cache.tables;
+        tables.scene[2] = u32::from(scene.has_transmission());
+        tables.scene[3] = u32::from(scene.has_cutouts());
         let mut params = RtParams {
             size: [width, height, 0, spp],
             cfg: [
@@ -388,9 +478,10 @@ impl MetalRtSession {
             flags: [
                 if set.multi_ggx { 1.0 } else { 0.0 },
                 set.shadow_terminator,
-                scene.ground.z,
-                0.0,
+                gpu_ground_z(scene.ground.z),
+                set.noise.max(0.0),
             ],
+            tables,
             cam_eye: [cam.eye.x, cam.eye.y, cam.eye.z, half],
             cam_fwd: [forward.x, forward.y, forward.z, cam.aperture],
             cam_right: [right.x, right.y, right.z, cam.focus],
@@ -407,6 +498,7 @@ impl MetalRtSession {
                 scene.env.horizon.z,
                 0.0,
             ],
+            backdrop: backdrop_uniform(scene.env.backdrop),
             ground_other: [
                 scene.ground.other.x,
                 scene.ground.other.y,
@@ -421,8 +513,23 @@ impl MetalRtSession {
             ],
             ground_base: [gm.base.x, gm.base.y, gm.base.z, gm.roughness],
             ground_props: [gm.f0, gm.glow, gm.grain, gm.sheen],
+            ground_extra: ground.extra,
+            ground_absorb_cutoff: ground.absorb_cutoff,
             boxes,
         };
+
+        let table_buffers = [
+            &cache.idx_buf,
+            &cache.uv_buf,
+            &cache.tri_mat_buf,
+            &cache.rt_inst_buf,
+            &cache.rt_mat_buf,
+            &cache.tex_atlas_buf,
+            &cache.tex_table_buf,
+        ];
+        for (index, buffer) in (0u64..).zip(table_buffers) {
+            cache.cutout_table.set_buffer(index, Some(buffer), 0);
+        }
 
         let grid = MTLSize::new(width.into(), height.into(), 1);
         let tg = MTLSize::new(8, 8, 1);
@@ -458,6 +565,8 @@ impl MetalRtSession {
             enc.set_buffer(12, Some(&cache.tan_buf), 0);
             enc.set_buffer(13, Some(&cache.tex_atlas_buf), 0);
             enc.set_buffer(14, Some(&cache.tex_table_buf), 0);
+            enc.set_buffer(15, Some(&cache.scene_data_buf), 0);
+            enc.set_intersection_function_table(16, Some(&cache.cutout_table));
             for blas in &cache.blases {
                 enc.use_resource(blas.as_ref(), MTLResourceUsage::Read);
             }
@@ -477,63 +586,26 @@ impl MetalRtSession {
             }
         };
 
-        let raw = read_vec4(&cache.accum_buf);
-        let linear: Vec<V3> = if denoise {
-            let ga = read_vec4(&cache.guide_a_buf);
-            let gn = read_vec4(&cache.guide_n_buf);
-            let clean = crate::denoise::denoise_from_gpu_guides(
-                &raw,
-                &ga,
-                &gn,
-                width as usize,
-                height as usize,
-                spp as f32,
-                true,
-            );
-            clean.into_iter().map(|c| v3(c[0], c[1], c[2])).collect()
-        } else {
-            let inv = 1.0 / spp as f32;
-            raw.into_iter()
-                .map(|c| {
-                    v3(
-                        if c[0].is_finite() {
-                            (c[0] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                        if c[1].is_finite() {
-                            (c[1] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                        if c[2].is_finite() {
-                            (c[2] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                    )
-                })
-                .collect()
-        };
-
-        let rgb = develop(&linear, width as usize, height as usize, grade);
-        GpuRendered {
-            rgb,
-            width: width as usize,
-            height: height as usize,
-            max_spp: spp,
-            seed: set.seed,
-            adapter: self.adapter.clone(),
-            denoised: denoise,
-        }
+        let color = read_vec4(&cache.accum_buf);
+        let guides = guides.then(|| Guides {
+            albedo_depth: read_vec4(&cache.guide_a_buf),
+            normal_luma2: read_vec4(&cache.guide_n_buf),
+        });
+        Film::new(width as usize, height as usize, color, guides)
     }
 
     fn sync_cache(&mut self, scene: &Scene, flags: DirtyFlags, n_pixels: usize, out_bytes: u64) {
         if self.cache.is_none() || flags.needs_blas_rebuild() {
-            self.cache = Some(self.build_full_cache(scene, n_pixels, out_bytes));
+            self.cache = Some(Box::new(self.build_full_cache(scene, n_pixels, out_bytes)));
             return;
         }
         let cache = self.cache.as_mut().expect("cache exists");
+        if !same_textures(&cache.textures, &scene.textures) {
+            let (atlas, table) = pack_texture_atlas(scene);
+            cache.tex_atlas_buf = buffer_from_slice(&self.device, &atlas);
+            cache.tex_table_buf = buffer_from_slice(&self.device, &table);
+        }
+        cache.textures.clone_from(&scene.textures);
         if cache.out_pixels != n_pixels {
             cache.accum_buf = self
                 .device
@@ -564,7 +636,15 @@ impl MetalRtSession {
             }
         }
 
-        if flags.needs_tlas_rebuild() {
+        if flags.contains(DirtyFlags::LIGHTS) {
+            let (data, tables) = pack_scene_data(scene);
+            cache.scene_data_buf = buffer_from_slice(&self.device, &data);
+            cache.tables = tables;
+        }
+
+        let cutouts = cutout_flags(scene);
+        if flags.needs_tlas_rebuild() || cutouts != cache.cutout_flags {
+            cache.cutout_flags = cutouts;
             let (inst_descs, rt_instances) = pack_instances(scene, &cache.mesh_meta);
             let has_instances = !scene.instances.is_empty();
             cache.inst_desc_buf = buffer_from_slice(&self.device, &inst_descs);
@@ -651,9 +731,11 @@ impl MetalRtSession {
         let tan_buf = buffer_from_slice(&self.device, &all_tan);
         let idx_buf = buffer_from_slice(&self.device, &all_idx);
         let tri_mat_buf = buffer_from_slice(&self.device, &all_tri_mat);
-        let (tex_atlas, tex_table) = crate::gpu::bvh::pack_texture_atlas(scene);
+        let (tex_atlas, tex_table) = pack_texture_atlas(scene);
         let tex_atlas_buf = buffer_from_slice(&self.device, &tex_atlas);
         let tex_table_buf = buffer_from_slice(&self.device, &tex_table);
+        let (scene_data, tables) = pack_scene_data(scene);
+        let scene_data_buf = buffer_from_slice(&self.device, &scene_data);
 
         let mut blases: Vec<AccelerationStructure> = Vec::with_capacity(scene.meshes.len());
         let mut blas_descs: Vec<PrimitiveAccelerationStructureDescriptor> =
@@ -747,7 +829,15 @@ impl MetalRtSession {
             MTLResourceOptions::StorageModeShared,
         );
 
+        let table_descriptor = IntersectionFunctionTableDescriptor::new();
+        table_descriptor.set_function_count(1);
+        let cutout_table = self
+            .pipeline
+            .new_intersection_function_table_with_descriptor(&table_descriptor);
+        cutout_table.set_function(&self.cutout, 0);
+
         MetalRtCache {
+            cutout_table,
             pos_buf,
             nrm_buf,
             uv_buf,
@@ -761,6 +851,10 @@ impl MetalRtSession {
             rt_mat_buf,
             tex_atlas_buf,
             tex_table_buf,
+            textures: scene.textures.clone(),
+            scene_data_buf,
+            tables,
+            cutout_flags: cutout_flags(scene),
             tlas,
             tlas_size,
             scratch,
@@ -771,5 +865,26 @@ impl MetalRtSession {
             guide_n_buf,
             params_buf,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_buffer_is_padded_with_zeros_not_with_what_follows_the_data() {
+        let Some(device) = Device::system_default() else {
+            eprintln!("SKIPPED: no Metal device");
+            return;
+        };
+        let data = [u32::MAX; 4];
+        let buffer = buffer_from_slice(&device, &data[..1]);
+        // SAFETY: the buffer is StorageModeShared and at least 16 bytes long.
+        let words = unsafe { std::slice::from_raw_parts(buffer.contents() as *const u32, 4) };
+        assert_eq!(words, [u32::MAX, 0, 0, 0]);
+
+        let empty: [[u32; 16]; 0] = [];
+        assert_eq!(buffer_from_slice(&device, &empty).length(), 64);
     }
 }

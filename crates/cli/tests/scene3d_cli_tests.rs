@@ -700,3 +700,291 @@ fn scene3d_inspect_reports_quantitative_critique_json() {
     assert!(v["center_to_border_focus"].as_f64().is_some());
     assert!(v["warnings"].is_array());
 }
+
+#[test]
+fn scene3d_env_map_lights_the_path_traced_scene() {
+    let dir = tmp_dir("env_map");
+    let doc = tiny_document(&dir);
+    let map = dir.join("sky.png");
+    image::RgbImage::from_fn(16, 8, |_, y| {
+        if y < 4 {
+            image::Rgb([20, 60, 255])
+        } else {
+            image::Rgb([10, 10, 10])
+        }
+    })
+    .save(&map)
+    .unwrap();
+    let render = |name: &str, extra: &[&str]| {
+        let out = dir.join(name);
+        let mut args = vec![
+            "scene3d",
+            "render",
+            doc.to_str().unwrap(),
+            "--tier",
+            "sketch",
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+        image::open(&out).unwrap().to_rgb8().into_raw()
+    };
+
+    let plain = render("plain.png", &[]);
+    let lit = render("lit.png", &["--env-map", map.to_str().unwrap()]);
+    let dimmed = render(
+        "dimmed.png",
+        &[
+            "--env-map",
+            map.to_str().unwrap(),
+            "--env-intensity",
+            "0.2",
+            "--env-rotation",
+            "-90",
+        ],
+    );
+    assert_ne!(plain, lit, "the map changes the picture");
+    let sum = |pixels: &[u8]| pixels.iter().map(|&v| u64::from(v)).sum::<u64>();
+    assert!(sum(&dimmed) < sum(&lit), "a dimmer map gives less light");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn scene3d_inspect_uses_the_env_map() {
+    let dir = tmp_dir("env_map_inspect");
+    let doc = tiny_document(&dir);
+    let doc = doc.to_str().unwrap();
+    let map = dir.join("white.png");
+    image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]))
+        .save(&map)
+        .unwrap();
+    let luma = |what: &[&str], extra: &[&str]| {
+        let mut args = vec!["scene3d", "inspect"];
+        args.extend_from_slice(what);
+        args.extend_from_slice(&["--width", "48", "--height", "64", "--spp", "4", "--json"]);
+        args.extend_from_slice(extra);
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+        let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        v["mean_luma"].as_f64().unwrap()
+    };
+    let env = ["--env-map", map.to_str().unwrap(), "--env-intensity", "4"];
+    for what in [&[doc][..], &["--preset", "hearts"][..]] {
+        assert_ne!(luma(what, &[]), luma(what, &env), "{what:?}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn scene3d_env_map_rejects_what_it_cannot_use() {
+    let dir = tmp_dir("env_map_errors");
+    let doc = tiny_document(&dir);
+    let doc = doc.to_str().unwrap();
+    let out = dir.join("never.png");
+    let out = out.to_str().unwrap();
+    let broken = dir.join("broken.hdr");
+    fs::write(&broken, "not an image").unwrap();
+    let broken = broken.to_str().unwrap();
+    let missing = dir.join("missing.hdr");
+    let missing = missing.to_str().unwrap();
+    let v1 = repo_root().join("examples/scene3d/cup-table-lamp.json");
+    let v1 = v1.to_str().unwrap();
+
+    for args in [
+        vec!["scene3d", "render", doc, "--out", out, "--env-map", broken],
+        vec!["scene3d", "render", doc, "--out", out, "--env-map", missing],
+        vec![
+            "scene3d",
+            "render",
+            doc,
+            "--out",
+            out,
+            "--env-intensity",
+            "2",
+        ],
+        vec!["scene3d", "render", v1, "--out", out, "--env-map", broken],
+        vec![
+            "scene3d",
+            "render",
+            "--preset",
+            "glass",
+            "--out",
+            out,
+            "--env-map",
+            broken,
+        ],
+    ] {
+        let output = run(&args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+    }
+    // A usable map is still refused where nothing path traces.
+    let map = dir.join("white.png");
+    image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]))
+        .save(&map)
+        .unwrap();
+    let map = map.to_str().unwrap();
+    let gpu_doc = repo_root().join("examples/3d/diorama.json");
+    let gpu_doc = gpu_doc.to_str().unwrap();
+    for args in [
+        vec!["scene3d", "render", gpu_doc, "--out", out, "--env-map", map],
+        vec!["scene3d", "inspect", gpu_doc, "--env-map", map],
+        vec!["scene3d", "inspect", "--preset", "glass", "--env-map", map],
+    ] {
+        let output = run(&args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--env-map applies to"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!PathBuf::from(out).exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A version 1 scene document of one small ball seen from straight above.
+fn small_top_view(dir: &std::path::Path) -> PathBuf {
+    let path = dir.join("pea.json");
+    fs::write(
+        &path,
+        r##"{
+            "viewport": { "width": 48, "height": 32 },
+            "background": "#204060",
+            "camera": { "frame": { "view": "top", "margin": 0.2 } },
+            "nodes": [
+                { "id": "pea", "shape": { "type": "sphere", "radius": 0.02 },
+                  "material": { "color": "#e0c040" } }
+            ]
+        }"##,
+    )
+    .unwrap();
+    path
+}
+
+fn mean_difference(a: &std::path::Path, b: &std::path::Path) -> f64 {
+    let (a, b) = (image::open(a).unwrap(), image::open(b).unwrap());
+    assert_eq!(a.dimensions(), b.dimensions());
+    let (a, b) = (a.to_rgb8(), b.to_rgb8());
+    let total: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    total as f64 / a.len() as f64
+}
+
+#[test]
+fn scene3d_path_renders_a_version_1_document() {
+    let dir = tmp_dir("v1_path");
+    let doc = small_top_view(&dir);
+    let doc = doc.to_str().unwrap();
+    let (preview, path) = (dir.join("preview.png"), dir.join("path.png"));
+
+    let output = run(&["scene3d", "render", doc, "--out", preview.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    let output = run(&[
+        "scene3d",
+        "render",
+        doc,
+        "--renderer",
+        "path",
+        "--spp",
+        "16",
+        "--out",
+        path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["device"], "cpu");
+    assert_eq!(
+        (report["width"].as_u64(), report["height"].as_u64()),
+        (Some(48), Some(32))
+    );
+    // The same ball in the same place, lit by the same lights, on the same background.
+    assert!(mean_difference(&preview, &path) < 25.0);
+}
+
+#[test]
+fn scene3d_path_animation_keeps_the_framing_of_a_version_1_document() {
+    let dir = tmp_dir("v1_anim");
+    let doc = small_top_view(&dir);
+    let doc = doc.to_str().unwrap();
+    let still = dir.join("still.png");
+    let frames = dir.join("frames");
+    let video = dir.join("turn.mp4");
+    let render = |extra: &[&str]| {
+        let mut args = vec!["scene3d", "render", doc, "--renderer", "path", "--spp", "8"];
+        args.extend_from_slice(extra);
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+    };
+    render(&["--out", still.to_str().unwrap()]);
+    render(&[
+        "--duration",
+        "0.1",
+        "--fps",
+        "20",
+        "--frames-dir",
+        frames.to_str().unwrap(),
+        "--keep-frames",
+        "--out",
+        video.to_str().unwrap(),
+    ]);
+    assert!(fs::metadata(&video).unwrap().len() > 0);
+    assert!(mean_difference(&still, &frames.join("frame_0000.png")) < 3.0);
+}
+
+#[test]
+fn scene3d_renderer_option_is_checked() {
+    let dir = tmp_dir("v1_options");
+    let v1 = small_top_view(&dir);
+    let v1 = v1.to_str().unwrap();
+    let v2 = tiny_document(&dir);
+    let out = dir.join("out.png");
+    let out = out.to_str().unwrap();
+    let refused = |args: &[&str], text: &str| {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(4), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(text), "{args:?}: {stderr}");
+    };
+    refused(
+        &["scene3d", "render", v1, "--spp", "4", "--out", out],
+        "--renderer path",
+    );
+    refused(
+        &[
+            "scene3d",
+            "render",
+            v2.to_str().unwrap(),
+            "--renderer",
+            "preview",
+            "--out",
+            out,
+        ],
+        "version 1",
+    );
+
+    let translucent = dir.join("glass.json");
+    fs::write(
+        &translucent,
+        r#"{ "nodes": [ { "id": "pane", "shape": { "type": "sphere", "radius": 1.0 },
+                          "material": { "color": "rgba(0, 0, 255, 0.5)" } } ] }"#,
+    )
+    .unwrap();
+    refused(
+        &[
+            "scene3d",
+            "render",
+            translucent.to_str().unwrap(),
+            "--renderer",
+            "path",
+            "--out",
+            out,
+        ],
+        "pane",
+    );
+}

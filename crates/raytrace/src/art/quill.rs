@@ -381,6 +381,7 @@ pub fn artwork() -> Artwork {
             sheen: 0.0,
             sss: 0.0,
             sss_radius: 0.0,
+            ..Material::default()
         };
         let edge = Material {
             base: base.lerp(V3::splat(0.9), 0.16),
@@ -405,6 +406,7 @@ pub fn artwork() -> Artwork {
             sheen: 0.0,
             sss: 0.0,
             sss_radius: 0.0,
+            ..Material::default()
         },
         other: hex(0x2e2048),
         gradient: v3(0.08, 0.10, 0.0),
