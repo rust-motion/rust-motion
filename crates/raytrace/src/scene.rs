@@ -2,7 +2,7 @@
 //! is a gradient or an environment map.
 
 use crate::bvh::{Aabb, Bvh};
-use crate::dielectric;
+use crate::dielectric::{self, Media};
 use crate::envmap::EnvMap;
 use crate::lights::Light;
 #[cfg(feature = "gpu")]
@@ -592,6 +592,8 @@ pub struct Hit {
     /// Whether the ray arrived on the side the triangle faces (from outside a closed solid).
     pub front_face: bool,
     pub material_slot: u16,
+    /// The instance that was hit, in the order instances were added; `u32::MAX` for the ground.
+    pub instance: u32,
     /// Direct surface emission from a [`MaterialGraph`] (zero for legacy flat materials).
     pub emission: V3,
     pub material: Material,
@@ -1039,6 +1041,7 @@ impl Scene {
                 tangent,
                 front_face,
                 material_slot: slot,
+                instance: id as u32,
                 emission,
                 material: opaque_where_metal(material),
             };
@@ -1061,6 +1064,7 @@ impl Scene {
                 tangent: [1.0, 0.0, 0.0, 1.0],
                 front_face: d.z <= 0.0,
                 material_slot: 0,
+                instance: u32::MAX,
                 emission: V3::ZERO,
                 material: opaque_where_metal(grained(material, p)),
             };
@@ -1102,14 +1106,15 @@ impl Scene {
     /// through, tinted and dimmed by its reflectance and absorption, which leaves out
     /// refraction and caustics.
     pub fn transmittance(&self, o: V3, d: V3, max_t: f32) -> V3 {
-        match self.shadow(o, d, max_t) {
+        match self.shadow(o, d, max_t, Media::default()) {
             Some(Shadow::Clear(pass) | Shadow::Glass(pass)) => pass,
             None => V3::ZERO,
         }
     }
 
-    /// What a shadow ray finds before `max_t`. `None` means it is blocked.
-    pub(crate) fn shadow(&self, o: V3, d: V3, max_t: f32) -> Option<Shadow> {
+    /// What a shadow ray finds before `max_t`, starting inside `media`. `None` means it is
+    /// blocked.
+    pub(crate) fn shadow(&self, o: V3, d: V3, max_t: f32, mut media: Media) -> Option<Shadow> {
         if !self.has_transmission() && !self.blends {
             let clear = !self.occluded_within(o, d, max_t);
             return clear.then_some(Shadow::Clear(V3::splat(1.0)));
@@ -1122,6 +1127,10 @@ impl Scene {
                 .nearest(origin, d, Meet::Always)
                 .filter(|(hit, _)| hit.t < left);
             let Some((hit, covered)) = found else {
+                // A light inside a solid is reached through it.
+                if left < f32::MAX {
+                    through *= dielectric::absorb(media.sigma(), left);
+                }
                 return Some(if glass {
                     Shadow::Glass(through)
                 } else {
@@ -1129,23 +1138,24 @@ impl Scene {
                 });
             };
             let m = hit.material;
+            through *= dielectric::absorb(media.absorption(&hit), hit.t);
             // What gets past the part of the surface that is there.
             let mut past = V3::ZERO;
             if m.transmission > 0.0 {
                 let cos = d.dot(hit.ns).abs();
-                let mut reflectance = dielectric::fresnel(cos, 1.0 / m.ior.max(1.0));
+                // A straight line takes its angle to be the one on the rarer side.
+                let eta = media.eta(&hit);
+                let mut reflectance = dielectric::fresnel(cos, eta.min(1.0 / eta));
                 past = V3::splat(m.transmission.min(1.0));
                 if m.thin_walled {
                     reflectance = dielectric::thin_pane_fresnel(reflectance);
                     past *= m.base;
                 } else if hit.front_face {
                     past *= m.base;
-                } else {
-                    // The ray was inside the solid it is now leaving.
-                    through *= dielectric::absorb(m.absorption, hit.t);
                 }
                 past *= 1.0 - reflectance;
                 glass = true;
+                media.cross(&hit);
             } else if covered >= 1.0 {
                 return None;
             }

@@ -112,7 +112,7 @@ GPU backends with the CPU reference.
 
 | Feature | What it does | How a scene gets it |
 |---|---|---|
-| Glass | Rough dielectric with refraction, total internal reflection, highlights from the lights and absorption inside a solid; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
+| Glass | Rough dielectric with refraction, total internal reflection, highlights from the lights and absorption inside a solid; solids can sit inside one another, such as a core in a ball or a drink in a glass; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
 | Metal | Reflects its own colour, without a diffuse layer; opaque whatever its transmission | `Material::metallic`; glTF `metallicFactor` |
 | Cutout | Points whose alpha is below the cutoff are not there, for camera and shadow rays | `MaterialGraph::cutout`; glTF `alphaMode: MASK` |
 | Blend | A surface is there for a share of the rays equal to its alpha, and light reaches it through what it does not cover, without tint or bending | `MaterialGraph::cutout` with `cutoff: None`; glTF `alphaMode: BLEND` |
@@ -127,9 +127,12 @@ GPU backends with the CPU reference.
 Version 2 documents do not have words for glass, cutouts or local lights yet. They come from glTF
 files and the Rust API.
 
+Where glass solids overlap, the one that a ray entered last is what it travels through; the
+camera is taken to be in air until a ray leaves a solid that it never entered.
+
 Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
-taken to be closed and not nested in one another; and a shadow ray that crosses more than 16 glass
-or blended surfaces counts as blocked. A glTF
+taken to be closed, and a ray can be inside at most four at once; and a shadow ray that crosses
+more than 16 glass or blended surfaces counts as blocked. A glTF
 material with a `transmissionTexture` stays opaque, and a file that requires
 `KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
 on the software adapter (WARP), which cannot compile glass, environment maps, cutouts or blended

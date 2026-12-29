@@ -1690,3 +1690,123 @@ fn gpu_environment_lookups_survive_a_vertical_bounce() {
         check("metal-rt", &image.rgb);
     }
 }
+
+/// Light that fills every direction alike: an even sky over a ground that shows the same
+/// radiance without being lit.
+fn evenly_lit(b: SceneBuilder, radiance: f32) -> Scene {
+    let ground = Material {
+        base: V3::splat(radiance),
+        unlit: true,
+        ..matte(0.0)
+    };
+    b.finish(floor(-8.0, ground), sky(radiance))
+}
+
+/// Glass smooth enough to act as a mirror-like interface.
+fn polished() -> Material {
+    Material {
+        roughness: 0.0,
+        ..glass()
+    }
+}
+
+/// A ball of glass of radius 1 around an index-matched core of radius 0.5. Only the outer
+/// shell, one unit of it on the way through the middle, absorbs.
+fn matched_core() -> Scene {
+    let shell = Material {
+        absorption: V3::splat(1.0),
+        ..polished()
+    };
+    let mut b = SceneBuilder::new();
+    for (radius, material) in [(1.0, shell), (0.5, polished())] {
+        let mesh = b.mesh(sphere(radius, 96));
+        b.instance(mesh, still(), vec![material]);
+    }
+    evenly_lit(b, 0.5)
+}
+
+#[test]
+fn a_camera_inside_glass_sees_the_sky_compressed_into_it() {
+    // Radiance over the index squared is what a ray keeps, so glass of index 1.5 holds 2.25
+    // times the radiance of the air around it.
+    let (b, _) = place(sphere(1.0, 96), polished());
+    let got = look(&evenly_lit(b, 0.5), V3::ZERO, v3(1.0, 0.0, 0.0), 1024);
+    assert_near(got, V3::splat(0.5 * 2.25), 0.02);
+}
+
+#[test]
+fn a_solid_inside_another_is_in_its_medium() {
+    let got = look(&matched_core(), v3(-6.0, 0.0, 0.0), V3::ZERO, 4096);
+    // Matched faces cannot be seen: what is left is one pane of 4 % faces around one unit of
+    // absorbing glass.
+    let (f, a) = (0.04f32, (-1.0f32).exp());
+    let k = 1.0 - f * f * a * a;
+    let reflected = f + (1.0 - f) * (1.0 - f) * f * a * a / k;
+    let passed = (1.0 - f) * (1.0 - f) * a / k;
+    assert_near(got, V3::splat(0.5 * (reflected + passed)), 0.02);
+}
+
+#[test]
+fn a_shadow_ray_is_absorbed_by_the_medium_it_is_in() {
+    let got = matched_core().transmittance(v3(-6.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), f32::MAX);
+    assert_near(got, V3::splat(0.96 * 0.96 * (-1.0f32).exp()), 0.005);
+}
+
+#[test]
+fn both_ways_of_finding_a_light_agree_under_glass() {
+    // A matte card sealed in a slab. A bounced ray finds an even sky by refracting out of the
+    // slab; an even environment map is also sampled straight through its face.
+    let card_in_glass = |env: Environment| {
+        let (mut b, _) = place(cuboid(v3(50.0, 50.0, 0.5)), polished());
+        let card = b.mesh(quad(V3::ZERO, v3(20.0, 0.0, 0.0), v3(0.0, 20.0, 0.0)));
+        b.instance(card, still(), vec![matte(0.5)]);
+        b.finish(Ground::none(), env)
+    };
+    let seen = |env| look(&card_in_glass(env), v3(0.0, -2.5, 2.5), V3::ZERO, 4096);
+    let bounced = seen(sky(0.5));
+    let sampled = seen(sky(0.0).with_map(flat_map(V3::splat(0.5))));
+    // The straight sample takes the diffuse lobe a little off the angle that light arrives at.
+    assert_near(sampled, bounced, 0.1);
+}
+
+/// A dense core inside a ball of tinted glass, beside a matte card sealed in a slab.
+#[cfg(feature = "gpu")]
+fn nested_glass_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let at = |x: f32| Affine::srt(1.0, 0.0, 0.0, 0.0, v3(x, 0.0, 0.0));
+    let shell = b.mesh(sphere(0.55, 48));
+    let tinted = Material {
+        absorption: v3(0.2, 1.2, 2.4),
+        ..glass()
+    };
+    b.instance(shell, at(-0.6), vec![tinted]);
+    let core = b.mesh(sphere(0.3, 32));
+    let dense = Material {
+        ior: 2.2,
+        ..glass()
+    };
+    b.instance(core, at(-0.6), vec![dense]);
+    let slab = b.mesh(cuboid(v3(0.5, 0.5, 0.25)));
+    b.instance(slab, at(0.6), vec![glass()]);
+    let card = b.mesh(quad(V3::ZERO, v3(0.3, 0.0, 0.0), v3(0.0, 0.3, 0.0)));
+    let red = Material {
+        base: v3(0.8, 0.15, 0.1),
+        ..matte(0.5)
+    };
+    b.instance(card, at(0.6), vec![red]);
+    let env = sky(0.0).with_map(patch_map());
+    b.finish(floor(-0.56, matte(0.4)), env)
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_on_nested_glass() {
+    let scene = nested_glass_scene();
+    assert_backends_agree_at("nested glass", &scene, &wide_camera(v3(0.0, -3.0, 1.6)), 6);
+    // From inside the tinted ball, where the sky is compressed.
+    let inside = Camera {
+        fov: 80.0,
+        ..camera(v3(-0.6, -0.42, 0.0), v3(-0.6, 0.0, 0.0))
+    };
+    assert_backends_agree_at("inside glass", &scene, &inside, 6);
+}

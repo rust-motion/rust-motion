@@ -5,6 +5,99 @@
 //! Walter et al., "Microfacet Models for Refraction through Rough Surfaces" (2007).
 
 use crate::math::{v3, V3};
+use crate::scene::Hit;
+
+/// Glass solids that a ray can be inside of at once. A ray that enters a further one stays in
+/// the medium that it was in.
+const MAX_MEDIA: usize = 4;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Medium {
+    instance: u32,
+    ior: f32,
+    absorption: V3,
+}
+
+/// The glass solids that a ray is inside of, in the order it entered them. The one entered
+/// last is what the ray travels through.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Media {
+    list: [Medium; MAX_MEDIA],
+    len: usize,
+}
+
+impl Media {
+    fn innermost(&self) -> Option<&Medium> {
+        self.list[..self.len].last()
+    }
+
+    /// The index that the ray travels in.
+    fn ior(&self) -> f32 {
+        self.innermost().map_or(1.0, |m| m.ior)
+    }
+
+    /// What the medium of the ray absorbs.
+    pub(crate) fn sigma(&self) -> V3 {
+        self.innermost().map_or(V3::ZERO, |m| m.absorption)
+    }
+
+    fn find(&self, instance: u32) -> Option<usize> {
+        self.list[..self.len]
+            .iter()
+            .rposition(|m| m.instance == instance)
+    }
+
+    fn remove(&mut self, at: usize) {
+        self.list.copy_within(at + 1..self.len, at);
+        self.len -= 1;
+    }
+
+    /// What absorbs light on the way to `hit`. A ray that leaves a solid it never entered, as
+    /// one from a camera inside it does, was in that solid.
+    pub(crate) fn absorption(&self, hit: &Hit) -> V3 {
+        let m = &hit.material;
+        match self.innermost() {
+            Some(medium) => medium.absorption,
+            None if m.transmission > 0.0 && !m.thin_walled && !hit.front_face => m.absorption,
+            None => V3::ZERO,
+        }
+    }
+
+    /// The index on the side of `hit` that the ray arrives from over the index on the far side.
+    pub(crate) fn eta(&self, hit: &Hit) -> f32 {
+        let own = hit.material.ior.max(1.0);
+        if hit.material.thin_walled || hit.front_face {
+            return self.ior() / own;
+        }
+        match self.find(hit.instance) {
+            Some(at) => {
+                let mut outside = *self;
+                outside.remove(at);
+                self.ior() / outside.ior()
+            }
+            None => own / self.ior(),
+        }
+    }
+
+    /// Takes the ray through the interface at `hit`.
+    pub(crate) fn cross(&mut self, hit: &Hit) {
+        if hit.material.thin_walled {
+            return;
+        }
+        if !hit.front_face {
+            if let Some(at) = self.find(hit.instance) {
+                self.remove(at);
+            }
+        } else if self.len < MAX_MEDIA {
+            self.list[self.len] = Medium {
+                instance: hit.instance,
+                ior: hit.material.ior.max(1.0),
+                absorption: hit.material.absorption,
+            };
+            self.len += 1;
+        }
+    }
+}
 
 /// Reflectance of an interface for light meeting it at `cos_i` to the normal, where `eta` is the
 /// index on the incident side divided by the index on the far side. It is 1 beyond the critical

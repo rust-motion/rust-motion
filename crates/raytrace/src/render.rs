@@ -7,7 +7,7 @@
 //! Visible Normals", 2018; see `visible_normal`) and the power heuristic for multiple importance
 //! sampling (Veach, "Robust Monte Carlo Methods for Light Transport Simulation", 1997).
 
-use crate::dielectric;
+use crate::dielectric::{self, Media};
 use crate::math::{basis, v3, PI, V3};
 use crate::rng::Sampler;
 use crate::scene::{Hit, Material, Scene, Shadow};
@@ -378,28 +378,29 @@ struct GlassBounce {
 
 /// Light that a rough glass surface reflects from `l` toward `v`, times the cosine, for
 /// directions in the local frame: the integral of what [`sample_glass`] samples.
-fn glass_reflection(m: &Material, v: V3, l: V3) -> f32 {
+fn glass_reflection(m: &Material, eta: f32, v: V3, l: V3) -> f32 {
     let a = (m.roughness * m.roughness).max(0.002);
     let a2 = a * a;
     let h = (v + l).norm();
-    let mut reflectance = dielectric::fresnel(v.dot(h), 1.0 / m.ior.max(1.0));
+    let mut reflectance = dielectric::fresnel(v.dot(h), eta);
     if m.thin_walled {
         reflectance = dielectric::thin_pane_fresnel(reflectance);
     }
     d_ggx(h.z, a2) * reflectance * g1(v.z, a2) * g1(l.z, a2) / (4.0 * v.z)
 }
 
-/// Reflects or refracts at a rough glass interface, chosen by its Fresnel reflectance.
-fn sample_glass(m: &Material, front_face: bool, v: V3, s: &mut Sampler) -> Option<GlassBounce> {
+/// Reflects or refracts at a rough glass interface, chosen by its Fresnel reflectance. `eta` is
+/// the index on the incoming side over the index on the far side.
+fn sample_glass(
+    m: &Material,
+    eta: f32,
+    front_face: bool,
+    v: V3,
+    s: &mut Sampler,
+) -> Option<GlassBounce> {
     let a = (m.roughness * m.roughness).max(0.002);
     let (x, y) = s.next2();
     let h = visible_normal(v, a, x, y);
-    let ior = m.ior.max(1.0);
-    let eta = if m.thin_walled || front_face {
-        1.0 / ior
-    } else {
-        ior
-    };
     let mut reflectance = dielectric::fresnel(v.dot(h), eta);
     if m.thin_walled {
         reflectance = dielectric::thin_pane_fresnel(reflectance);
@@ -448,6 +449,10 @@ fn trace(
     // go straight through glass with the diffuse share of the sampled lights, so only the
     // specular share of such a light is left for the bent ray to add.
     let (mut lit_vertex, mut behind_glass) = (false, false);
+    // The glass solids the ray is inside of, and what their indices have scaled the
+    // throughput by: radiance over the index squared is what a ray keeps.
+    let mut media = Media::default();
+    let mut squeeze = 1.0f32;
     // Light samples at the last bounce share their weight with a bounced ray, so a path goes
     // one segment further to find what they sampled, and nothing else.
     let segments = depth + u32::from(depth > 0 && scene.bounced_rays_find_lights());
@@ -471,7 +476,7 @@ fn trace(
                 } else {
                     power_heuristic(last_pdf, pdf)
                 };
-                let c = path * radiance * w;
+                let c = path * radiance * dielectric::absorb(media.sigma(), t) * w;
                 out += if bounce > 1 { clamp_lum(c, 6.0) } else { c };
             }
         }
@@ -528,12 +533,9 @@ fn trace(
             }
         };
         let m = hit.material;
-        // A back face of glass means the ray has just crossed the inside of the solid.
-        if m.transmission > 0.0 && !m.thin_walled && !hit.front_face {
-            let left = dielectric::absorb(m.absorption, hit.t);
-            through *= left;
-            glossy *= left;
-        }
+        let left = dielectric::absorb(media.absorption(&hit), hit.t);
+        through *= left;
+        glossy *= left;
         let w = -d;
         // A metal has nothing but its reflection, which a bent normal must not lose.
         let n = if m.metallic > 0.0 {
@@ -562,6 +564,7 @@ fn trace(
             out += through * m.base * (m.glow * (0.25 + rim * rim));
         }
         if m.transmission > 0.0 && (m.transmission >= 1.0 || s.next1() < m.transmission) {
+            let eta = media.eta(&hit);
             // The outside of glass also shines with the lights no reflected ray can hit.
             if !closing && (m.thin_walled || hit.front_face) {
                 let start = hit.p + hit.ng * (1e-4 + hit.t * 2e-6);
@@ -578,11 +581,11 @@ fn trace(
                     if l.z <= 0.0 || sample.dir.dot(hit.ng) <= 0.0 {
                         continue;
                     }
-                    let value = sample.value * glass_reflection(&m, v, l);
+                    let value = sample.value * glass_reflection(&m, eta, v, l);
                     if value.max_comp() <= 1e-6 {
                         continue;
                     }
-                    let pass = match scene.shadow(start, sample.dir, sample.distance) {
+                    let pass = match scene.shadow(start, sample.dir, sample.distance, media) {
                         Some(Shadow::Clear(pass) | Shadow::Glass(pass)) => pass,
                         None => continue,
                     };
@@ -590,7 +593,7 @@ fn trace(
                     out += if bounce > 0 { clamp_lum(c, 6.0) } else { c };
                 }
             }
-            let Some(next) = sample_glass(&m, hit.front_face, v, s) else {
+            let Some(next) = sample_glass(&m, eta, hit.front_face, v, s) else {
                 break;
             };
             d = (tx * next.l.x + ty * next.l.y + n * next.l.z).norm();
@@ -605,11 +608,17 @@ fn trace(
             };
             through *= next.weight;
             glossy *= next.weight;
+            if !next.reflected && !m.thin_walled {
+                media.cross(&hit);
+                through *= eta * eta;
+                glossy *= eta * eta;
+                squeeze *= eta * eta;
+            }
             behind_glass |= !next.reflected;
             specular = true;
             glass_events += 1;
             if glass_events > 4 {
-                let q = through.max_comp().min(0.95);
+                let q = (through.max_comp() / squeeze).min(0.95);
                 if s.next1() >= q {
                     break;
                 }
@@ -671,7 +680,7 @@ fn trace(
                     let (lit, card) = scene.env.box_radiance(ld);
                     let value = ((diff + spec) * lit + spec * card) * term_w;
                     if lp > 0.0 && value.max_comp() > 1e-6 {
-                        match scene.shadow(shadow_start, ld, f32::MAX) {
+                        match scene.shadow(shadow_start, ld, f32::MAX, media) {
                             Some(Shadow::Clear(pass)) => {
                                 let weight = power_heuristic(lp, bp) / lp;
                                 out += limit(through * value * pass * weight);
@@ -696,7 +705,7 @@ fn trace(
                     let (diff, spec, bp) = eval_with_opts(&m, spec_p, v, l, multi_ggx);
                     let value = (diff + spec) * map.radiance(ld) * term_w;
                     if value.max_comp() > 1e-6 {
-                        match scene.shadow(shadow_start, ld, f32::MAX) {
+                        match scene.shadow(shadow_start, ld, f32::MAX, media) {
                             Some(Shadow::Clear(pass)) => {
                                 let weight = power_heuristic(lp, bp) / lp;
                                 out += limit(through * value * pass * weight);
@@ -730,7 +739,7 @@ fn trace(
             if value.max_comp() <= 1e-6 {
                 continue;
             }
-            match scene.shadow(shadow_start, sample.dir, sample.distance) {
+            match scene.shadow(shadow_start, sample.dir, sample.distance, media) {
                 Some(Shadow::Clear(pass)) => {
                     let w = sample.pdf.map_or(1.0, |lp| power_heuristic(lp, bp));
                     out += limit(through * value * pass * w);
@@ -763,7 +772,7 @@ fn trace(
             o = exit_p;
             last_pdf = (lz / PI).max(1e-4);
             if bounce >= 2 {
-                let q = through.max_comp().min(0.95);
+                let q = (through.max_comp() / squeeze).min(0.95);
                 if s.next1() >= q {
                     break;
                 }
@@ -784,7 +793,7 @@ fn trace(
             o = start;
             last_pdf = pdf;
             if bounce >= 2 {
-                let q = through.max_comp().min(0.95);
+                let q = (through.max_comp() / squeeze).min(0.95);
                 if s.next1() >= q {
                     break;
                 }

@@ -321,7 +321,82 @@ struct Hit {
     unlit: bool,
     front_face: bool,
     covered: f32, // how much of the surface is there: the alpha of a blended one
+    instance: u32, // the instance that was hit, or all ones for the ground
 }
+
+//#if GLASS
+// The glass solids that the ray is inside of, in the order it entered them. The one entered last
+// is what the ray travels through. Every loop has a constant bound, which FXC can unroll.
+struct Media {
+    list: array<vec4<f32>, 4>, // absorption.rgb, ior
+    instance: array<u32, 4>,
+    len: u32,
+}
+
+var<private> media: Media;
+
+fn media_ior() -> f32 {
+    if (media.len == 0u) { return 1.0; }
+    return media.list[media.len - 1u].w;
+}
+
+fn media_sigma() -> vec3<f32> {
+    if (media.len == 0u) { return vec3<f32>(0.0); }
+    return media.list[media.len - 1u].xyz;
+}
+
+// Where `instance` was entered last, or 4.
+fn media_find(instance: u32) -> u32 {
+    var at = 4u;
+    for (var i = 0u; i < 4u; i++) {
+        if (i < media.len && media.instance[i] == instance) { at = i; }
+    }
+    return at;
+}
+
+// What absorbs light on the way to a hit. A ray that leaves a solid it never entered, as one
+// from a camera inside it does, was in that solid.
+fn media_absorption(h: Hit) -> vec3<f32> {
+    if (media.len > 0u) { return media_sigma(); }
+    if (h.transmission > 0.0 && !h.thin_walled && !h.front_face) { return h.absorption; }
+    return vec3<f32>(0.0);
+}
+
+// The index on the side of a hit that the ray arrives from over the index on the far side.
+fn media_eta(h: Hit) -> f32 {
+    let own = max(h.ior, 1.0);
+    if (h.thin_walled || h.front_face) { return media_ior() / own; }
+    let at = media_find(h.instance);
+    if (at == 4u) { return own / media_ior(); }
+    // The far side is what is left once this solid is gone.
+    var outside = media_ior();
+    if (at == media.len - 1u) {
+        outside = 1.0;
+        if (at > 0u) { outside = media.list[at - 1u].w; }
+    }
+    return media_ior() / outside;
+}
+
+// Takes the ray through the interface at a hit.
+fn media_cross(h: Hit) {
+    if (h.thin_walled) { return; }
+    if (!h.front_face) {
+        let at = media_find(h.instance);
+        if (at == 4u) { return; }
+        for (var i = 0u; i < 3u; i++) {
+            if (i >= at) {
+                media.list[i] = media.list[i + 1u];
+                media.instance[i] = media.instance[i + 1u];
+            }
+        }
+        media.len -= 1u;
+    } else if (media.len < 4u) {
+        media.list[media.len] = vec4<f32>(h.absorption, max(h.ior, 1.0));
+        media.instance[media.len] = h.instance;
+        media.len += 1u;
+    }
+}
+//#endif
 
 struct BlasResult {
     hit: bool,
@@ -636,7 +711,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         return Hit(best_t, hp, ng, ns, base, emission, rough, f0, m.props.y, m.props.z, m.props.w, true,
             metal, m.extra.y * (1.0 - clamp(metal, 0.0, 1.0)), m.extra.z, m.absorb_cutoff.xyz,
             (bits & 1u) != 0u, (bits & 2u) != 0u, front_face,
-            coverage(inst.offsets.z, tri, best_u, best_v));
+            coverage(inst.offsets.z, tri, best_u, best_v), best_inst);
     }
 
     if (best_t < 1.0e29) {
@@ -648,11 +723,11 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         let bits = u32(p.ground_extra.w + 0.5);
         return Hit(best_t, hp, n, n, base, vec3<f32>(0.0), p.ground_base.w, p.ground_props.x, p.ground_props.y, p.ground_props.z, p.ground_props.w, true,
             p.ground_extra.x, p.ground_extra.y * (1.0 - clamp(p.ground_extra.x, 0.0, 1.0)), p.ground_extra.z, p.ground_absorb_cutoff.xyz,
-            (bits & 1u) != 0u, (bits & 2u) != 0u, rd.z <= 0.0, 1.0);
+            (bits & 1u) != 0u, (bits & 2u) != 0u, rd.z <= 0.0, 1.0, 0xffffffffu);
     }
 
     return Hit(best_t, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.5, 0.04, 0.0, 0.0, 0.0, false,
-        0.0, 0.0, 1.5, vec3<f32>(0.0), false, false, true, 1.0);
+        0.0, 0.0, 1.5, vec3<f32>(0.0), false, false, true, 1.0, 0xffffffffu);
 }
 
 fn occluded_scene(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> bool {
@@ -1046,11 +1121,11 @@ fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
 
 //#if GLASS
 // Light that a rough glass surface reflects from `l` toward `v`, times the cosine.
-fn glass_reflection(h: Hit, v: vec3<f32>, l: vec3<f32>) -> f32 {
+fn glass_reflection(h: Hit, eta: f32, v: vec3<f32>, l: vec3<f32>) -> f32 {
     let a = max(h.roughness * h.roughness, 0.002);
     let a2 = a * a;
     let m = safe_norm(v + l);
-    var reflectance = fresnel_dielectric(dot(v, m), 1.0 / max(h.ior, 1.0));
+    var reflectance = fresnel_dielectric(dot(v, m), eta);
     if (h.thin_walled) {
         reflectance = 2.0 * reflectance / (1.0 + reflectance);
     }
@@ -1064,12 +1139,11 @@ struct GlassBounce {
     ok: bool,
 }
 
-fn sample_glass(h: Hit, v: vec3<f32>) -> GlassBounce {
+// `eta` is the index on the incoming side over the index on the far side.
+fn sample_glass(h: Hit, eta: f32, v: vec3<f32>) -> GlassBounce {
     let a = max(h.roughness * h.roughness, 0.002);
     let xy = rand2();
     let m = visible_normal(v, a, xy.x, xy.y);
-    let ior = max(h.ior, 1.0);
-    let eta = select(ior, 1.0 / ior, h.thin_walled || h.front_face);
     var reflectance = fresnel_dielectric(dot(v, m), eta);
     if (h.thin_walled) {
         reflectance = 2.0 * reflectance / (1.0 + reflectance);
@@ -1111,6 +1185,17 @@ struct ShadowRay {
 // What a shadow ray finds before max_t. A blended surface takes its alpha's share, and glass
 // lets light straight through, tinted.
 fn shadow(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
+//#if GLASS
+    let outside = media;
+    let found = shadow_walk(ro, rd, max_t);
+    media = outside;
+    return found;
+//#else
+    return shadow_walk(ro, rd, max_t);
+//#endif
+}
+
+fn shadow_walk(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
 //#if WALK
     if (p.scene.z == 0u && (p.scene.w & 2u) == 0u) {
         return ShadowRay(vec3<f32>(1.0), occluded_scene(ro, rd, max_t), false);
@@ -1124,23 +1209,33 @@ fn shadow(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> ShadowRay {
         let h = intersect_scene(origin, rd);
         meet_always = false;
         if (!h.hit || h.t >= left) {
+//#if GLASS
+            // A light inside a solid is reached through it.
+            if (left < 1.0e29) { through *= exp(-media_sigma() * left); }
+//#endif
             return ShadowRay(through, false, glass);
         }
+//#if GLASS
+        through *= exp(-media_absorption(h) * h.t);
+//#endif
         // What gets past the part of the surface that is there.
         var past = vec3<f32>(0.0);
         if (h.transmission > 0.0) {
-            var reflectance = fresnel_dielectric(abs(dot(rd, h.ns)), 1.0 / max(h.ior, 1.0));
+//#if GLASS
+            // A straight line takes its angle to be the one on the rarer side.
+            let eta = media_eta(h);
+            var reflectance = fresnel_dielectric(abs(dot(rd, h.ns)), min(eta, 1.0 / eta));
             past = vec3<f32>(min(h.transmission, 1.0));
             if (h.thin_walled) {
                 reflectance = 2.0 * reflectance / (1.0 + reflectance);
                 past *= h.base;
             } else if (h.front_face) {
                 past *= h.base;
-            } else {
-                through *= exp(-h.absorption * h.t);
             }
             past *= 1.0 - reflectance;
             glass = true;
+            media_cross(h);
+//#endif
         } else if (h.covered >= 1.0) {
             return ShadowRay(vec3<f32>(0.0), true, false);
         }
@@ -1332,6 +1427,12 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
     var specular = true;
     var lit_vertex = false;
     var behind_glass = false;
+    // What the indices of the media have scaled the throughput by: radiance over the index
+    // squared is what a ray keeps.
+    var squeeze = 1.0;
+//#if GLASS
+    media.len = 0u;
+//#endif
     // Light samples at the last bounce share their weight with a bounced ray, so a path goes
     // one segment further to find what they sampled, and nothing else.
     let segments = max_depth + select(0u, 1u, max_depth > 0u && p.env_size.w != 0u);
@@ -1353,7 +1454,10 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 if (lh.t < 0.0 || lh.t >= reach) { continue; }
                 var w = 1.0;
                 if (!specular) { w = power_heuristic(last_pdf, lh.pdf); }
-                let c = path * lh.radiance * w;
+                var c = path * lh.radiance * w;
+//#if GLASS
+                c *= exp(-media_sigma() * lh.t);
+//#endif
                 out_c += select(c, clamp_lum(c, 6.0), bounce > 1u);
             }
         }
@@ -1403,10 +1507,9 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             out_c += select(c, clamp_lum(c, 6.0), bounce > 1u);
             break;
         }
-        // A back face of glass means the ray has just crossed the inside of the solid.
 //#if GLASS
-        if (h.transmission > 0.0 && !h.thin_walled && !h.front_face) {
-            let left = exp(-h.absorption * h.t);
+        {
+            let left = exp(-media_absorption(h) * h.t);
             through *= left;
             glossy *= left;
         }
@@ -1442,6 +1545,10 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         let glass_event = h.transmission > 0.0 && (h.transmission >= 1.0 || rand() < h.transmission);
 //#else
         let glass_event = false;
+//#endif
+        var eta = 1.0;
+//#if GLASS
+        if (glass_event) { eta = media_eta(h); }
 //#endif
         if (closing && !glass_event) { break; }
         let spec_p = specular_probability(h, v);
@@ -1511,7 +1618,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             if (glass_event) {
                 let l = vec3<f32>(dot(ld, tx), dot(ld, ty), dot(ld, n));
                 if (l.z <= 0.0 || dot(ld, h.ng) <= 0.0) { continue; }
-                clear = lit * glass_reflection(h, v, l);
+                clear = lit * glass_reflection(h, eta, v, l);
                 if (max3(clear) <= 1.0e-6) { continue; }
                 behind = clear;
             } else {
@@ -1543,7 +1650,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
 
 //#if GLASS
         if (glass_event) {
-            let next = sample_glass(h, v);
+            let next = sample_glass(h, eta, v);
             if (!next.ok) { break; }
             d = safe_norm(tx * next.l.x + ty * next.l.y + n * next.l.z);
             if (next.reflected != (dot(d, h.ng) > 0.0)) { break; }
@@ -1551,11 +1658,19 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             o = select(h.p - step, h.p + step, next.reflected);
             through *= next.weight;
             glossy *= next.weight;
-            if (!next.reflected) { behind_glass = true; }
+            if (!next.reflected) {
+                behind_glass = true;
+                if (!h.thin_walled) {
+                    media_cross(h);
+                    through *= eta * eta;
+                    glossy *= eta * eta;
+                    squeeze *= eta * eta;
+                }
+            }
             specular = true;
             glass_events += 1u;
             if (glass_events > 4u) {
-                let q = min(max3(through), 0.95);
+                let q = min(max3(through) / squeeze, 0.95);
                 if (rand() >= q) { break; }
                 through *= 1.0 / q;
                 glossy *= 1.0 / q;
@@ -1585,7 +1700,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         o = start;
         last_pdf = evb.pdf;
         if (bounce >= 2u) {
-            let q = min(max3(through), 0.95);
+            let q = min(max3(through) / squeeze, 0.95);
             if (rand() >= q) {
                 break;
             }
