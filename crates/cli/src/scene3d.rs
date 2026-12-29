@@ -1757,7 +1757,7 @@ impl AnimBackendSession {
                     width: out.width,
                     height: out.height,
                     max_spp: out.max_spp,
-                    mean_spp: f64::from(out.max_spp),
+                    mean_spp: out.mean_spp,
                     depth: settings.depth,
                 })
             }
@@ -1783,7 +1783,7 @@ impl AnimBackendSession {
                     width: out.width,
                     height: out.height,
                     max_spp: out.max_spp,
-                    mean_spp: f64::from(out.max_spp),
+                    mean_spp: out.mean_spp,
                     depth: settings.depth,
                 })
             }
@@ -1911,7 +1911,7 @@ fn render_scene_gpu_bvh(
         width: out.width,
         height: out.height,
         max_spp: out.max_spp,
-        mean_spp: f64::from(out.max_spp),
+        mean_spp: out.mean_spp,
         depth: settings.depth,
     })
 }

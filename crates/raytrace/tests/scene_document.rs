@@ -355,6 +355,30 @@ fn the_cpu_tracer_renders_and_develops() {
 }
 
 #[test]
+fn a_film_develops_into_the_picture_that_render_returns() {
+    let art = artwork(&resolved(json!({
+        "viewport": { "width": 32, "height": 24 },
+        "nodes": [ { "id": "ball", "shape": { "type": "sphere", "radius": 0.5 } } ]
+    })))
+    .unwrap();
+    let settings = Tier::Sketch.settings(32, 24, art.seed);
+    let mut tracer = Tracer::new(TraceBackend::Cpu).unwrap();
+
+    let film = tracer.trace(&art, &settings, false).unwrap();
+
+    assert_eq!(film.mean_spp(), f64::from(settings.spp));
+    let from_film = film.develop(&art.grade, false);
+    let rendered = tracer.render(&art, &settings, false).unwrap();
+    // Dividing a sum by multiplication may round the other way.
+    let worst = from_film
+        .iter()
+        .zip(&rendered)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    assert!(worst <= Some(1), "{worst:?}");
+}
+
+#[test]
 fn the_best_tracer_of_this_build_renders() {
     let art = artwork(&resolved(json!({
         "viewport": { "width": 32, "height": 24 },

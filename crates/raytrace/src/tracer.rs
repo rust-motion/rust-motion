@@ -1,6 +1,9 @@
 //! A path tracer chosen at run time, for hosts that let their user pick where to render.
 
-use crate::{develop, render, Artwork, Settings};
+use crate::render::render_sums;
+use crate::{develop, render, Artwork, Film, Settings};
+
+const CPU_HAS_NO_FILTER: &str = "invalid 'denoise': it needs the gpu-bvh or metal-rt backend";
 
 /// Where a picture is path traced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,6 +117,38 @@ impl Tracer {
         }
     }
 
+    /// Path traces `art` into a [`Film`] that is not yet developed, so that several traces add
+    /// up to one picture. `denoise` keeps what [`Film::develop`] needs to remove noise.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tracer::render`].
+    pub fn trace(
+        &mut self,
+        art: &Artwork,
+        settings: &Settings,
+        denoise: bool,
+    ) -> Result<Film, String> {
+        match &mut self.inner {
+            Inner::Cpu if denoise => Err(CPU_HAS_NO_FILTER.to_string()),
+            Inner::Cpu => {
+                let color = render_sums(&art.scene, &art.camera, settings)
+                    .into_iter()
+                    .map(|(sum, used)| [sum.x, sum.y, sum.z, used as f32])
+                    .collect();
+                Ok(Film::new(settings.width, settings.height, color, None))
+            }
+            #[cfg(feature = "gpu")]
+            Inner::GpuBvh(session) => session
+                .try_trace_scene(&art.scene, &art.camera, settings, denoise)
+                .map_err(|error| format!("[gpu] {error}")),
+            #[cfg(all(target_os = "macos", feature = "metal-rt"))]
+            Inner::MetalRt(session) => session
+                .try_trace_cached(&art.scene, &art.camera, settings, denoise)
+                .map_err(|error| format!("[gpu] {error}")),
+        }
+    }
+
     /// Path traces `art` and develops it: row-major RGB8 of `settings.width` by
     /// `settings.height`. `denoise` removes noise from a GPU picture with its edge-avoiding
     /// filter.
@@ -129,9 +164,7 @@ impl Tracer {
         denoise: bool,
     ) -> Result<Vec<u8>, String> {
         match &mut self.inner {
-            Inner::Cpu if denoise => {
-                Err("invalid 'denoise': it needs the gpu-bvh or metal-rt backend".to_string())
-            }
+            Inner::Cpu if denoise => Err(CPU_HAS_NO_FILTER.to_string()),
             Inner::Cpu => {
                 let (linear, _) = render(&art.scene, &art.camera, settings);
                 Ok(develop(

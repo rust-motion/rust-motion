@@ -1513,10 +1513,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum_l2 += lum * lum;
     }
 
-    let prev_r = select(vec3<f32>(0.0), accum[index].xyz, first_s > 0u);
+    let prev_r = select(vec4<f32>(0.0), accum[index], first_s > 0u);
     let prev_a = select(vec4<f32>(0.0), guide_a[index], first_s > 0u);
     let prev_n = select(vec4<f32>(0.0), guide_n[index], first_s > 0u);
-    accum[index] = vec4<f32>(prev_r + sum_rad, 1.0);
+    accum[index] = vec4<f32>(prev_r.xyz + sum_rad, prev_r.w + f32(count));
     guide_a[index] = prev_a + vec4<f32>(sum_alb, sum_d);
     guide_n[index] = prev_n + vec4<f32>(sum_nrm, sum_l2);
 }

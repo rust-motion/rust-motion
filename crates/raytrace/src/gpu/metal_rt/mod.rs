@@ -15,14 +15,15 @@
 //! Per ADR 0014, the CPU path tracer remains the reference oracle.
 
 use crate::depsgraph::{DepsGraphStats, DirtyFlags, SceneDepsGraph};
+use crate::film::{Film, Guides};
 use crate::gpu::bvh::{
     append_scene_tables, backdrop_uniform, gpu_ground_z, gpu_material, pack_texture_atlas,
     GpuMaterial, GpuSceneTables,
 };
 use crate::gpu::{GpuError, GpuRendered};
 use crate::material_graph::TextureImage;
-use crate::math::{v3, PI, V3};
-use crate::post::{develop, Grade};
+use crate::math::PI;
+use crate::post::Grade;
 use crate::render::{Camera, Settings};
 use crate::scene::Scene;
 use metal::{
@@ -310,13 +311,39 @@ impl MetalRtSession {
         grade: &Grade,
         denoise: bool,
     ) -> Result<GpuRendered, &'static str> {
+        let film = self.try_trace_cached(scene, cam, set, denoise)?;
+        Ok(self.rendered(&film, set, grade, denoise))
+    }
+
+    /// Traces `scene` into a [`Film`] that is not yet developed, so that several traces add up
+    /// to one picture, reusing what [`Self::try_render_scene_cached`] cached. `guides` keeps
+    /// what the denoiser needs.
+    pub fn try_trace_cached(
+        &mut self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        guides: bool,
+    ) -> Result<Film, &'static str> {
         if scene.has_unsupported_gpu_materials() {
             return Err(
                 "metal-rt backend does not support this custom MaterialGraph topology; use --backend cpu",
             );
         }
-        #[allow(deprecated)]
-        Ok(self.render_scene_cached(scene, cam, set, grade, denoise))
+        Ok(self.trace(scene, cam, set, guides))
+    }
+
+    fn rendered(&self, film: &Film, set: &Settings, grade: &Grade, denoise: bool) -> GpuRendered {
+        GpuRendered {
+            rgb: film.develop(grade, denoise),
+            width: film.width(),
+            height: film.height(),
+            max_spp: set.spp.max(1),
+            mean_spp: film.mean_spp(),
+            seed: set.seed,
+            adapter: self.adapter.clone(),
+            denoised: denoise,
+        }
     }
 
     /// Convenience one-shot wrapper for callers that only hold `&self`.
@@ -364,10 +391,13 @@ impl MetalRtSession {
         grade: &Grade,
         denoise: bool,
     ) -> GpuRendered {
-        assert!(
-            !scene.has_unsupported_gpu_materials(),
-            "metal-rt backend does not support this custom MaterialGraph topology; call try_render_scene_cached or use --backend cpu"
-        );
+        let film = self
+            .try_trace_cached(scene, cam, set, denoise)
+            .unwrap_or_else(|e| panic!("{e}"));
+        self.rendered(&film, set, grade, denoise)
+    }
+
+    fn trace(&mut self, scene: &Scene, cam: &Camera, set: &Settings, guides: bool) -> Film {
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
         let spp = set.spp.max(1);
@@ -537,55 +567,12 @@ impl MetalRtSession {
             }
         };
 
-        let raw = read_vec4(&cache.accum_buf);
-        let linear: Vec<V3> = if denoise {
-            let ga = read_vec4(&cache.guide_a_buf);
-            let gn = read_vec4(&cache.guide_n_buf);
-            let clean = crate::denoise::denoise_from_gpu_guides(
-                &raw,
-                &ga,
-                &gn,
-                width as usize,
-                height as usize,
-                spp as f32,
-                true,
-            );
-            clean.into_iter().map(|c| v3(c[0], c[1], c[2])).collect()
-        } else {
-            let inv = 1.0 / spp as f32;
-            raw.into_iter()
-                .map(|c| {
-                    v3(
-                        if c[0].is_finite() {
-                            (c[0] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                        if c[1].is_finite() {
-                            (c[1] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                        if c[2].is_finite() {
-                            (c[2] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                    )
-                })
-                .collect()
-        };
-
-        let rgb = develop(&linear, width as usize, height as usize, grade);
-        GpuRendered {
-            rgb,
-            width: width as usize,
-            height: height as usize,
-            max_spp: spp,
-            seed: set.seed,
-            adapter: self.adapter.clone(),
-            denoised: denoise,
-        }
+        let color = read_vec4(&cache.accum_buf);
+        let guides = guides.then(|| Guides {
+            albedo_depth: read_vec4(&cache.guide_a_buf),
+            normal_luma2: read_vec4(&cache.guide_n_buf),
+        });
+        Film::new(width as usize, height as usize, color, guides)
     }
 
     fn sync_cache(&mut self, scene: &Scene, flags: DirtyFlags, n_pixels: usize, out_bytes: u64) {

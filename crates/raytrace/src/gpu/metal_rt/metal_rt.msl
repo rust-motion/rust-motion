@@ -1342,10 +1342,10 @@ kernel void metal_rt_main(
         sum_l2 += lum * lum;
     }
 
-    float3 prev_r = (first_s > 0u) ? accum[index].xyz : float3(0.0f);
+    float4 prev_r = (first_s > 0u) ? accum[index] : float4(0.0f);
     float4 prev_a = (first_s > 0u) ? guide_a[index] : float4(0.0f);
     float4 prev_n = (first_s > 0u) ? guide_n[index] : float4(0.0f);
-    accum[index] = float4(prev_r + sum_rad, 1.0f);
+    accum[index] = float4(prev_r.xyz + sum_rad, prev_r.w + float(count));
     guide_a[index] = prev_a + float4(sum_alb, sum_d);
     guide_n[index] = prev_n + float4(sum_nrm, sum_l2);
 }

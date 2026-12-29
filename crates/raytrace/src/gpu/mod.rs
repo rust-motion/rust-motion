@@ -63,6 +63,8 @@ pub struct GpuRendered {
     pub width: usize,
     pub height: usize,
     pub max_spp: u32,
+    /// The mean number of samples per pixel; less than `max_spp` where sampling stopped early.
+    pub mean_spp: f64,
     pub seed: u32,
     pub adapter: String,
     pub denoised: bool,

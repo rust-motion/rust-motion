@@ -770,6 +770,18 @@ fn trace(
 /// Linear radiance per pixel. Each pixel depends only on its own samples, so the thread count and
 /// scheduling order cannot change the result.
 pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> (Vec<V3>, f64) {
+    let pixels = render_sums(scene, cam, set);
+    let total: u64 = pixels.iter().map(|p| u64::from(p.1)).sum();
+    let mean = total as f64 / pixels.len() as f64;
+    let image = pixels
+        .into_iter()
+        .map(|(sum, used)| sum / used as f32)
+        .collect();
+    (image, mean)
+}
+
+/// [`render`] before the division: every pixel's summed radiance and how many samples it is.
+pub(crate) fn render_sums(scene: &Scene, cam: &Camera, set: &Settings) -> Vec<(V3, u32)> {
     let forward = (cam.target - cam.eye).norm();
     let right = forward.cross(cam.up).norm();
     let up = right.cross(forward);
@@ -831,12 +843,10 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> (Vec<V3>, f64) {
                         }
                     }
                 }
-                *px = (sum / used as f32, used);
+                *px = (sum, used);
             }
         });
-    let total: u64 = img.iter().map(|p| u64::from(p.1)).sum();
-    let mean = total as f64 / img.len() as f64;
-    (img.into_iter().map(|p| p.0).collect(), mean)
+    img
 }
 
 #[cfg(test)]

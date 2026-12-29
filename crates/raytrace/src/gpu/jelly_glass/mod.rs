@@ -198,6 +198,7 @@ impl JellyGlassSession {
             width: width as usize,
             height: height as usize,
             max_spp: spp,
+            mean_spp: f64::from(spp),
             seed,
             adapter: self.adapter.clone(),
             denoised: false,

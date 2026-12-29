@@ -8,10 +8,11 @@
 //! (`MetalRt` via `MTLAccelerationStructure`, `Optix` via CUDA/OptiX) without changing callers.
 //! Per ADR 0014, the CPU path tracer remains the reference oracle.
 
+use crate::film::{Film, Guides};
 use crate::gpu::{GpuError, GpuRendered};
 use crate::material_graph::{AlphaMode, LoweredMaterial, UvTransform, WrapMode};
-use crate::math::{v3, PI, V3};
-use crate::post::{develop, Grade};
+use crate::math::{PI, V3};
+use crate::post::Grade;
 use crate::render::{Camera, Settings};
 use crate::scene::{Material, Scene};
 use bytemuck::{Pod, Zeroable};
@@ -664,6 +665,40 @@ impl GpuBvhSession {
         grade: &Grade,
         denoise: bool,
     ) -> Result<GpuRendered, GpuError> {
+        let film = self.try_trace_flattened(scene, flat, cam, set, denoise)?;
+        Ok(GpuRendered {
+            rgb: film.develop(grade, denoise),
+            width: film.width(),
+            height: film.height(),
+            max_spp: set.spp.max(1),
+            mean_spp: film.mean_spp(),
+            seed: set.seed,
+            adapter: self.adapter.clone(),
+            denoised: denoise,
+        })
+    }
+
+    /// Traces `scene` into a [`Film`] that is not yet developed, so that several traces add up
+    /// to one picture. `guides` keeps what the denoiser needs.
+    pub fn try_trace_scene(
+        &self,
+        scene: &Scene,
+        cam: &Camera,
+        set: &Settings,
+        guides: bool,
+    ) -> Result<Film, GpuError> {
+        self.try_trace_flattened(scene, &flatten_scene(scene), cam, set, guides)
+    }
+
+    /// [`Self::try_trace_scene`] for a pre-flattened scene.
+    pub fn try_trace_flattened(
+        &self,
+        scene: &Scene,
+        flat: &FlattenedScene,
+        cam: &Camera,
+        set: &Settings,
+        guides: bool,
+    ) -> Result<Film, GpuError> {
         if scene.has_unsupported_gpu_materials() {
             return Err(GpuError::Unsupported(
                 "gpu-bvh backend does not support this custom MaterialGraph topology; use --backend cpu",
@@ -689,7 +724,7 @@ impl GpuBvhSession {
             ));
         }
         let pipeline = self.pipeline(Features::of(&flat.tables))?;
-        Ok(self.trace(&pipeline, scene, flat, cam, set, grade, denoise))
+        Ok(self.trace(&pipeline, scene, flat, cam, set, guides))
     }
 
     /// Traces a CPU [`Scene`] on the GPU BVH path tracer and applies the exact same CPU
@@ -739,9 +774,8 @@ impl GpuBvhSession {
         flat: &FlattenedScene,
         cam: &Camera,
         set: &Settings,
-        grade: &Grade,
-        denoise: bool,
-    ) -> GpuRendered {
+        guides: bool,
+    ) -> Film {
         let width = set.width.max(1) as u32;
         let height = set.height.max(1) as u32;
         let spp = set.spp.max(1);
@@ -940,55 +974,11 @@ impl GpuBvhSession {
             out
         };
 
-        let raw = read_vec4(&accum);
-        let linear: Vec<V3> = if denoise {
-            let ga = read_vec4(&guide_a_buf);
-            let gn = read_vec4(&guide_n_buf);
-            let clean = crate::denoise::denoise_from_gpu_guides(
-                &raw,
-                &ga,
-                &gn,
-                width as usize,
-                height as usize,
-                spp as f32,
-                true,
-            );
-            clean.into_iter().map(|c| v3(c[0], c[1], c[2])).collect()
-        } else {
-            let inv = 1.0 / spp as f32;
-            raw.into_iter()
-                .map(|c| {
-                    v3(
-                        if c[0].is_finite() {
-                            (c[0] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                        if c[1].is_finite() {
-                            (c[1] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                        if c[2].is_finite() {
-                            (c[2] * inv).max(0.0)
-                        } else {
-                            0.0
-                        },
-                    )
-                })
-                .collect()
-        };
-        drop(staging);
-
-        let rgb = develop(&linear, width as usize, height as usize, grade);
-        GpuRendered {
-            rgb,
-            width: width as usize,
-            height: height as usize,
-            max_spp: spp,
-            seed: set.seed,
-            adapter: self.adapter.clone(),
-            denoised: denoise,
-        }
+        let color = read_vec4(&accum);
+        let guides = guides.then(|| Guides {
+            albedo_depth: read_vec4(&guide_a_buf),
+            normal_luma2: read_vec4(&guide_n_buf),
+        });
+        Film::new(width as usize, height as usize, color, guides)
     }
 }

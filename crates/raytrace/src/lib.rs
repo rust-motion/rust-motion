@@ -26,6 +26,7 @@ pub mod document;
 pub mod document_ext;
 pub mod envmap;
 pub mod eval;
+pub mod film;
 pub mod gltf;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -64,6 +65,7 @@ pub use eval::{
     apply_evaluated_nodes, compile_timeline_frame, validate_timeline_targets, CameraPose,
     EvalError, EvaluatedFrame, EvaluatedSceneIr, MaterialParams, NodePose, NodeTransform,
 };
+pub use film::Film;
 pub use gltf::{
     load_glb, load_gltf_json, GltfAsset, GltfError, GltfLight, GltfLightKind, GltfMaterial,
     GltfMesh, GltfNode, GltfPrimitive,
