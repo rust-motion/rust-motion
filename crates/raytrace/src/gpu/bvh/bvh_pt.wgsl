@@ -66,7 +66,7 @@ struct Params {
     flags: vec4<f32>,        // multi_ggx, shadow_terminator, ground_z, 0
     scene: vec4<u32>,        // light_offset, light_count, has_transmission, has_cutouts
     env_tables: vec4<u32>,   // texel_offset, rows_offset, columns_offset, has_light
-    env_size: vec4<u32>,     // width, height, has_map, 0
+    env_size: vec4<u32>,     // width, height, has_map, bounced_rays_find_lights
     env_map: vec4<f32>,      // intensity, rotation, 0, 0
     cam_eye: vec4<f32>,      // eye.xyz, tan_half_fov
     cam_fwd: vec4<f32>,      // fwd.xyz, aperture
@@ -1141,8 +1141,12 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
     var specular = true;
     var lit_vertex = false;
     var behind_glass = false;
+    // Light samples at the last bounce share their weight with a bounced ray, so a path goes
+    // one segment further to find what they sampled, and nothing else.
+    let segments = max_depth + select(0u, 1u, max_depth > 0u && p.env_size.w != 0u);
     loop {
-        if (bounce >= max_depth || glass_events > 16u) { break; }
+        if (bounce >= segments || glass_events > 16u) { break; }
+        let closing = bounce == max_depth;
         let h = intersect_scene(o, d);
         // Shadow rays took the diffuse share of the sampled lights straight through glass, so
         // past glass only their specular share is left for the bent ray to add.
@@ -1164,7 +1168,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
         if (!h.hit) {
             var l = vec3<f32>(0.0);
             if (p.env_size.z == 0u) {
-                l = sky_radiance(d);
+                if (!closing) { l = sky_radiance(d); }
             } else {
                 var w = 1.0;
                 if (!specular && p.env_tables.w != 0u) {
@@ -1172,9 +1176,13 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
                 }
                 l = env_map_radiance(d) * w;
             }
-            let env_lc = env_box_radiance(d);
-            let lit = env_lc.lit;
-            let card = env_lc.card;
+            var lit = vec3<f32>(0.0);
+            var card = vec3<f32>(0.0);
+            if (!closing) {
+                let env_lc = env_box_radiance(d);
+                lit = env_lc.lit;
+                card = env_lc.card;
+            }
             var c = vec3<f32>(0.0);
             if (max3(lit) > 0.0 || max3(card) > 0.0) {
                 var w = 1.0;
@@ -1208,15 +1216,17 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             v.z = 1.0e-4;
             v = safe_norm(v);
         }
-        if (max3(h.emission) > 0.0) {
+        if (!closing && max3(h.emission) > 0.0) {
             out_c += through * h.emission;
         }
         if (h.unlit) {
-            if (!guided) { g_alb = h.base; g_nrm = n; g_depth = h.t; }
-            out_c += through * h.base;
+            if (!closing) {
+                if (!guided) { g_alb = h.base; g_nrm = n; g_depth = h.t; }
+                out_c += through * h.base;
+            }
             break;
         }
-        if (h.glow > 0.0) {
+        if (!closing && h.glow > 0.0) {
             let rim = 1.0 - v.z;
             out_c += through * h.base * (h.glow * (0.25 + rim * rim));
         }
@@ -1240,6 +1250,7 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             }
             continue;
         }
+        if (closing) { break; }
         if (!guided) {
             guided = true;
             g_alb = h.base;

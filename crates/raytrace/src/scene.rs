@@ -730,6 +730,16 @@ impl Scene {
         self.instances.iter().any(|i| i.has_cutout)
     }
 
+    /// Whether a light sample at a surface shares its weight with a bounced ray: there is an
+    /// environment map with light in it, or an area light.
+    pub(crate) fn bounced_rays_find_lights(&self) -> bool {
+        self.env.map.as_ref().is_some_and(|map| map.has_light())
+            || self
+                .lights
+                .iter()
+                .any(|light| matches!(light, Light::Area { .. }))
+    }
+
     /// Whether the alpha cutout of a slot keeps the point `(u, v)` of source triangle `tri`.
     fn keeps(&self, inst: &Instance, mesh: &Mesh, tri: u32, u: f32, v: f32) -> bool {
         if !inst.has_cutout {

@@ -146,7 +146,7 @@ pub(crate) struct GpuSceneTables {
     pub scene: [u32; 4],
     /// texel_offset, rows_offset, columns_offset, has_light
     pub env_tables: [u32; 4],
-    /// width, height, has_map, 0
+    /// width, height, has_map, bounced_rays_find_lights
     pub env_size: [u32; 4],
     /// intensity, rotation, 0, 0
     pub env_map: [f32; 4],
@@ -162,7 +162,7 @@ pub(crate) fn append_scene_tables(buf: &mut Vec<[f32; 4]>, scene: &Scene) -> Gpu
             u32::from(scene.has_cutouts()),
         ],
         env_tables: [0; 4],
-        env_size: [1, 1, 0, 0],
+        env_size: [1, 1, 0, u32::from(scene.bounced_rays_find_lights())],
         env_map: [1.0, 0.0, 0.0, 0.0],
     };
     for light in &scene.lights {
@@ -190,7 +190,7 @@ pub(crate) fn append_scene_tables(buf: &mut Vec<[f32; 4]>, scene: &Scene) -> Gpu
             columns_offset,
             u32::from(map.has_light()),
         ];
-        out.env_size = [width as u32, height as u32, 1, 0];
+        out.env_size = [width as u32, height as u32, 1, out.env_size[3]];
         out.env_map = [map.intensity, map.rotation, 0.0, 0.0];
     }
     out

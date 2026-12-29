@@ -408,7 +408,11 @@ fn trace(
     // go straight through glass with the diffuse share of the sampled lights, so only the
     // specular share of such a light is left for the bent ray to add.
     let (mut lit_vertex, mut behind_glass) = (false, false);
-    while bounce < depth && glass_events <= MAX_GLASS_EVENTS {
+    // Light samples at the last bounce share their weight with a bounced ray, so a path goes
+    // one segment further to find what they sampled, and nothing else.
+    let segments = depth + u32::from(depth > 0 && scene.bounced_rays_find_lights());
+    while bounce < segments && glass_events <= MAX_GLASS_EVENTS {
+        let closing = bounce == depth;
         let found = scene.intersect(o, d);
         let counted = lit_vertex && behind_glass;
         // Area lights are found by bounced rays, never by the camera itself.
@@ -435,6 +439,7 @@ fn trace(
             Some(h) => h,
             None => {
                 let mut l = match &scene.env.map {
+                    None if closing => V3::ZERO,
                     None => scene.env.sky_radiance(d),
                     Some(map) => {
                         let w = if specular || !map.has_light() {
@@ -445,7 +450,11 @@ fn trace(
                         map.radiance(d) * w
                     }
                 };
-                let (lit, card) = scene.env.box_radiance(d);
+                let (lit, card) = if closing {
+                    (V3::ZERO, V3::ZERO)
+                } else {
+                    scene.env.box_radiance(d)
+                };
                 let mut c = V3::ZERO;
                 if lit.max_comp() > 0.0 || card.max_comp() > 0.0 {
                     let w = if specular {
@@ -486,14 +495,16 @@ fn trace(
             v.z = 1e-4;
             v = v.norm();
         }
-        if hit.emission.max_comp() > 0.0 {
+        if !closing && hit.emission.max_comp() > 0.0 {
             out += through * hit.emission;
         }
         if m.unlit {
-            out += through * m.base;
+            if !closing {
+                out += through * m.base;
+            }
             break;
         }
-        if m.glow > 0.0 {
+        if !closing && m.glow > 0.0 {
             // Brightens the grazing rim with the object's own colour.
             let rim = 1.0 - v.z;
             out += through * m.base * (m.glow * (0.25 + rim * rim));
@@ -526,6 +537,9 @@ fn trace(
                 glossy *= 1.0 / q;
             }
             continue;
+        }
+        if closing {
+            break;
         }
         let spec_p = specular_probability(&m, v);
         let start = hit.p + hit.ng * (1e-4 + hit.t * 2e-6);

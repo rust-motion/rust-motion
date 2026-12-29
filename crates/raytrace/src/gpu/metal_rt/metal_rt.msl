@@ -51,7 +51,7 @@ struct RtParams {
     float4 flags;        // multi_ggx, shadow_terminator, ground_z, 0
     uint4  scene;        // light_offset, light_count, has_transmission, has_cutouts
     uint4  env_tables;   // texel_offset, rows_offset, columns_offset, has_light
-    uint4  env_size;     // width, height, has_map, 0
+    uint4  env_size;     // width, height, has_map, bounced_rays_find_lights
     float4 env_map;      // intensity, rotation, 0, 0
     float4 cam_eye;      // eye.xyz, tan_half_fov
     float4 cam_fwd;      // fwd.xyz, aperture
@@ -977,7 +977,11 @@ struct Tracer {
         bool specular = true;
         bool lit_vertex = false;
         bool behind_glass = false;
-        while (bounce < max_depth && glass_events <= 16u) {
+        // Light samples at the last bounce share their weight with a bounced ray, so a path
+        // goes one segment further to find what they sampled, and nothing else.
+        uint segments = max_depth + ((max_depth > 0u && p.env_size.w != 0u) ? 1u : 0u);
+        while (bounce < segments && glass_events <= 16u) {
+            bool closing = bounce == max_depth;
             Hit h = intersect_scene(o, d);
             // Shadow rays took the diffuse share of the sampled lights straight through glass,
             // so past glass only their specular share is left for the bent ray to add.
@@ -997,13 +1001,14 @@ struct Tracer {
             if (!h.hit) {
                 float3 l = float3(0.0f);
                 if (p.env_size.z == 0u) {
-                    l = sky_radiance(d);
+                    if (!closing) l = sky_radiance(d);
                 } else {
                     float w = 1.0f;
                     if (!specular && p.env_tables.w != 0u) w = power_heuristic(last_pdf, env_map_pdf(d));
                     l = env_map_radiance(d) * w;
                 }
-                EnvSample env_lc = env_box_radiance(d);
+                EnvSample env_lc = {float3(0.0f), float3(0.0f)};
+                if (!closing) env_lc = env_box_radiance(d);
                 float3 c = float3(0.0f);
                 if (max3v(env_lc.lit) > 0.0f || max3v(env_lc.card) > 0.0f) {
                     float w = 1.0f;
@@ -1036,19 +1041,21 @@ struct Tracer {
                 v.z = 1.0e-4f;
                 v = safe_norm(v);
             }
-            if (max3v(h.emission) > 0.0f) {
+            if (!closing && max3v(h.emission) > 0.0f) {
                 out_c += through * h.emission;
             }
             if (h.unlit) {
-                if (!guided) {
-                    g_alb = h.base;
-                    g_nrm = n;
-                    g_depth = h.t;
+                if (!closing) {
+                    if (!guided) {
+                        g_alb = h.base;
+                        g_nrm = n;
+                        g_depth = h.t;
+                    }
+                    out_c += through * h.base;
                 }
-                out_c += through * h.base;
                 break;
             }
-            if (h.glow > 0.0f) {
+            if (!closing && h.glow > 0.0f) {
                 float rim = 1.0f - v.z;
                 out_c += through * h.base * (h.glow * (0.25f + rim * rim));
             }
@@ -1072,6 +1079,7 @@ struct Tracer {
                 }
                 continue;
             }
+            if (closing) break;
             if (!guided) {
                 guided = true;
                 g_alb = h.base;

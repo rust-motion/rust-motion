@@ -127,12 +127,16 @@ fn matte_under_sky() -> f32 {
 
 /// The mean radiance over a narrow view.
 fn look(scene: &Scene, eye: V3, target: V3, spp: u32) -> V3 {
+    look_to_depth(scene, eye, target, spp, 6)
+}
+
+fn look_to_depth(scene: &Scene, eye: V3, target: V3, spp: u32, depth: u32) -> V3 {
     let settings = Settings {
         width: 4,
         height: 4,
         spp,
         noise: 0.0,
-        depth: 6,
+        depth,
         seed: 1,
         multi_ggx: false,
         shadow_terminator: 0.0,
@@ -453,7 +457,7 @@ fn light_through_glass_is_counted_once() {
 
 /// A mirror floor under `env` and `lights`, with or without a pane, which neither bends nor
 /// reflects, between it and whatever it reflects.
-fn mirror_floor(pane: bool, lights: &[Light], env: Environment) -> V3 {
+fn mirror_floor(pane: bool, lights: &[Light], env: Environment, depth: u32) -> V3 {
     let clear = Material {
         ior: 1.0,
         thin_walled: true,
@@ -478,16 +482,16 @@ fn mirror_floor(pane: bool, lights: &[Light], env: Environment) -> V3 {
         b.light(light);
     }
     let scene = b.finish(floor(0.0, mirror), env);
-    look(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, 1024)
+    look_to_depth(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, 1024, depth)
 }
 
 fn assert_a_pane_changes_no_reflection(lights: &[Light], env: impl Fn() -> Environment) {
-    let open = mirror_floor(false, lights, env());
+    let open = mirror_floor(false, lights, env(), 6);
     assert!(
         open.max_comp() > 0.5,
         "the mirror must see the light: {open:?}"
     );
-    assert_near(mirror_floor(true, lights, env()), open, 0.02);
+    assert_near(mirror_floor(true, lights, env(), 6), open, 0.02);
 }
 
 fn card(reflect_only: bool) -> Environment {
@@ -506,6 +510,13 @@ fn a_mirror_keeps_the_environment_map_it_reflects_through_glass() {
 }
 
 #[test]
+fn one_bounce_shows_an_environment_map_in_a_mirror_under_glass() {
+    let env = || sky(0.0).with_map(flat_map(V3::splat(1.0)));
+    let open = mirror_floor(false, &[], env(), 6);
+    assert_near(mirror_floor(true, &[], env(), 1), open, 0.02);
+}
+
+#[test]
 fn a_mirror_keeps_the_area_light_it_reflects_through_glass() {
     let panel = Light::Area {
         center: v3(0.0, 3.0, 3.0),
@@ -520,6 +531,27 @@ fn a_mirror_keeps_the_area_light_it_reflects_through_glass() {
 fn a_mirror_keeps_the_softbox_and_card_it_reflects_through_glass() {
     assert_a_pane_changes_no_reflection(&[], || card(false));
     assert_a_pane_changes_no_reflection(&[], || card(true));
+}
+
+#[test]
+fn one_bounce_finds_all_of_an_environment_map_and_an_area_light() {
+    let panel = Light::Area {
+        center: v3(0.0, 0.0, 1.0),
+        half_u: v3(0.0, 2.0, 0.0),
+        half_v: v3(2.0, 0.0, 0.0),
+        radiance: V3::splat(1.0),
+    };
+    let mapped = sky(0.0).with_map(flat_map(V3::splat(1.0)));
+    for (lights, env) in [(vec![], mapped), (vec![panel], sky(0.0))] {
+        let mut b = SceneBuilder::new();
+        for light in lights {
+            b.light(light);
+        }
+        let scene = b.finish(floor(0.0, matte(0.5)), env);
+        // A floor under nothing has no second bounce to give, so depth changes nothing.
+        let at = |depth| look_to_depth(&scene, v3(0.0, -0.4, 0.4), V3::ZERO, 4096, depth);
+        assert_near(at(1), at(6), 0.01);
+    }
 }
 
 #[test]
@@ -805,9 +837,14 @@ fn skip_gpu(what: &str, error: impl std::fmt::Display) {
     println!("SKIPPED {what}: {error}");
 }
 
-/// Renders one scene with the CPU reference and a GPU backend and compares the developed images.
 #[cfg(feature = "gpu")]
 fn assert_backends_agree(name: &str, scene: &Scene, cam: &Camera) {
+    assert_backends_agree_at(name, scene, cam, 5);
+}
+
+/// Renders one scene with the CPU reference and a GPU backend and compares the developed images.
+#[cfg(feature = "gpu")]
+fn assert_backends_agree_at(name: &str, scene: &Scene, cam: &Camera, depth: u32) {
     use rust_motion_raytrace::gpu::bvh::{AccelBackend, GpuBvhSession};
     use rust_motion_raytrace::{develop, Grade, ToneMap};
 
@@ -816,7 +853,7 @@ fn assert_backends_agree(name: &str, scene: &Scene, cam: &Camera) {
         height: 30,
         spp: 768,
         noise: 0.0,
-        depth: 5,
+        depth,
         seed: 5,
         multi_ggx: false,
         shadow_terminator: 0.0,
@@ -905,6 +942,14 @@ fn gpu_backends_match_the_cpu_on_mirrors_under_glass() {
         &mirror_under_glass_scene(),
         &wide_camera(v3(0.0, -1.6, 0.8)),
     );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_backends_match_the_cpu_with_a_single_bounce() {
+    let eye = v3(0.0, -1.6, 0.8);
+    let scene = mirror_under_glass_scene();
+    assert_backends_agree_at("one bounce", &scene, &wide_camera(eye), 1);
 }
 
 /// A bounce straight up has no heading in the environment map. The GPU returned a NaN there,
