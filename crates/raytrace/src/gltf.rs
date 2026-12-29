@@ -1947,8 +1947,74 @@ impl GltfAsset {
         globals
     }
 
+    /// Morph weights of node `ni`'s primitive: the clip's when it animates them.
+    fn morph_weights<'a>(
+        ni: usize,
+        prim: &'a GltfPrimitive,
+        sample: Option<&'a ClipSample>,
+    ) -> &'a [f32] {
+        sample
+            .and_then(|s| s.morph_weights.get(&TargetId::Node(ni)))
+            .map_or(&prim.default_morph_weights, Vec::as_slice)
+    }
+
+    /// The inverse bind matrices and joint nodes that skin node `ni`'s primitive.
+    fn skin_of(&self, ni: usize, prim: &GltfPrimitive) -> Option<(&[usize], &[[f32; 16]])> {
+        let si = self.nodes[ni].skin?;
+        if prim.skin_vertices.is_empty() {
+            return None;
+        }
+        Some((
+            self.skin_joint_nodes.get(si)?,
+            self.skin_inverse_binds.get(si)?,
+        ))
+    }
+
+    /// Whether morph targets or a skin move the primitive's vertices among themselves, so that
+    /// the node's matrix alone does not place it.
+    fn is_deformed(&self, ni: usize, prim: &GltfPrimitive, sample: Option<&ClipSample>) -> bool {
+        let morphed =
+            !prim.morph_targets.is_empty() && !Self::morph_weights(ni, prim, sample).is_empty();
+        morphed || self.skin_of(ni, prim).is_some()
+    }
+
+    /// Positions and normals of a deformed primitive in glTF (`+Y`-up) world space: morphed,
+    /// then skinned, or moved by the node's matrix when it has no skin.
+    fn deform(
+        &self,
+        ni: usize,
+        prim: &GltfPrimitive,
+        globals: &[[f32; 16]],
+        sample: Option<&ClipSample>,
+    ) -> (Vec<V3>, Vec<V3>) {
+        let mut pos = prim.mesh.pos.clone();
+        let mut nrm = prim.mesh.nrm.clone();
+        let weights = Self::morph_weights(ni, prim, sample);
+        if !prim.morph_targets.is_empty() && !weights.is_empty() {
+            (pos, nrm) = apply_morph_targets(&pos, &nrm, &prim.morph_targets, weights);
+        }
+        if let Some((joints, inverse_binds)) = self.skin_of(ni, prim) {
+            // Full scene-graph skinning matrices (preserves non-joint intermediate ancestors).
+            let mats: Vec<[f32; 16]> = joints
+                .iter()
+                .zip(inverse_binds)
+                .map(|(&joint, inverse)| mat4_mul(&globals[joint], inverse))
+                .collect();
+            (pos, nrm) = apply_skinning(&pos, &nrm, &prim.skin_vertices, &mats);
+        } else {
+            let world = globals[ni];
+            for p in &mut pos {
+                *p = mat4_transform_point(&world, *p);
+            }
+            for n in &mut nrm {
+                *n = mat4_inverse_transpose_vector(&world, *n);
+            }
+        }
+        (pos, nrm)
+    }
+
     /// Computes world-space `(min, max)` bounds in `+Z`-up space for nodes reachable from the
-    /// active scene.
+    /// active scene, as posed by the clip: morph targets and skins included.
     pub fn world_bounds_z_up(&self, clip: Option<usize>, time_s: f32) -> (V3, V3) {
         let sample = clip
             .and_then(|i| self.animations.get(i))
@@ -1962,12 +2028,20 @@ impl GltfAsset {
             let Some(mesh) = self.meshes.get(mi) else {
                 continue;
             };
-            let world = globals[ni];
             for prim in &mesh.primitives {
-                for &p in &prim.mesh.pos {
-                    let wp = y_up_to_z_up(mat4_transform_point(&world, p));
-                    lo = lo.min(wp);
-                    hi = hi.max(wp);
+                let mut hold = |p: V3| {
+                    let p = y_up_to_z_up(p);
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                };
+                if self.is_deformed(ni, prim, sample.as_ref()) {
+                    let (pos, _) = self.deform(ni, prim, &globals, sample.as_ref());
+                    pos.into_iter().for_each(&mut hold);
+                } else {
+                    let world = globals[ni];
+                    for &p in &prim.mesh.pos {
+                        hold(mat4_transform_point(&world, p));
+                    }
                 }
             }
         }
@@ -1978,11 +2052,15 @@ impl GltfAsset {
         }
     }
 
+    /// Centre and radius of the rest pose, which the default view and ground are sized by.
+    fn framing(&self) -> (V3, f32) {
+        let (lo, hi) = self.world_bounds_z_up(None, 0.0);
+        ((lo + hi) * 0.5, ((hi - lo).len() * 0.5).max(0.25))
+    }
+
     /// Computes a framing [`Camera`] pointing at the asset's bounding box in `+Z`-up space.
     pub fn default_camera(&self) -> Camera {
-        let (lo, hi) = self.world_bounds_z_up(None, 0.0);
-        let center = (lo + hi) * 0.5;
-        let radius = ((hi - lo).len() * 0.5).max(0.25);
+        let (center, radius) = self.framing();
         let dist = radius * 3.0;
         Camera {
             eye: center + v3(dist * 0.65, -dist * 0.9, dist * 0.45),
@@ -2024,7 +2102,6 @@ impl GltfAsset {
         let mut eval_verts = 0usize;
         let mut eval_tris = 0usize;
         let mut eval_bytes = 0usize;
-        let mut min_z = f32::MAX;
 
         let mut lit = 0usize;
         for ni in self.reachable_nodes() {
@@ -2043,29 +2120,7 @@ impl GltfAsset {
             })?;
             let world = globals[ni];
 
-            // Full scene-graph skinning matrices (preserves non-joint intermediate ancestors).
-            let skin_mats: Option<Vec<[f32; 16]>> = node.skin.and_then(|si| {
-                let jnodes = self.skin_joint_nodes.get(si)?;
-                let ibs = self.skin_inverse_binds.get(si)?;
-                Some(
-                    jnodes
-                        .iter()
-                        .zip(ibs)
-                        .map(|(&jni, ib)| mat4_mul(&globals[jni], ib))
-                        .collect(),
-                )
-            });
-
             for (pi, prim) in mesh.primitives.iter().enumerate() {
-                let morph_weights = sample
-                    .as_ref()
-                    .and_then(|s| s.morph_weights.get(&TargetId::Node(ni)))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&prim.default_morph_weights);
-                let has_morph = !prim.morph_targets.is_empty() && !morph_weights.is_empty();
-                let is_skinned =
-                    node.skin.is_some() && !prim.skin_vertices.is_empty() && skin_mats.is_some();
-
                 let mat = prim
                     .material_index
                     .and_then(|idx| self.materials.get(idx))
@@ -2080,7 +2135,7 @@ impl GltfAsset {
                     Vec::new()
                 };
 
-                if !has_morph && !is_skinned {
+                if !self.is_deformed(ni, prim, sample.as_ref()) {
                     // Shared mesh instancing for rigid primitives.
                     let mesh_id = *shared_meshes.entry((mi, pi)).or_insert_with(|| {
                         let mut data = prim.mesh.clone();
@@ -2090,12 +2145,6 @@ impl GltfAsset {
                         builder.mesh(data)
                     });
                     let to_world = mat4_to_z_up_affine(&world);
-                    for &p in &prim.mesh.pos {
-                        let wz = to_world.point(p).z;
-                        if wz < min_z {
-                            min_z = wz;
-                        }
-                    }
                     builder.instance_with_graphs(
                         format!("{}_prim_{pi}", node.name),
                         mesh_id,
@@ -2128,28 +2177,9 @@ impl GltfAsset {
                             "evaluated deformed scene exceeds budget",
                         ));
                     }
-                    let mut pos = prim.mesh.pos.clone();
-                    let mut nrm = prim.mesh.nrm.clone();
-                    if has_morph {
-                        (pos, nrm) =
-                            apply_morph_targets(&pos, &nrm, &prim.morph_targets, morph_weights);
-                    }
-                    if is_skinned {
-                        let mats = skin_mats.as_deref().unwrap_or(&[]);
-                        (pos, nrm) = apply_skinning(&pos, &nrm, &prim.skin_vertices, mats);
-                    } else {
-                        for p in &mut pos {
-                            *p = mat4_transform_point(&world, *p);
-                        }
-                        for n in &mut nrm {
-                            *n = mat4_inverse_transpose_vector(&world, *n);
-                        }
-                    }
+                    let (mut pos, mut nrm) = self.deform(ni, prim, &globals, sample.as_ref());
                     for p in &mut pos {
                         *p = y_up_to_z_up(*p);
-                        if p.z < min_z {
-                            min_z = p.z;
-                        }
                     }
                     for n in &mut nrm {
                         *n = y_up_to_z_up(*n).norm();
@@ -2177,9 +2207,12 @@ impl GltfAsset {
             }
         }
 
-        let ground_z = if min_z.is_finite() { min_z } else { 0.0 };
+        // The floor is where the clip starts, so that an animation moves over it instead of
+        // dragging it along, and the ramp across it is sized like the default view.
+        let floor = self.world_bounds_z_up(clip, 0.0).0.z;
+        let ramp = 0.15 / self.framing().1;
         let ground = Ground {
-            z: ground_z,
+            z: floor,
             material: Material {
                 base: v3(0.24, 0.25, 0.28),
                 roughness: 0.72,
@@ -2192,7 +2225,7 @@ impl GltfAsset {
                 ..Material::default()
             },
             other: v3(0.16, 0.17, 0.20),
-            gradient: v3(0.15, 0.15, 0.0),
+            gradient: v3(ramp, ramp, 0.0),
         };
         let env = Environment::new(
             v3(0.22, 0.27, 0.36),

@@ -696,6 +696,8 @@ fn gltf_active_scene_filtering_duplicate_names_non_joint_ancestor_and_instancing
         hit.is_some(),
         "skinned mesh must inherit intermediate non-joint ancestor offset y=+10 (z=+10)"
     );
+    let (_, hi) = asset.world_bounds_z_up(Some(0), 1.0);
+    assert!(hi.z > 10.9, "the bounds must hold the skinned mesh: {hi:?}");
 }
 
 #[test]

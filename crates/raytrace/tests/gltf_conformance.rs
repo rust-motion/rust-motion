@@ -1340,3 +1340,86 @@ fn gpu_bvh_binds_textures_larger_than_the_default_limit() {
         Err(error) => assert!(error.contains("binding"), "{error}"),
     }
 }
+
+/// The ground colour at `(x, y)` times `scale`, under the square scaled by `scale`.
+fn ground_base(scale: f32, x: f32, y: f32) -> V3 {
+    let nodes = format!(r#"[{{"mesh": 0, "scale": [{scale}, {scale}, {scale}]}}]"#);
+    let json = textured_square_with_nodes(r#""materials": [{}]"#, "", &nodes);
+    load_gltf_json(&json)
+        .expect("loads")
+        .build_scene(None, 0.0)
+        .expect("scene builds")
+        .intersect(v3(x, y, 10.0) * scale, v3(0.0, 0.0, -1.0))
+        .expect("hit the ground")
+        .material
+        .base
+}
+
+#[test]
+fn the_ground_looks_the_same_under_a_model_of_any_size() {
+    for (x, y) in [(-2.0, -1.0), (0.5, -1.5), (2.0, 2.0)] {
+        let small = ground_base(1.0, x, y);
+        let large = ground_base(100.0, x, y);
+        assert!(
+            (small - large).len() < 1e-4,
+            "at ({x}, {y}): {small:?} against {large:?}"
+        );
+    }
+}
+
+/// A 2x2 square, standing up, that rises 3 units in one second.
+fn rising_square() -> String {
+    let mut bin = Vec::new();
+    for f in [
+        -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+    ] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for i in [0_u16, 1, 2, 0, 2, 3] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    for f in [0.0_f32, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    format!(
+        r#"{{
+          "asset": {{"version": "2.0"}},
+          "scene": 0,
+          "scenes": [{{"nodes": [0]}}],
+          "nodes": [{{"mesh": 0}}],
+          "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1}}]}}],
+          "animations": [{{
+            "channels": [{{"sampler": 0, "target": {{"node": 0, "path": "translation"}}}}],
+            "samplers": [{{"input": 2, "output": 3}}]
+          }}],
+          "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{b64}"}}],
+          "bufferViews": [
+            {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
+            {{"buffer": 0, "byteOffset": 48, "byteLength": 12}},
+            {{"buffer": 0, "byteOffset": 60, "byteLength": 8}},
+            {{"buffer": 0, "byteOffset": 68, "byteLength": 24}}
+          ],
+          "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}},
+            {{"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}},
+            {{"bufferView": 2, "componentType": 5126, "count": 2, "type": "SCALAR"}},
+            {{"bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC3"}}
+          ]
+        }}"#,
+        bin.len()
+    )
+}
+
+#[test]
+fn the_ground_stays_put_while_a_model_animates() {
+    let asset = load_gltf_json(&rising_square()).expect("loads");
+    for time in [0.0, 0.5] {
+        let scene = asset.build_scene(Some(0), time).expect("scene builds");
+        assert!(
+            approx(scene.ground.z, -1.0, 1e-6),
+            "at {time} s: {}",
+            scene.ground.z
+        );
+    }
+}

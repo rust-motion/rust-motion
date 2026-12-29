@@ -139,7 +139,9 @@ rust-motion scene3d render model.glb --clip 0 --backend metal-rt -o out/model.mp
 
 A video or a frame sequence of a model plays one pass of its animation clip (`--clip`, 0 by
 default) unless `--duration` says otherwise; the camera only moves when `--camera-move` asks. A
-model without animation turns under `--duration`, as the presets do.
+model without animation turns under `--duration`, as the presets do. The ground lies where the
+model stands at the start of the clip and stays there while the model moves; its shading is
+sized to the model.
 
 `KHR_lights_punctual` intensities are divided by 683 (lumens per watt), as Blender's importer
 does, and the lights are added to the studio environment. Textures are read from `TEXCOORD_0`
