@@ -7,6 +7,7 @@
 //! - Material-only changes upload only `rt_mat_buf` (BLAS stays resident; TLAS too unless an
 //!   instance gains or loses an alpha cutout).
 //! - Light and environment changes upload only `scene_data_buf`.
+//! - Texture changes upload only the atlas.
 //! - Transform-only changes update instance buffers and rebuild/refit TLAS only (BLAS stays
 //!   resident).
 //! - Geometry changes rebuild BLAS and TLAS.
@@ -19,7 +20,7 @@ use crate::gpu::bvh::{
     GpuSceneTables,
 };
 use crate::gpu::{GpuError, GpuRendered};
-use crate::material_graph::WrapMode;
+use crate::material_graph::TextureImage;
 use crate::math::{v3, PI, V3};
 use crate::post::{develop, Grade};
 use crate::render::{Camera, Settings};
@@ -34,6 +35,7 @@ use metal::{
     MTLAttributeFormat, MTLIndexType, MTLResourceOptions, MTLResourceUsage, MTLSize,
     PrimitiveAccelerationStructureDescriptor,
 };
+use std::sync::Arc;
 
 /// Samples traced per Metal compute batch.
 const METAL_RT_BATCH: u32 = 32;
@@ -120,13 +122,14 @@ fn cutout_flags(scene: &Scene) -> Vec<bool> {
     scene.instances.iter().map(|i| i.has_cutout).collect()
 }
 
-/// Size and wrap modes of every texture: what decides the layout of the atlas.
-fn texture_shapes(scene: &Scene) -> Vec<(usize, usize, WrapMode, WrapMode)> {
-    scene
-        .textures
-        .iter()
-        .map(|t| (t.width, t.height, t.wrap_u, t.wrap_v))
-        .collect()
+/// Whether the atlas built from `cached` still holds what `textures` say. A shared texture is
+/// known to be the same; otherwise the texels are compared, which costs little beside tracing.
+fn same_textures(cached: &[Arc<TextureImage>], textures: &[Arc<TextureImage>]) -> bool {
+    cached.len() == textures.len()
+        && cached
+            .iter()
+            .zip(textures)
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
 }
 
 fn pack_instances(
@@ -188,7 +191,8 @@ struct MetalRtCache {
     rt_mat_buf: Buffer,
     tex_atlas_buf: Buffer,
     tex_table_buf: Buffer,
-    texture_shapes: Vec<(usize, usize, WrapMode, WrapMode)>,
+    /// The textures in the atlas.
+    textures: Vec<Arc<TextureImage>>,
     scene_data_buf: Buffer,
     tables: GpuSceneTables,
     cutout_flags: Vec<bool>,
@@ -583,15 +587,17 @@ impl MetalRtSession {
     }
 
     fn sync_cache(&mut self, scene: &Scene, flags: DirtyFlags, n_pixels: usize, out_bytes: u64) {
-        let stale_atlas = self
-            .cache
-            .as_ref()
-            .is_some_and(|c| c.texture_shapes != texture_shapes(scene));
-        if self.cache.is_none() || flags.needs_blas_rebuild() || stale_atlas {
+        if self.cache.is_none() || flags.needs_blas_rebuild() {
             self.cache = Some(Box::new(self.build_full_cache(scene, n_pixels, out_bytes)));
             return;
         }
         let cache = self.cache.as_mut().expect("cache exists");
+        if !same_textures(&cache.textures, &scene.textures) {
+            let (atlas, table) = pack_texture_atlas(scene);
+            cache.tex_atlas_buf = buffer_from_slice(&self.device, &atlas);
+            cache.tex_table_buf = buffer_from_slice(&self.device, &table);
+        }
+        cache.textures.clone_from(&scene.textures);
         if cache.out_pixels != n_pixels {
             cache.accum_buf = self
                 .device
@@ -837,7 +843,7 @@ impl MetalRtSession {
             rt_mat_buf,
             tex_atlas_buf,
             tex_table_buf,
-            texture_shapes: texture_shapes(scene),
+            textures: scene.textures.clone(),
             scene_data_buf,
             tables,
             cutout_flags: cutout_flags(scene),

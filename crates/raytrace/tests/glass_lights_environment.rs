@@ -1193,6 +1193,114 @@ fn metal_rt_renders_at_the_same_time_keep_their_own_cutouts() {
     });
 }
 
+/// A session that keeps its cache across scene changes renders what a fresh one renders.
+#[cfg(all(target_os = "macos", feature = "metal-rt"))]
+#[test]
+fn a_reused_metal_rt_session_matches_a_fresh_one() {
+    use rust_motion_raytrace::gpu::metal_rt::MetalRtSession;
+    use rust_motion_raytrace::{Grade, ToneMap};
+
+    #[derive(Clone, Copy, Debug)]
+    struct Look {
+        green: bool,
+        mirrored_uv: bool,
+        lamp: f32,
+        bright_map: bool,
+        holes: f32,
+    }
+    let scene = |look: Look| {
+        // Two colours side by side, with a see-through bottom row.
+        let texels = (0..16)
+            .map(|i| {
+                let left = i % 4 < 2;
+                let color = if left {
+                    [1.0, 0.1, 0.1]
+                } else {
+                    [0.1, 0.1, 1.0]
+                };
+                let [r, g, b] = color;
+                let color = if look.green { [g, r, b] } else { color };
+                [color[0], color[1], color[2], f32::from(u8::from(i >= 4))]
+            })
+            .collect();
+        let mut b = SceneBuilder::new();
+        let texture = b.add_texture(TextureImage::new(4, 4, texels).expect("texture"));
+        let graph = cutout_graph(&mut b, texture, V3::splat(look.holes));
+        let mut card = quad(v3(0.0, 0.0, 0.2), v3(0.8, 0.0, 0.0), v3(0.0, 0.0, 0.8));
+        if look.mirrored_uv {
+            for uv in &mut card.uv {
+                uv[0] = 1.0 - uv[0];
+            }
+        }
+        let card = b.mesh(card);
+        b.instance_with_graphs("card", card, still(), vec![matte(0.5)], vec![Some(graph)]);
+        b.light(Light::facing(
+            v3(0.0, -1.5, 1.5),
+            V3::ZERO,
+            1.0,
+            1.0,
+            V3::splat(look.lamp),
+        ));
+        let map = flat_map(V3::splat(if look.bright_map { 1.0 } else { 0.2 }));
+        b.finish(floor(-0.6, matte(0.6)), sky(0.0).with_map(map))
+    };
+    let Some(mut reused) = session_or_skip("a reused metal-rt session", MetalRtSession::new())
+    else {
+        return;
+    };
+    let settings = Settings {
+        width: 48,
+        height: 48,
+        spp: 16,
+        noise: 0.0,
+        depth: 3,
+        seed: 3,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let grade = Grade {
+        exposure: 1.0,
+        bloom: 0.0,
+        vignette: 0.0,
+        saturation: 1.0,
+        tonemap: ToneMap::Neutral,
+    };
+    let cam = wide_camera(v3(0.0, -3.0, 0.6));
+    let mut look = Look {
+        green: false,
+        mirrored_uv: false,
+        lamp: 2.0,
+        bright_map: false,
+        holes: 1.0,
+    };
+    let changes: [fn(&mut Look); 5] = [
+        |l| l.green = true,
+        |l| l.mirrored_uv = true,
+        |l| l.lamp = 6.0,
+        |l| l.bright_map = true,
+        |l| l.holes = 0.9,
+    ];
+    let mut before = reused
+        .try_render_scene_cached(&scene(look), &cam, &settings, &grade, false)
+        .expect("metal-rt renders")
+        .rgb;
+    for change in changes {
+        change(&mut look);
+        let changed = scene(look);
+        let kept = reused
+            .try_render_scene_cached(&changed, &cam, &settings, &grade, false)
+            .expect("metal-rt renders")
+            .rgb;
+        let fresh = reused
+            .try_render_scene(&changed, &cam, &settings, &grade, false)
+            .expect("metal-rt renders")
+            .rgb;
+        assert_ne!(fresh, before, "the change must show: {look:?}");
+        assert!(kept == fresh, "the cache kept something stale: {look:?}");
+        before = fresh;
+    }
+}
+
 /// A bounce straight up has no heading in the environment map. The GPU returned a NaN there,
 /// which blacked out the whole pixel. About one bounce in 17 million goes exactly straight up,
 /// so this takes many samples; the seed is fixed.

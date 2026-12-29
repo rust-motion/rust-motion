@@ -177,6 +177,17 @@ impl SceneSignature {
             for &n in &mesh.data.nrm {
                 fnv_v3(&mut geom_h, n);
             }
+            fnv_u64(&mut geom_h, mesh.data.uv.len() as u64);
+            for &uv in &mesh.data.uv {
+                fnv_f32(&mut geom_h, uv[0]);
+                fnv_f32(&mut geom_h, uv[1]);
+            }
+            fnv_u64(&mut geom_h, mesh.data.tangent.len() as u64);
+            for &t in &mesh.data.tangent {
+                for value in t {
+                    fnv_f32(&mut geom_h, value);
+                }
+            }
             for &(tri, slot) in &mesh.data.tris {
                 fnv_u64(&mut geom_h, u64::from(tri[0]));
                 fnv_u64(&mut geom_h, u64::from(tri[1]));
@@ -344,6 +355,18 @@ mod tests {
             texture: None,
         });
         assert!(dg.evaluate(&scene).contains(DirtyFlags::MATERIALS));
+    }
+
+    #[test]
+    fn texture_coordinates_are_part_of_the_geometry() {
+        let mut scene = art::hearts().scene;
+        let count = scene.meshes[0].data.pos.len();
+        scene.meshes[0].data.uv = vec![[0.0, 0.0]; count];
+        let mut dg = SceneDepsGraph::new();
+        dg.evaluate(&scene);
+
+        scene.meshes[0].data.uv[0] = [1.0, 0.0];
+        assert!(dg.evaluate(&scene).contains(DirtyFlags::GEOMETRY));
     }
 
     #[test]

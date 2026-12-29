@@ -39,7 +39,7 @@ impl WrapMode {
 }
 
 /// Linear RGBA texture buffer supporting deterministic bilinear filtering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextureImage {
     pub width: usize,
     pub height: usize,
