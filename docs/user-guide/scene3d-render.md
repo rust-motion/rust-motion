@@ -104,6 +104,88 @@ cargo run -p rust-motion-cli --features gpu -- scene3d render examples/3d/dioram
   --spp 32 --denoise --tonemap agx-punchy -o out/diorama-v4.png
 ```
 
+## Materials, lights and environment
+
+The path tracer draws the same scene on `cpu`, `gpu-bvh` and `metal-rt`, and tests compare the
+GPU backends with the CPU reference.
+
+| Feature | What it does | How a scene gets it |
+|---|---|---|
+| Glass | Rough dielectric with refraction, total internal reflection, highlights from the lights and absorption inside a solid; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
+| Metal | Reflects its own colour, without a diffuse layer; opaque whatever its transmission | `Material::metallic`; glTF `metallicFactor` |
+| Cutout | Points whose alpha is below the cutoff are not there, for camera and shadow rays | `MaterialGraph::cutout`; glTF `alphaMode: MASK` |
+| Unlit | Shows the base colour as it is | `Material::unlit`; glTF `KHR_materials_unlit` |
+| Emission | Surfaces that glow, as bright as asked | glTF `emissiveFactor` with `KHR_materials_emissive_strength` |
+| Texture placement | Offsets, turns and scales each texture, and the cutout with it | glTF `KHR_texture_transform` |
+| Local lights | Point, spot, directional and rectangular area lights | `SceneBuilder::light`; glTF `KHR_lights_punctual` |
+| Environment map | Replaces the gradient sky and is importance sampled | `--env-map`, or `Environment::with_map` |
+
+Version 2 documents do not have words for glass, cutouts or local lights yet. They come from glTF
+files and the Rust API.
+
+Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
+taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced. A glTF
+material with a `transmissionTexture` stays opaque, and a file that requires
+`KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
+on the software adapter (WARP), which cannot compile glass, environment maps or cutouts; use
+`--backend cpu` there.
+
+`WGPU_BACKEND` chooses the graphics API of the GPU path tracers, as it does for the rasterizer
+(for example `vulkan` or `dx12`). DirectX 12 compiles the `gpu-bvh` shader with FXC, which can
+take minutes for a scene that uses several of these features. `WGPU_DX12_COMPILER=dxc` compiles
+it with DXC, which is many times faster, where `dxcompiler.dll` and `dxil.dll` can be loaded;
+FXC is used where they cannot.
+
+`--env-map` takes an equirectangular image for `hearts`, `quill`, version 2 CPU documents and
+glTF models, up to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG
+or JPEG is decoded from sRGB. +Z is up, the top row is the zenith and the middle column looks
+along +Y.
+`--env-intensity` multiplies the map and `--env-rotation` turns it about the up axis, in degrees.
+The softboxes of the look stay in the scene.
+
+```bash
+cargo run --release -p rust-motion-cli -- scene3d render --preset hearts \
+  --env-map sky.hdr --env-intensity 0.6 --env-rotation 90 -o out/hearts-sky.png
+```
+
+## glTF models
+
+`scene3d render` path traces a `.glb` file, or a `.gltf` file whose buffers and images are
+embedded as `data:` URIs, from a view that frames it, with its materials and lights in a studio
+environment. The size is 1280×720 unless `--width`, `--height`, `--scale` or `--tier` say
+otherwise.
+
+```bash
+# A still; an animated model is posed at the start of its clip
+rust-motion scene3d render model.glb --backend metal-rt -o out/model.png
+
+# One pass of the clip as a video, from a camera that stays put
+rust-motion scene3d render model.glb --clip 0 --backend metal-rt -o out/model.mp4
+```
+
+A video or a frame sequence of a model plays one pass of its animation clip (`--clip`, 0 by
+default) unless `--duration` says otherwise; a clip over 600 s needs `--duration`. The view
+frames the model as the clip starts, and the camera only moves when `--camera-move` asks. A
+model without animation turns under `--duration`, as the presets do. The ground lies where the
+model stands at the start of the clip and stays there while the model moves; its shading is
+sized to the model.
+
+`KHR_lights_punctual` intensities are divided by 683 (lumens per watt), as Blender's importer
+does, and the lights are added to the studio environment. Textures are read from `TEXCOORD_0`
+only. Vertex colours are not read.
+
+Khronos' official [sample models](https://github.com/KhronosGroup/glTF-Sample-Assets) are not
+part of this repository. A script downloads a pinned set of them to try the importer with:
+
+```bash
+python3 scripts/samples/fetch_khronos.py    # into target/khronos-samples
+cargo run --release -p rust-motion-cli -- scene3d render \
+  target/khronos-samples/DamagedHelmet.glb --width 640 --height 360 -o out/helmet.png
+```
+
+Each model keeps its own license, which the script prints; DamagedHelmet includes CC-BY-NC-4.0
+work, which may not be used commercially.
+
 ## Quick start
 
 From the repository root:
@@ -148,8 +230,14 @@ cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset
 `--width`, `--height`, `--exposure`, `--aperture`, `--denoise`, `--out` and `--json`. The tier
 (`sketch`, `preview`, `final`) is a host setting; it is never stored in a document.
 
+With `--noise` above 0, a pixel stops sampling once the error estimate of its brightness is
+below the threshold, from 96 samples in steps of 32, on `cpu`, `gpu-bvh` and `metal-rt`; the
+summary reports the mean as `mean_spp`. The GPU backends draw independent samples where the CPU
+draws a stratified sequence, so at the same count their pictures are noisier.
+
 These options apply to version 2 documents and presets. The same command also draws version 1
-[scene documents](scene3d-documents.md) with the CPU rasterizer, and those take only `--out`.
+[scene documents](scene3d-documents.md) with the CPU rasterizer, which takes only `--out`; with
+`--renderer path` they are [path traced](scene3d-documents.md#path-tracing) and take these options.
 
 ### Tiers and measured speed
 
@@ -291,6 +379,9 @@ Other typed codes: `missing_field`, `invalid_value`, `invalid_color`, `duplicate
 
 Implemented:
 
+- Glass, metals, cutouts, local lights and environment maps on all three path-tracing backends
+  (see [Materials, lights and environment](#materials-lights-and-environment)).
+
 - `rust-motion-raytrace`: CPU reference path tracer (GGX coat + Lambert, softbox NEE/MIS,
   thin-lens camera), post, M1 document parser, `hearts`/`quill` artworks, and behind the optional
   `gpu` feature the four wgpu SDF tracer presets (jelly, glass, cluster, creature).
@@ -327,7 +418,8 @@ All four GPU SDF artworks now have editable coordinate-free version 2 JSON docum
 - [`examples/3d/cyberdeck.json`](../../examples/3d/cyberdeck.json) — `cyberdeck` (`crt_retro`:
   3D wireframe corridor, volumetric cumulus clouds, 8 live curved CRT monitors and backlit console)
 
-`scene3d render` also accepts `--tonemap neutral|agx|agx-punchy` (Blender 4.x AgX) across all
+`scene3d render` also accepts `--tonemap neutral|agx|agx-punchy|standard` (Blender 4.x AgX;
+`standard` applies no curve, and is the default for a version 1 scene document) across all
 renderers, plus `--multi-ggx` and `--shadow-terminator <0..1>` on the CPU path tracer. Tier-scaled
 MP4 outputs automatically round odd dimensions up to even values for H.264 YUV420.
 
@@ -367,6 +459,30 @@ Add an optional `timeline` block to any v2 document (or pass `--duration` / `--f
   spp, seed, exposure, denoise, and timeline), skips completed frames, and fails with exit 4
   (`resume_mismatch`) if settings changed. Use `--keep-frames` or `--frames-dir` to retain PNG
   frames alongside an MP4 output.
+
+### Motion blur
+
+`--motion-blur <SHUTTER>` blurs what moves in a path-traced animation: version 1 and `cpu`-family
+version 2 documents, glTF models, `hearts` and `quill`, on `cpu`, `gpu-bvh` and `metal-rt`.
+`SHUTTER` is the part of a frame's time that the shutter is open, over 0 and at most 1; 0.5 is
+the 180 degrees of a film camera. The shutter opens at the time of the frame and closes early at
+a cut, so that no frame shows both sides of one: where a shot starts or ends, where the animation
+ends and where a model's clip starts over. The last frame of a timeline that does not loop is
+therefore sharp.
+
+A frame is the mean of `--motion-steps` moments (8 unless set, 2 to 64) spread over that time,
+so it blurs the camera, timeline actions and posed or morphed meshes alike. The moments share
+the samples of a pixel, rounded up to the same number each and so at least one: a blurred frame
+traces about as many samples as a sharp one, unless it has fewer samples than moments. The
+scene is posed once for each moment. Something that moves a
+long way in one frame shows as separate copies: raise `--motion-steps`.
+
+Stills and GPU SDF scenes refuse `--motion-blur`, and it cannot be combined with `--noise`.
+`--resume` renders nothing over frames of another shutter.
+
+```bash
+rust-motion scene3d render model.glb --backend metal-rt --motion-blur 0.5 -o out/model.mp4
+```
 
 ```bash
 # Editable GPU document -> looping MP4 (reuses a single compiled GPU session across frames)

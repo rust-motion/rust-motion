@@ -9,8 +9,10 @@ use crate::anim_clip::{
     validate_keyframe_times, AnimationClip, ClipSample, Interpolation, KeyframeCurve,
     MorphWeightCurve, Quat, QuatCurve, TargetId, TransformTrack, TrsPose,
 };
+use crate::lights::{Falloff, Light};
 use crate::material_graph::{
-    AlphaMode, ColorChannel, MaterialGraph, MaterialNode, TextureImage, WrapMode,
+    AlphaCutout, AlphaMode, ColorChannel, MaterialGraph, MaterialNode, TextureImage, UvTransform,
+    WrapMode,
 };
 use crate::math::{v3, Affine, V3};
 use crate::render::Camera;
@@ -21,6 +23,7 @@ use crate::rig::{
 use crate::scene::{Environment, Ground, Material, MeshData, Scene, SceneBuilder, Softbox};
 use base64::Engine as _;
 use serde::Deserialize;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -33,6 +36,9 @@ const GLB_CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
 
 const MAX_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_DECODED_BYTES: usize = 256 * 1024 * 1024;
+/// Buffers, textures and morph targets together. Texels are kept as four floats, so this holds
+/// sixteen 2048x2048 textures.
+const MAX_TOTAL_ASSET_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_ACCESSOR_COUNT: usize = 2_000_000;
 const MAX_TOTAL_VERTICES: usize = 2_000_000;
 const MAX_TOTAL_INDICES: usize = 12_000_000;
@@ -40,6 +46,11 @@ const MAX_EVALUATED_VERTICES: usize = 4_000_000;
 const MAX_EVALUATED_TRIANGLES: usize = 8_000_000;
 const MAX_EVALUATED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_NODES: usize = 16_384;
+/// Every surface point samples every light, so a scene cannot have very many.
+const MAX_LIGHTS: usize = 256;
+/// The luminous efficacy that turns the file's candela and lux into the tracer's intensities,
+/// as Blender's glTF importer does.
+const LUMENS_PER_WATT: f32 = 683.0;
 const MAX_PRIMITIVES: usize = 4_096;
 const MAX_TRIANGLES: usize = 4_000_000;
 const MAX_TEXTURE_DIM: u32 = 4096;
@@ -94,6 +105,8 @@ pub enum GltfError {
     InvalidReference(String),
     #[error("scene node hierarchy contains a cycle")]
     CycleDetected,
+    #[error("invalid light {index}: {reason}")]
+    InvalidLight { index: usize, reason: &'static str },
 }
 
 /// One imported PBR material with both a typed [`MaterialGraph`] and a flat [`Material`].
@@ -143,6 +156,32 @@ pub struct GltfNode {
     pub local_rest: TrsPose,
     pub mesh: Option<usize>,
     pub skin: Option<usize>,
+    /// The `KHR_lights_punctual` light at this node, an index into [`GltfAsset::lights`].
+    pub light: Option<usize>,
+}
+
+/// A light of `KHR_lights_punctual`, in the file's photometric units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GltfLight {
+    pub kind: GltfLightKind,
+    /// Linear colour.
+    pub color: V3,
+    /// Lux for a directional light, candela for a point or spot light.
+    pub intensity: f32,
+    /// How far a point or spot light reaches; without it, without end.
+    pub range: Option<f32>,
+}
+
+/// Where a [`GltfLight`] shines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GltfLightKind {
+    Directional,
+    Point,
+    /// A cone with these half angles in radians.
+    Spot {
+        inner: f32,
+        outer: f32,
+    },
 }
 
 /// A fully parsed, self-contained glTF 2.0 / GLB asset.
@@ -162,6 +201,7 @@ pub struct GltfAsset {
     /// Inverse bind matrices matching `skin_joint_nodes`.
     pub skin_inverse_binds: Vec<Vec<[f32; 16]>>,
     pub animations: Vec<AnimationClip>,
+    pub lights: Vec<GltfLight>,
 }
 
 // --- Raw serde glTF 2.0 schema subset ---
@@ -172,6 +212,8 @@ struct RawGltf {
     asset: Option<RawAsset>,
     #[serde(default, rename = "extensionsRequired")]
     extensions_required: Vec<String>,
+    #[serde(default)]
+    extensions: RawLightsExtensions,
     #[serde(default)]
     scene: Option<usize>,
     #[serde(default)]
@@ -230,6 +272,8 @@ struct RawNode {
     rotation: Option<[f32; 4]>,
     #[serde(default)]
     scale: Option<[f32; 3]>,
+    #[serde(default)]
+    extensions: RawNodeExtensions,
 }
 
 #[derive(Deserialize, Default)]
@@ -257,8 +301,128 @@ struct RawPrimitive {
 }
 
 #[derive(Deserialize, Default)]
+struct RawLightsExtensions {
+    #[serde(default, rename = "KHR_lights_punctual")]
+    punctual: Option<RawLights>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawLights {
+    #[serde(default)]
+    lights: Vec<RawLight>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawLight {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    color: Option<[f32; 3]>,
+    #[serde(default)]
+    intensity: Option<f32>,
+    #[serde(default)]
+    range: Option<f32>,
+    #[serde(default)]
+    spot: Option<RawSpot>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawSpot {
+    #[serde(default, rename = "innerConeAngle")]
+    inner: Option<f32>,
+    #[serde(default, rename = "outerConeAngle")]
+    outer: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawNodeExtensions {
+    #[serde(default, rename = "KHR_lights_punctual")]
+    punctual: Option<RawNodeLight>,
+}
+
+#[derive(Deserialize)]
+struct RawNodeLight {
+    light: usize,
+}
+
+fn light_of(index: usize, raw: &RawLight) -> Result<GltfLight, GltfError> {
+    let invalid = |reason| GltfError::InvalidLight { index, reason };
+    let color = raw.color.unwrap_or([1.0; 3]);
+    if !color.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return Err(invalid("color must not be negative"));
+    }
+    let intensity = raw.intensity.unwrap_or(1.0);
+    if !(intensity.is_finite() && intensity >= 0.0) {
+        return Err(invalid("intensity must not be negative"));
+    }
+    if raw.range.is_some_and(|r| !(r.is_finite() && r > 0.0)) {
+        return Err(invalid("range must be greater than zero"));
+    }
+    let kind = match raw.kind.as_str() {
+        "directional" => GltfLightKind::Directional,
+        "point" => GltfLightKind::Point,
+        "spot" => {
+            let spot = raw
+                .spot
+                .as_ref()
+                .ok_or_else(|| invalid("a spot light needs a spot object"))?;
+            let inner = spot.inner.unwrap_or(0.0);
+            let outer = spot.outer.unwrap_or(std::f32::consts::FRAC_PI_4);
+            // The extension wants inner < outer, but Blender writes them equal for a spot
+            // without blend, and every backend draws that as a hard edge.
+            if !(inner >= 0.0 && inner <= outer && outer <= std::f32::consts::FRAC_PI_2) {
+                return Err(invalid("the cone needs 0 <= inner <= outer <= pi/2"));
+            }
+            GltfLightKind::Spot { inner, outer }
+        }
+        _ => return Err(invalid("the type is not directional, point or spot")),
+    };
+    Ok(GltfLight {
+        kind,
+        color: v3(color[0], color[1], color[2]),
+        intensity,
+        range: raw.range,
+    })
+}
+
+/// The tracer's form of a light at a node with the world matrix `world`: it shines along the
+/// node's -z, whatever the node's scale.
+fn placed_light(light: &GltfLight, world: &[f32; 16]) -> Option<Light> {
+    let position = y_up_to_z_up(v3(world[12], world[13], world[14]));
+    let forward = y_up_to_z_up(v3(-world[8], -world[9], -world[10]));
+    let length = forward.len();
+    let direction = (length > 1e-12).then(|| forward * (1.0 / length));
+    let intensity = light.color * (light.intensity / LUMENS_PER_WATT);
+    let falloff = Falloff::InverseSquare { range: light.range };
+    Some(match light.kind {
+        GltfLightKind::Directional => Light::Directional {
+            toward: -direction?,
+            irradiance: intensity,
+            angle: 0.0,
+        },
+        GltfLightKind::Point => Light::Point {
+            position,
+            intensity,
+            radius: 0.0,
+            falloff,
+        },
+        GltfLightKind::Spot { inner, outer } => Light::Spot {
+            position,
+            direction: direction?,
+            intensity,
+            radius: 0.0,
+            falloff,
+            cos_inner: libm::cosf(inner),
+            cos_outer: libm::cosf(outer),
+        },
+    })
+}
+
+#[derive(Deserialize, Default)]
 struct RawTextureInfo {
     index: usize,
+    #[serde(default)]
+    extensions: RawTextureExtensions,
 }
 
 #[derive(Deserialize, Default)]
@@ -266,6 +430,48 @@ struct RawNormalTextureInfo {
     index: usize,
     #[serde(default = "default_one")]
     scale: f32,
+    #[serde(default)]
+    extensions: RawTextureExtensions,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTextureExtensions {
+    #[serde(default, rename = "KHR_texture_transform")]
+    transform: Option<RawTextureTransform>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTextureTransform {
+    #[serde(default)]
+    offset: Option<[f32; 2]>,
+    #[serde(default)]
+    rotation: Option<f32>,
+    #[serde(default)]
+    scale: Option<[f32; 2]>,
+    #[serde(default, rename = "texCoord")]
+    tex_coord: Option<u32>,
+}
+
+/// The transform of one texture slot. Only `TEXCOORD_0` is read, so a transform that moves its
+/// texture to another set of coordinates is skipped, or refused when the file requires it.
+fn transform_of(ext: &RawTextureExtensions, required: bool) -> Result<UvTransform, GltfError> {
+    let Some(raw) = &ext.transform else {
+        return Ok(UvTransform::IDENTITY);
+    };
+    if let Some(set) = raw.tex_coord.filter(|&set| set != 0) {
+        if required {
+            return Err(GltfError::UnsupportedExtension(format!(
+                "KHR_texture_transform with texCoord {set}"
+            )));
+        }
+        return Ok(UvTransform::IDENTITY);
+    }
+    let finite = |v: &[f32; 2]| v.iter().all(|x| x.is_finite());
+    Ok(UvTransform {
+        offset: raw.offset.filter(finite).unwrap_or([0.0, 0.0]),
+        rotation: raw.rotation.filter(|r| r.is_finite()).unwrap_or(0.0),
+        scale: raw.scale.filter(finite).unwrap_or([1.0, 1.0]),
+    })
 }
 
 fn default_one() -> f32 {
@@ -299,7 +505,105 @@ struct RawMaterial {
     alpha_cutoff: Option<f32>,
     #[serde(default, rename = "doubleSided")]
     double_sided: bool,
+    #[serde(default)]
+    extensions: RawMaterialExtensions,
 }
+
+#[derive(Deserialize, Default)]
+struct RawMaterialExtensions {
+    #[serde(default, rename = "KHR_materials_transmission")]
+    transmission: Option<RawTransmission>,
+    #[serde(default, rename = "KHR_materials_ior")]
+    ior: Option<RawIor>,
+    #[serde(default, rename = "KHR_materials_volume")]
+    volume: Option<RawVolume>,
+    #[serde(default, rename = "KHR_materials_emissive_strength")]
+    emissive_strength: Option<RawEmissiveStrength>,
+    /// The extension has no properties; its presence is what counts.
+    #[serde(default, rename = "KHR_materials_unlit")]
+    unlit: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawEmissiveStrength {
+    #[serde(default, rename = "emissiveStrength")]
+    strength: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTransmission {
+    #[serde(default, rename = "transmissionFactor")]
+    factor: f32,
+    #[serde(default, rename = "transmissionTexture")]
+    texture: Option<RawTextureInfo>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawIor {
+    #[serde(default)]
+    ior: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawVolume {
+    #[serde(default, rename = "thicknessFactor")]
+    thickness: f32,
+    #[serde(default, rename = "attenuationDistance")]
+    attenuation_distance: Option<f32>,
+    #[serde(default, rename = "attenuationColor")]
+    attenuation_color: Option<[f32; 3]>,
+}
+
+/// The glass part of a material: what `KHR_materials_transmission`, `_ior` and `_volume` say.
+struct Glass {
+    transmission: f32,
+    ior: f32,
+    absorption: V3,
+    thin_walled: bool,
+}
+
+fn glass_of(ext: &RawMaterialExtensions) -> Glass {
+    // A transmission texture picks out which parts are glass. Without it the whole surface
+    // would turn to glass, so a textured material stays opaque.
+    let transmission = match &ext.transmission {
+        Some(t) if t.texture.is_none() && t.factor.is_finite() => t.factor.clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let ior = ext
+        .ior
+        .as_ref()
+        .and_then(|i| i.ior)
+        .filter(|i| i.is_finite() && *i >= 1.0)
+        .unwrap_or(1.5);
+    let solid = ext.volume.as_ref().filter(|v| v.thickness > 0.0);
+    let absorption = solid
+        .and_then(|v| {
+            let distance = v
+                .attenuation_distance
+                .filter(|d| *d > 0.0 && d.is_finite())?;
+            let [r, g, b] = v.attenuation_color.unwrap_or([1.0; 3]);
+            let sigma = |c: f32| -libm::logf(c.clamp(1e-4, 1.0)) / distance;
+            Some(v3(sigma(r), sigma(g), sigma(b)))
+        })
+        .unwrap_or(V3::ZERO);
+    Glass {
+        transmission,
+        ior,
+        absorption,
+        thin_walled: solid.is_none(),
+    }
+}
+
+/// Extensions a document may list in `extensionsRequired`.
+const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "KHR_lights_punctual",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_transmission",
+    "KHR_materials_unlit",
+    "KHR_materials_volume",
+    "KHR_texture_transform",
+];
 
 #[derive(Deserialize, Default)]
 struct RawPbr {
@@ -598,10 +902,10 @@ fn decode_image_bytes(
     wrap_v: WrapMode,
     total_decoded_bytes: &mut usize,
 ) -> Result<Arc<TextureImage>, GltfError> {
-    let remaining_budget = MAX_TOTAL_DECODED_BYTES.saturating_sub(*total_decoded_bytes);
+    let remaining_budget = MAX_TOTAL_ASSET_BYTES.saturating_sub(*total_decoded_bytes);
     if remaining_budget == 0 {
         return Err(GltfError::LimitExceeded(
-            "cumulative asset memory exceeds 256 MiB cap",
+            "cumulative asset memory exceeds 1 GiB cap",
         ));
     }
     let mut limits = image::Limits::default();
@@ -635,9 +939,9 @@ fn decode_image_bytes(
     let next_total = total_decoded_bytes
         .checked_add(float_rgba_bytes)
         .ok_or(GltfError::LimitExceeded("cumulative asset memory overflow"))?;
-    if next_total > MAX_TOTAL_DECODED_BYTES {
+    if next_total > MAX_TOTAL_ASSET_BYTES {
         return Err(GltfError::LimitExceeded(
-            "cumulative asset memory exceeds 256 MiB cap",
+            "cumulative asset memory exceeds 1 GiB cap",
         ));
     }
 
@@ -734,8 +1038,30 @@ fn parse_raw_gltf(
             return Err(GltfError::UnsupportedAssetVersion(asset.version.clone()));
         }
     }
-    if let Some(ext) = raw.extensions_required.first() {
+    if let Some(ext) = raw
+        .extensions_required
+        .iter()
+        .find(|ext| !SUPPORTED_EXTENSIONS.contains(&ext.as_str()))
+    {
         return Err(GltfError::UnsupportedExtension(ext.clone()));
+    }
+    // The extension is supported without its texture; a file that requires it cannot do
+    // without what the texture says.
+    let requires_transmission = raw
+        .extensions_required
+        .iter()
+        .any(|ext| ext == "KHR_materials_transmission");
+    if requires_transmission
+        && raw.materials.iter().any(|m| {
+            m.extensions
+                .transmission
+                .as_ref()
+                .is_some_and(|t| t.texture.is_some())
+        })
+    {
+        return Err(GltfError::UnsupportedExtension(
+            "KHR_materials_transmission with a transmissionTexture".to_string(),
+        ));
     }
     if raw.nodes.len() > MAX_NODES {
         return Err(GltfError::LimitExceeded("node count exceeds limit"));
@@ -762,9 +1088,31 @@ fn parse_raw_gltf(
             local_rest,
             mesh: rn.mesh,
             skin: rn.skin,
+            light: rn.extensions.punctual.as_ref().map(|p| p.light),
         });
     }
     let topo_order = validate_and_toposort_nodes(&mut nodes)?;
+
+    let raw_lights = raw
+        .extensions
+        .punctual
+        .as_ref()
+        .map_or(&[][..], |p| &p.lights);
+    if raw_lights.len() > MAX_NODES {
+        return Err(GltfError::LimitExceeded("light count exceeds limit"));
+    }
+    let lights = raw_lights
+        .iter()
+        .enumerate()
+        .map(|(index, light)| light_of(index, light))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(light) = node.light.filter(|&l| l >= lights.len()) {
+            return Err(GltfError::InvalidReference(format!(
+                "node {idx} references missing light {light}"
+            )));
+        }
+    }
 
     let roots = if let Some(scene_idx) = raw.scene {
         raw.scenes
@@ -863,11 +1211,15 @@ fn parse_raw_gltf(
     }
 
     // 3. Materials (both flat Material and typed MaterialGraph connected to textures).
+    let requires_transform = raw
+        .extensions_required
+        .iter()
+        .any(|ext| ext == "KHR_texture_transform");
     let materials = raw
         .materials
         .iter()
         .enumerate()
-        .map(|(idx, rm)| build_material(idx, rm, textures.len()))
+        .map(|(idx, rm)| build_material(idx, rm, textures.len(), requires_transform))
         .collect::<Result<Vec<_>, _>>()?;
 
     // 4. Meshes & primitives with cumulative vertex/index/triangle budgets.
@@ -1011,9 +1363,9 @@ fn parse_raw_gltf(
                 total_decoded_bytes = total_decoded_bytes
                     .checked_add((pos_deltas.len() + nrm_deltas.len()) * std::mem::size_of::<V3>())
                     .ok_or(GltfError::LimitExceeded("morph target memory overflow"))?;
-                if total_decoded_bytes > MAX_TOTAL_DECODED_BYTES {
+                if total_decoded_bytes > MAX_TOTAL_ASSET_BYTES {
                     return Err(GltfError::LimitExceeded(
-                        "cumulative asset memory exceeds 256 MiB cap",
+                        "cumulative asset memory exceeds 1 GiB cap",
                     ));
                 }
                 morph_targets.push(MorphTarget {
@@ -1042,6 +1394,10 @@ fn parse_raw_gltf(
     let mut skin_joint_nodes = Vec::with_capacity(raw.skins.len());
     let mut skin_inverse_binds = Vec::with_capacity(raw.skins.len());
     for rs in &raw.skins {
+        // Joints are distinct nodes, so a longer list is not a skeleton.
+        if rs.joints.len() > MAX_NODES {
+            return Err(GltfError::LimitExceeded("skin joint count exceeds limit"));
+        }
         let inv_binds = match rs.inverse_bind_matrices {
             Some(acc) => reader.read_mat4(acc)?,
             None => vec![mat4_identity(); rs.joints.len()],
@@ -1237,6 +1593,7 @@ fn parse_raw_gltf(
         skin_joint_nodes,
         skin_inverse_binds,
         animations,
+        lights,
     })
 }
 
@@ -1244,22 +1601,35 @@ fn build_material(
     idx: usize,
     rm: &RawMaterial,
     texture_count: usize,
+    requires_transform: bool,
 ) -> Result<GltfMaterial, GltfError> {
     let pbr = rm.pbr.as_ref();
-    let bc = pbr
-        .and_then(|p| p.base_color_factor)
-        .unwrap_or([0.8, 0.8, 0.8, 1.0]);
+    let bc = pbr.and_then(|p| p.base_color_factor).unwrap_or([1.0; 4]);
     let base_color = v3(bc[0], bc[1], bc[2]);
     let metallic = pbr
         .and_then(|p| p.metallic_factor)
         .unwrap_or(1.0)
         .clamp(0.0, 1.0);
-    let roughness = pbr
+    let roughness_factor = pbr
         .and_then(|p| p.roughness_factor)
         .unwrap_or(1.0)
-        .clamp(0.02, 1.0);
+        .clamp(0.0, 1.0);
+    let roughness = roughness_factor.max(0.02);
+    // An unlit material shows its base colour and ignores everything about lighting.
+    let unlit = rm.extensions.unlit.is_some();
     let ef = rm.emissive_factor.unwrap_or([0.0, 0.0, 0.0]);
-    let emissive = v3(ef[0], ef[1], ef[2]);
+    let strength = rm
+        .extensions
+        .emissive_strength
+        .as_ref()
+        .and_then(|e| e.strength)
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(1.0);
+    let emissive = if unlit {
+        V3::ZERO
+    } else {
+        v3(ef[0], ef[1], ef[2]) * strength
+    };
     let name = rm.name.clone().unwrap_or_else(|| format!("material_{idx}"));
 
     let bc_tex = pbr
@@ -1272,7 +1642,11 @@ fn build_material(
     let occ_strength = rm.occlusion_texture.as_ref().map_or(1.0, |t| t.strength);
     let nrm_tex = rm.normal_texture.as_ref().map(|t| t.index);
     let nrm_scale = rm.normal_texture.as_ref().map_or(1.0, |t| t.scale);
-    let em_tex = rm.emissive_texture.as_ref().map(|t| t.index);
+    let em_tex = rm
+        .emissive_texture
+        .as_ref()
+        .filter(|_| !unlit)
+        .map(|t| t.index);
     let alpha_mode = match rm.alpha_mode.as_deref() {
         Some("MASK") => AlphaMode::Mask {
             cutoff: rm.alpha_cutoff.unwrap_or(0.5).clamp(0.0, 1.0),
@@ -1297,14 +1671,42 @@ fn build_material(
         }
     }
 
+    let transform = |ext: Option<&RawTextureExtensions>| match ext {
+        Some(ext) => transform_of(ext, requires_transform),
+        None => Ok(UvTransform::IDENTITY),
+    };
+    let bc_place = transform(
+        pbr.and_then(|p| p.base_color_texture.as_ref())
+            .map(|t| &t.extensions),
+    )?;
+    let mr_place = transform(
+        pbr.and_then(|p| p.metallic_roughness_texture.as_ref())
+            .map(|t| &t.extensions),
+    )?;
+    let nrm_place = transform(rm.normal_texture.as_ref().map(|t| &t.extensions))?;
+    let em_place = transform(rm.emissive_texture.as_ref().map(|t| &t.extensions))?;
+
     let mut graph = MaterialGraph::new(name.clone());
     let uv = graph.push(MaterialNode::TexCoord);
+    let mut placed = |transform: UvTransform| {
+        if transform == UvTransform::IDENTITY {
+            uv
+        } else {
+            graph.push(MaterialNode::TransformUv { uv, transform })
+        }
+    };
+    let (bc_uv, mr_uv, nrm_uv, em_uv) = (
+        placed(bc_place),
+        placed(mr_place),
+        placed(nrm_place),
+        placed(em_place),
+    );
     let factor_c = graph.push(MaterialNode::ConstantColor(base_color));
     let n_bc = match bc_tex {
         Some(ti) => {
             let tex = graph.push(MaterialNode::ImageTexture {
                 texture: ti,
-                uv: Some(uv),
+                uv: Some(bc_uv),
             });
             graph.push(MaterialNode::MultiplyColor {
                 a: tex,
@@ -1313,28 +1715,32 @@ fn build_material(
         }
         None => factor_c,
     };
-    let n_r = match mr_tex {
-        Some(ti) => graph.push(MaterialNode::ChannelSelect {
-            texture: ti,
-            channel: ColorChannel::G,
-            uv: Some(uv),
-        }),
-        None => graph.push(MaterialNode::ConstantFloat(roughness)),
+    // A factor scales its texture channel, or stands alone without a texture.
+    let mut scalar = |factor: f32, channel: ColorChannel| {
+        let factor = graph.push(MaterialNode::ConstantFloat(factor));
+        match mr_tex {
+            Some(ti) => {
+                let texel = graph.push(MaterialNode::ChannelSelect {
+                    texture: ti,
+                    channel,
+                    uv: Some(mr_uv),
+                });
+                graph.push(MaterialNode::MultiplyFloat {
+                    a: texel,
+                    b: factor,
+                })
+            }
+            None => factor,
+        }
     };
-    let n_m = match mr_tex {
-        Some(ti) => graph.push(MaterialNode::ChannelSelect {
-            texture: ti,
-            channel: ColorChannel::B,
-            uv: Some(uv),
-        }),
-        None => graph.push(MaterialNode::ConstantFloat(metallic)),
-    };
+    let n_r = scalar(roughness_factor, ColorChannel::G);
+    let n_m = scalar(metallic, ColorChannel::B);
     let em_factor = graph.push(MaterialNode::ConstantColor(emissive));
     let n_e = match em_tex {
         Some(ti) => {
             let tex = graph.push(MaterialNode::ImageTexture {
                 texture: ti,
-                uv: Some(uv),
+                uv: Some(em_uv),
             });
             graph.push(MaterialNode::MultiplyColor {
                 a: tex,
@@ -1343,11 +1749,16 @@ fn build_material(
         }
         None => em_factor,
     };
-    let n_normal = nrm_tex.map(|ti| {
+    let glass = if unlit {
+        glass_of(&RawMaterialExtensions::default())
+    } else {
+        glass_of(&rm.extensions)
+    };
+    let n_normal = nrm_tex.filter(|_| !unlit).map(|ti| {
         graph.push(MaterialNode::NormalMap {
             texture: ti,
             strength: nrm_scale,
-            uv: Some(uv),
+            uv: Some(nrm_uv),
         })
     });
     let out = graph.push(MaterialNode::PrincipledBsdf {
@@ -1359,16 +1770,29 @@ fn build_material(
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
-        transmission: 0.0,
-        ior: 1.5,
+        transmission: glass.transmission,
+        ior: glass.ior,
     });
     graph.set_output(out);
+    if let AlphaMode::Mask { cutoff } = alpha_mode {
+        graph.cutout = Some(AlphaCutout {
+            cutoff,
+            factor: bc[3],
+            texture: bc_tex,
+            transform: bc_place,
+        });
+    }
 
-    let f0 = 0.04 * (1.0 - metallic) + base_color.lum().clamp(0.04, 1.0) * metallic;
     let flat = Material {
         base: base_color,
         roughness,
-        f0,
+        f0: ((glass.ior - 1.0) / (glass.ior + 1.0)).powi(2),
+        metallic,
+        transmission: glass.transmission,
+        ior: glass.ior,
+        absorption: glass.absorption,
+        thin_walled: glass.thin_walled,
+        unlit,
         glow: 0.0,
         grain: 0.0,
         sheen: 0.0,
@@ -1484,6 +1908,7 @@ fn default_material() -> Material {
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
+        ..Material::default()
     }
 }
 
@@ -1529,13 +1954,77 @@ impl GltfAsset {
         globals
     }
 
-    /// Computes world-space `(min, max)` bounds in `+Z`-up space for nodes reachable from the
-    /// active scene.
-    pub fn world_bounds_z_up(&self, clip: Option<usize>, time_s: f32) -> (V3, V3) {
+    fn pose(&self, clip: Option<usize>, time_s: f32) -> Posed {
         let sample = clip
             .and_then(|i| self.animations.get(i))
             .map(|c| c.sample_at(time_s, true));
-        let globals = self.evaluate_world_matrices(sample.as_ref());
+        Posed {
+            globals: self.evaluate_world_matrices(sample.as_ref()),
+            skins: vec![OnceCell::new(); self.skin_joint_nodes.len()],
+            sample,
+        }
+    }
+
+    /// Morph weights of node `ni`'s primitive: the clip's when it animates them.
+    fn morph_weights<'a>(ni: usize, prim: &'a GltfPrimitive, posed: &'a Posed) -> &'a [f32] {
+        posed
+            .sample
+            .as_ref()
+            .and_then(|s| s.morph_weights.get(&TargetId::Node(ni)))
+            .map_or(&prim.default_morph_weights, Vec::as_slice)
+    }
+
+    /// The skin that moves node `ni`'s primitive.
+    fn skin_of(&self, ni: usize, prim: &GltfPrimitive) -> Option<usize> {
+        let si = self.nodes[ni].skin?;
+        let known = si < self.skin_joint_nodes.len() && si < self.skin_inverse_binds.len();
+        (known && !prim.skin_vertices.is_empty()).then_some(si)
+    }
+
+    /// Whether morph targets or a skin move the primitive's vertices among themselves, so that
+    /// the node's matrix alone does not place it.
+    fn is_deformed(&self, ni: usize, prim: &GltfPrimitive, posed: &Posed) -> bool {
+        let morphed =
+            !prim.morph_targets.is_empty() && !Self::morph_weights(ni, prim, posed).is_empty();
+        morphed || self.skin_of(ni, prim).is_some()
+    }
+
+    /// Positions and normals of a deformed primitive in glTF (`+Y`-up) world space: morphed,
+    /// then skinned, or moved by the node's matrix when it has no skin.
+    fn deform(&self, ni: usize, prim: &GltfPrimitive, posed: &Posed) -> (Vec<V3>, Vec<V3>) {
+        let mut pos = prim.mesh.pos.clone();
+        let mut nrm = prim.mesh.nrm.clone();
+        let weights = Self::morph_weights(ni, prim, posed);
+        if !prim.morph_targets.is_empty() && !weights.is_empty() {
+            (pos, nrm) = apply_morph_targets(&pos, &nrm, &prim.morph_targets, weights);
+        }
+        if let Some(si) = self.skin_of(ni, prim) {
+            // Full scene-graph skinning matrices (preserves non-joint intermediate ancestors).
+            // Once per skin: a mesh may have thousands of primitives.
+            let mats = posed.skins[si].get_or_init(|| {
+                self.skin_joint_nodes[si]
+                    .iter()
+                    .zip(&self.skin_inverse_binds[si])
+                    .map(|(&joint, inverse)| mat4_mul(&posed.globals[joint], inverse))
+                    .collect()
+            });
+            (pos, nrm) = apply_skinning(&pos, &nrm, &prim.skin_vertices, mats);
+        } else {
+            let world = posed.globals[ni];
+            for p in &mut pos {
+                *p = mat4_transform_point(&world, *p);
+            }
+            for n in &mut nrm {
+                *n = mat4_inverse_transpose_vector(&world, *n);
+            }
+        }
+        (pos, nrm)
+    }
+
+    /// Computes world-space `(min, max)` bounds in `+Z`-up space for nodes reachable from the
+    /// active scene, as posed by the clip: morph targets and skins included.
+    pub fn world_bounds_z_up(&self, clip: Option<usize>, time_s: f32) -> (V3, V3) {
+        let posed = self.pose(clip, time_s);
         let mut lo = v3(f32::MAX, f32::MAX, f32::MAX);
         let mut hi = v3(f32::MIN, f32::MIN, f32::MIN);
         for ni in self.reachable_nodes() {
@@ -1544,12 +2033,20 @@ impl GltfAsset {
             let Some(mesh) = self.meshes.get(mi) else {
                 continue;
             };
-            let world = globals[ni];
             for prim in &mesh.primitives {
-                for &p in &prim.mesh.pos {
-                    let wp = y_up_to_z_up(mat4_transform_point(&world, p));
-                    lo = lo.min(wp);
-                    hi = hi.max(wp);
+                let mut hold = |p: V3| {
+                    let p = y_up_to_z_up(p);
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                };
+                if self.is_deformed(ni, prim, &posed) {
+                    let (pos, _) = self.deform(ni, prim, &posed);
+                    pos.into_iter().for_each(&mut hold);
+                } else {
+                    let world = posed.globals[ni];
+                    for &p in &prim.mesh.pos {
+                        hold(mat4_transform_point(&world, p));
+                    }
                 }
             }
         }
@@ -1562,9 +2059,13 @@ impl GltfAsset {
 
     /// Computes a framing [`Camera`] pointing at the asset's bounding box in `+Z`-up space.
     pub fn default_camera(&self) -> Camera {
-        let (lo, hi) = self.world_bounds_z_up(None, 0.0);
-        let center = (lo + hi) * 0.5;
-        let radius = ((hi - lo).len() * 0.5).max(0.25);
+        self.framing_camera(None)
+    }
+
+    /// [`Self::default_camera`] for the first frame of a clip, which may place the model away
+    /// from its rest pose.
+    pub fn framing_camera(&self, clip: Option<usize>) -> Camera {
+        let (center, radius) = framing(self.world_bounds_z_up(clip, 0.0));
         let dist = radius * 3.0;
         Camera {
             eye: center + v3(dist * 0.65, -dist * 0.9, dist * 0.45),
@@ -1584,10 +2085,7 @@ impl GltfAsset {
     /// - Decoded [`TextureImage`]s and validated [`MaterialGraph`]s are attached directly to
     ///   `Scene` so the CPU path tracer evaluates UVs, textures, normal maps and emission.
     pub fn build_scene(&self, clip: Option<usize>, time_s: f32) -> Result<Scene, GltfError> {
-        let sample = clip
-            .and_then(|i| self.animations.get(i))
-            .map(|c| c.sample_at(time_s, true));
-        let globals = self.evaluate_world_matrices(sample.as_ref());
+        let posed = self.pose(clip, time_s);
 
         let mut builder = SceneBuilder::new();
         for tex in &self.textures {
@@ -1606,39 +2104,25 @@ impl GltfAsset {
         let mut eval_verts = 0usize;
         let mut eval_tris = 0usize;
         let mut eval_bytes = 0usize;
-        let mut min_z = f32::MAX;
 
+        let mut lit = 0usize;
         for ni in self.reachable_nodes() {
             let node = &self.nodes[ni];
+            let light = node.light.and_then(|l| self.lights.get(l));
+            if let Some(light) = light.and_then(|l| placed_light(l, &posed.globals[ni])) {
+                lit += 1;
+                if lit > MAX_LIGHTS {
+                    return Err(GltfError::LimitExceeded("light count exceeds limit"));
+                }
+                builder.light(light);
+            }
             let Some(mi) = node.mesh else { continue };
             let mesh = self.meshes.get(mi).ok_or_else(|| {
                 GltfError::InvalidReference(format!("node {ni} references missing mesh {mi}"))
             })?;
-            let world = globals[ni];
-
-            // Full scene-graph skinning matrices (preserves non-joint intermediate ancestors).
-            let skin_mats: Option<Vec<[f32; 16]>> = node.skin.and_then(|si| {
-                let jnodes = self.skin_joint_nodes.get(si)?;
-                let ibs = self.skin_inverse_binds.get(si)?;
-                Some(
-                    jnodes
-                        .iter()
-                        .zip(ibs)
-                        .map(|(&jni, ib)| mat4_mul(&globals[jni], ib))
-                        .collect(),
-                )
-            });
+            let world = posed.globals[ni];
 
             for (pi, prim) in mesh.primitives.iter().enumerate() {
-                let morph_weights = sample
-                    .as_ref()
-                    .and_then(|s| s.morph_weights.get(&TargetId::Node(ni)))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&prim.default_morph_weights);
-                let has_morph = !prim.morph_targets.is_empty() && !morph_weights.is_empty();
-                let is_skinned =
-                    node.skin.is_some() && !prim.skin_vertices.is_empty() && skin_mats.is_some();
-
                 let mat = prim
                     .material_index
                     .and_then(|idx| self.materials.get(idx))
@@ -1653,7 +2137,7 @@ impl GltfAsset {
                     Vec::new()
                 };
 
-                if !has_morph && !is_skinned {
+                if !self.is_deformed(ni, prim, &posed) {
                     // Shared mesh instancing for rigid primitives.
                     let mesh_id = *shared_meshes.entry((mi, pi)).or_insert_with(|| {
                         let mut data = prim.mesh.clone();
@@ -1663,12 +2147,6 @@ impl GltfAsset {
                         builder.mesh(data)
                     });
                     let to_world = mat4_to_z_up_affine(&world);
-                    for &p in &prim.mesh.pos {
-                        let wz = to_world.point(p).z;
-                        if wz < min_z {
-                            min_z = wz;
-                        }
-                    }
                     builder.instance_with_graphs(
                         format!("{}_prim_{pi}", node.name),
                         mesh_id,
@@ -1701,28 +2179,9 @@ impl GltfAsset {
                             "evaluated deformed scene exceeds budget",
                         ));
                     }
-                    let mut pos = prim.mesh.pos.clone();
-                    let mut nrm = prim.mesh.nrm.clone();
-                    if has_morph {
-                        (pos, nrm) =
-                            apply_morph_targets(&pos, &nrm, &prim.morph_targets, morph_weights);
-                    }
-                    if is_skinned {
-                        let mats = skin_mats.as_deref().unwrap_or(&[]);
-                        (pos, nrm) = apply_skinning(&pos, &nrm, &prim.skin_vertices, mats);
-                    } else {
-                        for p in &mut pos {
-                            *p = mat4_transform_point(&world, *p);
-                        }
-                        for n in &mut nrm {
-                            *n = mat4_inverse_transpose_vector(&world, *n);
-                        }
-                    }
+                    let (mut pos, mut nrm) = self.deform(ni, prim, &posed);
                     for p in &mut pos {
                         *p = y_up_to_z_up(*p);
-                        if p.z < min_z {
-                            min_z = p.z;
-                        }
                     }
                     for n in &mut nrm {
                         *n = y_up_to_z_up(*n).norm();
@@ -1750,9 +2209,12 @@ impl GltfAsset {
             }
         }
 
-        let ground_z = if min_z.is_finite() { min_z } else { 0.0 };
+        // The floor is where the clip starts, so that an animation moves over it instead of
+        // dragging it along, and the ramp across it is sized like the default view.
+        let first_frame = self.world_bounds_z_up(clip, 0.0);
+        let ramp = 0.15 / framing(first_frame).1;
         let ground = Ground {
-            z: ground_z,
+            z: first_frame.0.z,
             material: Material {
                 base: v3(0.24, 0.25, 0.28),
                 roughness: 0.72,
@@ -1762,9 +2224,10 @@ impl GltfAsset {
                 sheen: 0.0,
                 sss: 0.0,
                 sss_radius: 0.0,
+                ..Material::default()
             },
             other: v3(0.16, 0.17, 0.20),
-            gradient: v3(0.15, 0.15, 0.0),
+            gradient: v3(ramp, ramp, 0.0),
         };
         let env = Environment::new(
             v3(0.22, 0.27, 0.36),
@@ -1777,6 +2240,21 @@ impl GltfAsset {
         );
         Ok(builder.finish(ground, env))
     }
+}
+
+/// The asset posed at one time of a clip.
+struct Posed {
+    sample: Option<ClipSample>,
+    /// World matrix of every node.
+    globals: Vec<[f32; 16]>,
+    /// Joint matrices of every skin, computed when a primitive first needs them.
+    skins: Vec<OnceCell<Vec<[f32; 16]>>>,
+}
+
+/// Centre and radius of bounds, which the view and the ground are sized by. A model smaller
+/// than a centimetre is framed as one.
+fn framing((lo, hi): (V3, V3)) -> (V3, f32) {
+    ((lo + hi) * 0.5, ((hi - lo).len() * 0.5).max(0.01))
 }
 
 struct AccessorReader<'a> {

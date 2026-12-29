@@ -51,7 +51,11 @@ fn mesh_compute_tangents_produces_orthonormal_basis() {
             "tangent not orthogonal to normal: {t:?}"
         );
         assert!(approx(tv.x, 1.0, 1e-4), "expected +X tangent, got {t:?}");
-        assert!(approx(t[3], 1.0, 1e-4), "expected +1 handedness, got {t:?}");
+        // v grows along +y here, so up in the image (decreasing v) is -y: cross(n, t) * w.
+        assert!(
+            approx(t[3], -1.0, 1e-4),
+            "expected -1 handedness, got {t:?}"
+        );
     }
 }
 
@@ -692,6 +696,8 @@ fn gltf_active_scene_filtering_duplicate_names_non_joint_ancestor_and_instancing
         hit.is_some(),
         "skinned mesh must inherit intermediate non-joint ancestor offset y=+10 (z=+10)"
     );
+    let (_, hi) = asset.world_bounds_z_up(Some(0), 1.0);
+    assert!(hi.z > 10.9, "the bounds must hold the skinned mesh: {hi:?}");
 }
 
 #[test]

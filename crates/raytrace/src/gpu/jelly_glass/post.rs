@@ -338,6 +338,7 @@ pub fn finish_with_tonemap(
                 crate::post::ToneMap::Neutral => tone(shaded),
                 crate::post::ToneMap::Agx => crate::post::agx_map(shaded, false),
                 crate::post::ToneMap::AgxPunchy => crate::post::agx_map(shaded, true),
+                crate::post::ToneMap::Standard => shaded,
             };
             let n = hash(hash(x as u32) ^ y as u32);
             // Triangular dither of one 8-bit step.

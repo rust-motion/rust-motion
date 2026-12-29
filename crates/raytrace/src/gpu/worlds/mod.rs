@@ -54,10 +54,7 @@ impl WorldSession {
     }
 
     fn new(label: &str, wgsl: &str) -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
+        let instance = crate::gpu::instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
@@ -287,6 +284,7 @@ impl WorldSession {
             width: width as usize,
             height: height as usize,
             max_spp: spp,
+            mean_spp: f64::from(spp),
             seed,
             adapter: self.adapter.clone(),
             denoised: denoise,
@@ -364,6 +362,7 @@ impl WorldSession {
             width: width as usize,
             height: height as usize,
             max_spp: 1,
+            mean_spp: 1.0,
             seed,
             adapter: self.adapter.clone(),
             denoised: false,
@@ -573,6 +572,7 @@ fn finish_world_cinema(
                 ToneMap::Agx => agx_map(shaded, false),
                 ToneMap::AgxPunchy => agx_map(shaded, true),
                 ToneMap::Neutral => neutral_map(shaded),
+                ToneMap::Standard => shaded,
             };
             let n = (52.982_918 * (0.067_110_56 * fx + 0.005_837_15 * fy).fract()).fract() - 0.5;
             for ch in mapped {

@@ -1,8 +1,9 @@
 name: Extended checks
 
 # Slower checks that do not need to run on every pull request (verification levels L2 and L4 in
-# AGENTS.md): test coverage and fuzzing of the file and bitstream parsers. They run weekly, on
-# demand, and on pull requests that change this workflow or a fuzz target.
+# AGENTS.md): test coverage, fuzzing of the file and bitstream parsers, and the glTF importer
+# against downloaded Khronos sample models. They run weekly, on demand, and on pull requests
+# that change this workflow, a fuzz target or the sample tests.
 
 on:
   schedule:
@@ -18,6 +19,8 @@ on:
     paths:
       - ".github/workflows/extended.yml"
       - "crates/*/fuzz/**"
+      - "crates/raytrace/tests/khronos_samples.rs"
+      - "scripts/samples/**"
 
 permissions:
   contents: read
@@ -86,6 +89,24 @@ jobs:
           path: |
             lcov.info
             coverage-summary.json
+
+  khronos_samples:
+    name: Khronos sample models
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      # Pinned to a commit and checked against a SHA-256 of every file.
+      - name: Fetch the sample models
+        run: python3 scripts/samples/fetch_khronos.py
+
+      - name: Load and render them
+        run: cargo test --locked -p rust-motion-raytrace --test khronos_samples -- --ignored
 
   fuzz_targets:
     name: List fuzz targets

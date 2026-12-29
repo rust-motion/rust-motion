@@ -7,6 +7,8 @@
 //  - Ground plane with diagonal gradient blend + procedural paper grain noise
 //  - GGX VNDF (`visible_normal`) + Lambert + Charlie sheen + rim glow
 //  - Softbox next-event estimation + Veach power-heuristic MIS + highlight cards
+//  - Metals, rough glass, alpha cutouts (intersection function), local lights and environment map
+//    (lights and environment tables live in `scene_data`)
 //  - Thin-lens camera + tent filter + progressive batch accumulation
 //  - Bounce-0 guiding passes (albedo, normal, depth, luma_sq) for `denoise.rs`
 
@@ -20,7 +22,7 @@ constant float PI  = 3.14159265f;
 constant float TAU = 6.28318531f;
 
 struct RtInstance {
-    float4 c0;       // to_object.c0.xyz, 0
+    float4 c0;       // to_object.c0.xyz, has_uv
     float4 c1;       // to_object.c1.xyz, 0
     float4 c2;       // to_object.c2.xyz, 0
     uint4  offsets;  // idx_offset, vtx_offset, tri_mat_offset, mat_offset
@@ -30,8 +32,45 @@ struct RtMaterial {
     float4 base_rough;     // base.rgb, roughness
     float4 props;          // f0, glow, grain, sheen
     float4 emission_metal; // emission.rgb, metallic
-    int4   tex_ids;        // base_color, metallic_roughness, normal, emissive
-    float4 tex_params;     // normal_scale, 0, 0, 0
+    int4   tex_ids;        // base_color, metallic_roughness, normal, emissive (-1 = none)
+    float4 tex_params;     // normal_scale, alpha_factor, 0, 0
+    float4 extra;          // metallic, transmission, ior, flags (1 thin walled, 2 unlit)
+    float4 absorb_cutoff;  // absorption.rgb, alpha cutoff (0 = none)
+    // Where each texture slot lies (base colour, metallic-roughness, normal, emissive):
+    float4 uv_mat[4];      // m00, m01, m10, m11
+    float4 uv_off[2];      // the offsets of slots 0 and 1, then 2 and 3
+    float4 normal_turn;    // m00, m01, m10, m11 applied to a normal map's x and y
+};
+
+struct RtSoftbox {
+    float4 dir_hu;
+    float4 u_hv;
+    float4 v_weight;
+    float4 rad_flags;
+};
+
+struct RtParams {
+    uint4  size;         // width, height, first_sample, sample_count
+    uint4  cfg;          // depth, seed, box_count, has_instances
+    float4 flags;        // multi_ggx, shadow_terminator, ground_z, 0
+    uint4  scene;        // light_offset, light_count, has_transmission, has_cutouts
+    uint4  env_tables;   // texel_offset, rows_offset, columns_offset, has_light
+    uint4  env_size;     // width, height, has_map, bounced_rays_find_lights
+    float4 env_map;      // intensity, rotation, 0, 0
+    float4 cam_eye;      // eye.xyz, tan_half_fov
+    float4 cam_fwd;      // fwd.xyz, aperture
+    float4 cam_right;    // right.xyz, focus
+    float4 cam_up;       // up.xyz, aspect
+    float4 sky_zenith;
+    float4 sky_horizon;
+    float4 backdrop;     // rgb, present (0/1)
+    float4 ground_other;
+    float4 ground_grad;
+    float4 ground_base;  // base.rgb, roughness
+    float4 ground_props; // f0, glow, grain, sheen
+    float4 ground_extra;         // as `RtMaterial.extra`
+    float4 ground_absorb_cutoff; // as `RtMaterial.absorb_cutoff`
+    RtSoftbox boxes[16];
 };
 
 static inline float wrap_coord(float t, uint mode) {
@@ -41,6 +80,11 @@ static inline float wrap_coord(float t, uint mode) {
         return (p > 1.0f) ? (2.0f - p) : p;
     }
     return t - floor(t);
+}
+
+// The coordinates of a texture slot: its matrix and offset applied to the surface's.
+static inline float2 place(float4 matrix, float2 offset, float2 uv) {
+    return float2(dot(matrix.xy, uv), dot(matrix.zw, uv)) + offset;
 }
 
 static inline float4 sample_tex(
@@ -70,39 +114,40 @@ static inline float4 sample_tex(
     return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
 }
 
-struct RtSoftbox {
-    float4 dir_hu;
-    float4 u_hv;
-    float4 v_weight;
-    float4 rad_flags;
-};
-
-struct RtParams {
-    uint4  size;         // width, height, first_sample, sample_count
-    uint4  cfg;          // depth, seed, box_count, has_instances
-    float4 flags;        // multi_ggx, shadow_terminator, ground_z, 0
-    float4 cam_eye;      // eye.xyz, tan_half_fov
-    float4 cam_fwd;      // fwd.xyz, aperture
-    float4 cam_right;    // right.xyz, focus
-    float4 cam_up;       // up.xyz, aspect
-    float4 sky_zenith;
-    float4 sky_horizon;
-    float4 ground_other;
-    float4 ground_grad;
-    float4 ground_base;
-    float4 ground_props;
-    RtSoftbox boxes[16];
-};
+// Runs on the non-opaque instances only, which are those with an alpha cutout.
+[[intersection(triangle, triangle_data, instancing)]]
+bool cutout_intersection(
+    float2 bary [[barycentric_coord]],
+    uint primitive_id [[primitive_id]],
+    uint instance_id [[instance_id]],
+    device const uint* indices [[buffer(0)]],
+    device const float2* uvs [[buffer(1)]],
+    device const uint* tri_mats [[buffer(2)]],
+    device const RtInstance* instances [[buffer(3)]],
+    device const RtMaterial* materials [[buffer(4)]],
+    device const float4* tex_atlas [[buffer(5)]],
+    device const uint4* tex_table [[buffer(6)]]
+) {
+    RtInstance inst = instances[instance_id];
+    RtMaterial m = materials[inst.offsets.w + tri_mats[inst.offsets.z + primitive_id]];
+    float cutoff = m.absorb_cutoff.w;
+    if (cutoff <= 0.0f) return true;
+    float alpha = m.tex_params.y;
+    if (m.tex_ids.x >= 0 && inst.c0.w > 0.5f) {
+        uint base = inst.offsets.x + primitive_id * 3u;
+        float2 uv = uvs[inst.offsets.y + indices[base + 0u]] * (1.0f - bary.x - bary.y)
+            + uvs[inst.offsets.y + indices[base + 1u]] * bary.x
+            + uvs[inst.offsets.y + indices[base + 2u]] * bary.y;
+        float2 at = place(m.uv_mat[0], m.uv_off[0].xy, uv);
+        alpha *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, at).w;
+    }
+    return alpha >= cutoff;
+}
 
 static inline uint pcg_hash(uint v) {
     uint s = v * 747796405u + 2891336453u;
     uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
     return (w >> 22u) ^ w;
-}
-
-static inline float rng_next(thread uint& state) {
-    state = pcg_hash(state);
-    return float(state >> 8u) * (1.0f / 16777216.0f);
 }
 
 static inline uint hash2(uint a, uint b) {
@@ -194,6 +239,16 @@ static inline float fresnel_s(float f0, float c) {
     return f0 + (1.0f - f0) * m2 * m2 * m;
 }
 
+static inline float fresnel_dielectric(float cos_i, float eta) {
+    float c = clamp(cos_i, 0.0f, 1.0f);
+    float sin2_t = eta * eta * (1.0f - c * c);
+    if (sin2_t >= 1.0f) return 1.0f;
+    float ct = sqrt(1.0f - sin2_t);
+    float rs = (eta * c - ct) / (eta * c + ct);
+    float rp = (c - eta * ct) / (c + eta * ct);
+    return 0.5f * (rs * rs + rp * rp);
+}
+
 static inline float d_ggx(float nh, float a2) {
     float d = nh * nh * (a2 - 1.0f) + 1.0f;
     return a2 / (PI * d * d);
@@ -216,6 +271,10 @@ static inline float power_heuristic(float a, float b) {
     return (a * a) / max(a * a + b * b, 1.0e-18f);
 }
 
+static inline float max3v(float3 v) {
+    return max(max(v.x, v.y), v.z);
+}
+
 static inline float3 clamp_lum(float3 c, float mx) {
     float l = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
     return (l > mx) ? (c * (mx / l)) : c;
@@ -233,38 +292,46 @@ struct Hit {
     float  glow;
     float  sheen;
     bool   hit;
+    float  metallic;
+    float  transmission;
+    float  ior;
+    float3 absorption;
+    bool   thin_walled;
+    bool   unlit;
+    bool   front_face;
 };
 
-static inline void eval_bsdf(
-    thread const Hit& h,
-    float spec_p,
-    float3 v,
-    float3 l,
-    float multi_ggx,
-    thread float3& out_diff,
-    thread float3& out_spec,
-    thread float& out_pdf
-) {
-    if (l.z <= 0.0f || v.z <= 0.0f) {
-        out_diff = float3(0.0f);
-        out_spec = float3(0.0f);
-        out_pdf = 0.0f;
-        return;
-    }
+struct BsdfEval {
+    float3 diff;
+    float3 spec;
+    float  pdf;
+};
+
+static inline BsdfEval eval_bsdf(thread const Hit& h, float spec_p, float3 v, float3 l, float multi_ggx) {
+    BsdfEval out;
+    out.diff = float3(0.0f);
+    out.spec = float3(0.0f);
+    out.pdf = 0.0f;
+    if (l.z <= 0.0f || v.z <= 0.0f) return out;
     float a = max(h.roughness * h.roughness, 0.002f);
     float a2 = a * a;
     float3 hv = safe_norm(v + l);
     float d = d_ggx(hv.z, a2);
-    float f = fresnel_s(h.f0, max(dot(v, hv), 0.0f));
+    float metal = clamp(h.metallic, 0.0f, 1.0f);
+    // A metal reflects its own colour.
+    float3 f0 = mix(float3(h.f0), h.base, metal);
+    float fm = clamp(1.0f - max(dot(v, hv), 0.0f), 0.0f, 1.0f);
+    float fm2 = fm * fm;
+    float3 f = f0 + (float3(1.0f) - f0) * (fm2 * fm2 * fm);
     float gv = g1(v.z, a2);
     float gl = g1(l.z, a2);
-    float spec_s = d * f * gv * gl / (4.0f * v.z);
+    float3 spec = f * (d * gv * gl / (4.0f * v.z));
     if (multi_ggx > 0.5f) {
         float rough_loss = a * (0.42f - 0.18f * v.z);
-        spec_s *= 1.0f + h.f0 * max(rough_loss, 0.0f);
+        spec *= float3(1.0f) + f0 * max(rough_loss, 0.0f);
     }
     float keep = (1.0f - fresnel_s(h.f0, v.z)) * (1.0f - fresnel_s(h.f0, l.z));
-    float3 diff = h.base * (keep * l.z / PI);
+    float3 diff = h.base * (keep * l.z / PI) * (1.0f - metal);
     if (h.sheen > 0.0f) {
         float alpha_s = clamp(a, 0.08f, 1.0f);
         float inv_a = 1.0f / alpha_s;
@@ -275,9 +342,15 @@ static inline void eval_bsdf(
         float k_s = 1.0f - clamp(h.sheen, 0.0f, 1.0f) * pow(1.0f - v.z, 3.0f) * 0.45f;
         diff = diff * k_s + tint * (clamp(h.sheen, 0.0f, 1.0f) * ndf_s * vis_s * l.z);
     }
-    out_diff = diff;
-    out_spec = float3(spec_s);
-    out_pdf = spec_p * d * gv / (4.0f * v.z) + (1.0f - spec_p) * l.z / PI;
+    out.diff = diff;
+    out.spec = spec;
+    out.pdf = spec_p * d * gv / (4.0f * v.z) + (1.0f - spec_p) * l.z / PI;
+    return out;
+}
+
+static inline float specular_probability(thread const Hit& h, float3 v) {
+    float dielectric = clamp(fresnel_s(h.f0, v.z) * 3.0f + 0.12f, 0.15f, 0.8f);
+    return mix(dielectric, 0.95f, clamp(h.metallic, 0.0f, 1.0f));
 }
 
 static inline float3 sample_dir(float roughness, float spec_p, float3 v, float pick, float x, float y) {
@@ -295,6 +368,903 @@ static inline float tent(float u) {
     return (u < 0.5f) ? (sqrt(max(2.0f * u, 0.0f)) - 1.0f) : (1.0f - sqrt(max(2.0f - 2.0f * u, 0.0f)));
 }
 
+struct EnvSample {
+    float3 lit;
+    float3 card;
+};
+
+struct DirPdf {
+    float3 d;
+    float  pdf;
+};
+
+struct LightSample {
+    float3 dir;
+    float  distance;
+    float3 value;
+    float  pdf; // 0 for lights that bounced rays cannot find
+    bool   ok;
+};
+
+struct LightHit {
+    float3 radiance;
+    float  t;
+    float  pdf;
+};
+
+struct GlassBounce {
+    float3 l;
+    float3 weight;
+    bool   reflected;
+    bool   ok;
+};
+
+struct ShadowRay {
+    float3 pass_through;
+    bool   blocked;
+    bool   glass;
+};
+
+// The surface a light direction is tested against.
+struct Facing {
+    float3 l; // local frame
+    float  term_w;
+    float3 origin;
+    bool   ok;
+};
+
+struct PathOut {
+    float3 rad;
+    float3 alb;
+    float3 nrm;
+    float  depth;
+};
+
+static inline LightSample no_light() {
+    LightSample s;
+    s.dir = float3(0.0f);
+    s.distance = 0.0f;
+    s.value = float3(0.0f);
+    s.pdf = 0.0f;
+    s.ok = false;
+    return s;
+}
+
+static inline LightSample light_sample(float3 dir, float distance, float3 value, float pdf) {
+    LightSample s;
+    s.dir = dir;
+    s.distance = distance;
+    s.value = value;
+    s.pdf = pdf;
+    s.ok = true;
+    return s;
+}
+
+static inline float falloff_at(float model, float range, float decay, float dist) {
+    if (model < 0.5f) {
+        float window = 1.0f;
+        if (range > 0.0f) {
+            float q = (dist / range) * (dist / range);
+            window = clamp(1.0f - q * q, 0.0f, 1.0f);
+        }
+        return window / max(dist * dist, 1.0e-6f);
+    }
+    if (range <= 0.0f || dist >= range) return 0.0f;
+    return pow(1.0f - dist / range, decay);
+}
+
+struct Tracer {
+    constant RtParams& p;
+    instance_acceleration_structure tlas;
+    device const float4* positions;
+    device const float4* normals;
+    device const uint* indices;
+    device const uint* tri_mats;
+    device const RtInstance* instances;
+    device const RtMaterial* materials;
+    device const float2* uvs;
+    device const float4* tangents;
+    device const float4* tex_atlas;
+    device const uint4* tex_table;
+    device const float4* scene_data;
+    intersection_function_table<triangle_data, instancing> cutouts;
+    uint rng;
+
+    float rand() {
+        rng = pcg_hash(rng);
+        return float(rng >> 8u) * (1.0f / 16777216.0f);
+    }
+
+    // ---- Geometry ----------------------------------------------------------------------------
+
+    Hit intersect_scene(float3 ro, float3 rd) {
+        float ground_t = 1.0e30f;
+        if (rd.z < 0.0f && ro.z > p.flags.z) {
+            ground_t = (p.flags.z - ro.z) / rd.z;
+        }
+
+        Hit hit;
+        hit.hit = false;
+        hit.t = ground_t;
+        hit.p = float3(0.0f);
+        hit.ng = float3(0.0f);
+        hit.ns = float3(0.0f);
+        hit.base = float3(0.0f);
+        hit.emission = float3(0.0f);
+        hit.roughness = 0.5f;
+        hit.f0 = 0.04f;
+        hit.glow = 0.0f;
+        hit.sheen = 0.0f;
+        hit.metallic = 0.0f;
+        hit.transmission = 0.0f;
+        hit.ior = 1.5f;
+        hit.absorption = float3(0.0f);
+        hit.thin_walled = false;
+        hit.unlit = false;
+        hit.front_face = true;
+
+        if (p.cfg.w > 0u) {
+            intersector<triangle_data, instancing> inter;
+            inter.assume_geometry_type(geometry_type::triangle);
+            if (p.scene.w == 0u) inter.force_opacity(forced_opacity::opaque);
+            ray r(ro, rd, 0.0f, ground_t);
+            auto res = inter.intersect(r, tlas, cutouts);
+            if (res.type == intersection_type::triangle && res.distance > 0.0f && res.distance < ground_t) {
+                mesh_hit(hit, ro, rd, res.distance, res.instance_id, res.primitive_id, res.triangle_barycentric_coord);
+                return hit;
+            }
+        }
+
+        if (ground_t < 1.0e29f) {
+            float3 hp = ro + rd * ground_t;
+            float k = clamp(dot(hp, p.ground_grad.xyz) + 0.5f, 0.0f, 1.0f);
+            float ks = k * k * (3.0f - 2.0f * k);
+            hit.p = hp;
+            hit.ng = float3(0.0f, 0.0f, 1.0f);
+            hit.ns = float3(0.0f, 0.0f, 1.0f);
+            hit.base = apply_grain(mix(p.ground_base.xyz, p.ground_other.xyz, ks), p.ground_props.z, hp);
+            hit.roughness = p.ground_base.w;
+            hit.f0 = p.ground_props.x;
+            hit.glow = p.ground_props.y;
+            hit.sheen = p.ground_props.w;
+            hit.metallic = p.ground_extra.x;
+            // Metal lets no light through.
+            hit.transmission = p.ground_extra.y * (1.0f - clamp(p.ground_extra.x, 0.0f, 1.0f));
+            hit.ior = p.ground_extra.z;
+            hit.absorption = p.ground_absorb_cutoff.xyz;
+            uint bits = uint(p.ground_extra.w + 0.5f);
+            hit.thin_walled = (bits & 1u) != 0u;
+            hit.unlit = (bits & 2u) != 0u;
+            hit.front_face = rd.z <= 0.0f;
+            hit.hit = true;
+        }
+        return hit;
+    }
+
+    void mesh_hit(thread Hit& hit, float3 ro, float3 rd, float t, uint inst_id, uint prim, float2 bc) {
+        RtInstance inst = instances[inst_id];
+        uint tri_base = inst.offsets.x + prim * 3u;
+        uint i0 = inst.offsets.y + indices[tri_base + 0u];
+        uint i1 = inst.offsets.y + indices[tri_base + 1u];
+        uint i2 = inst.offsets.y + indices[tri_base + 2u];
+        float3 p0 = positions[i0].xyz;
+        float3 p1 = positions[i1].xyz;
+        float3 p2 = positions[i2].xyz;
+        float u = bc.x;
+        float v = bc.y;
+        float w0 = 1.0f - u - v;
+        float3 ln = normals[i0].xyz * w0 + normals[i1].xyz * u + normals[i2].xyz * v;
+        float3 lg = cross(p1 - p0, p2 - p0);
+        // Normal transform via inverse-transpose (`to_object.transpose_vector`).
+        float3 ng = safe_norm(float3(dot(inst.c0.xyz, lg), dot(inst.c1.xyz, lg), dot(inst.c2.xyz, lg)));
+        float3 ns = safe_norm(float3(dot(inst.c0.xyz, ln), dot(inst.c1.xyz, ln), dot(inst.c2.xyz, ln)));
+        // A mirrored instance turns its triangles inside out.
+        bool facing_ray = dot(ng, rd) <= 0.0f;
+        bool mirrored = dot(inst.c0.xyz, cross(inst.c1.xyz, inst.c2.xyz)) < 0.0f;
+        hit.front_face = facing_ray != mirrored;
+        if (!facing_ray) ng = -ng;
+        if (dot(ns, ng) < 0.0f) ns = -ns;
+
+        RtMaterial m = materials[inst.offsets.w + tri_mats[inst.offsets.z + prim]];
+        float3 hp = ro + rd * t;
+        float2 uv = uvs[i0] * w0 + uvs[i1] * u + uvs[i2] * v;
+        float3 base = apply_grain(m.base_rough.xyz, m.props.z, hp);
+        float rough = m.base_rough.w;
+        float metal = m.emission_metal.w;
+        float3 emission = m.emission_metal.xyz;
+        if (m.tex_ids.x >= 0) {
+            float2 at = place(m.uv_mat[0], m.uv_off[0].xy, uv);
+            base *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, at).xyz;
+        }
+        if (m.tex_ids.y >= 0) {
+            float2 at = place(m.uv_mat[1], m.uv_off[0].zw, uv);
+            float4 mr = sample_tex(tex_atlas, tex_table, m.tex_ids.y, at);
+            rough = clamp(rough * mr.y, 0.02f, 1.0f);
+            metal = clamp(metal * mr.z, 0.0f, 1.0f);
+        }
+        if (m.tex_ids.w >= 0) {
+            float2 at = place(m.uv_mat[3], m.uv_off[1].zw, uv);
+            emission *= sample_tex(tex_atlas, tex_table, m.tex_ids.w, at).xyz;
+        }
+        if (m.tex_ids.z >= 0) {
+            float4 t0 = tangents[i0];
+            float4 t1 = tangents[i1];
+            float4 t2 = tangents[i2];
+            float3 lt = t0.xyz * w0 + t1.xyz * u + t2.xyz * v;
+            float3 tw = inst_world_tan(inst, lt);
+            float det = dot(inst.c0.xyz, cross(inst.c1.xyz, inst.c2.xyz));
+            float sign_w = (det < 0.0f) ? -t0.w : t0.w;
+            float3 t_ortho = safe_norm(tw - ns * dot(ns, tw));
+            float3 b_vec = cross(ns, t_ortho) * sign_w;
+            float2 at = place(m.uv_mat[2], m.uv_off[1].xy, uv);
+            float3 nm = sample_tex(tex_atlas, tex_table, m.tex_ids.z, at).xyz;
+            float strength = m.tex_params.x;
+            float2 xy = (nm.xy * 2.0f - 1.0f) * strength;
+            float3 ts = float3(dot(m.normal_turn.xy, xy), dot(m.normal_turn.zw, xy), max(nm.z * 2.0f - 1.0f, 0.05f));
+            float3 pert = safe_norm(t_ortho * ts.x + b_vec * ts.y + ns * ts.z);
+            if (dot(pert, ng) < 0.0f) pert = -pert;
+            ns = pert;
+        }
+        hit.t = t;
+        hit.p = hp;
+        hit.ng = ng;
+        hit.ns = ns;
+        hit.base = base;
+        hit.emission = emission;
+        hit.roughness = rough;
+        hit.f0 = m.props.x;
+        hit.glow = m.props.y;
+        hit.sheen = m.props.w;
+        hit.metallic = metal;
+        // Metal lets no light through.
+        hit.transmission = m.extra.y * (1.0f - clamp(metal, 0.0f, 1.0f));
+        hit.ior = m.extra.z;
+        hit.absorption = m.absorb_cutoff.xyz;
+        uint bits = uint(m.extra.w + 0.5f);
+        hit.thin_walled = (bits & 1u) != 0u;
+        hit.unlit = (bits & 2u) != 0u;
+        hit.hit = true;
+    }
+
+    bool occluded_scene(float3 ro, float3 rd, float max_t) {
+        if (rd.z < 0.0f && ro.z > p.flags.z && (p.flags.z - ro.z) / rd.z < max_t) return true;
+        if (p.cfg.w == 0u) return false;
+        intersector<triangle_data, instancing> inter;
+        inter.assume_geometry_type(geometry_type::triangle);
+        if (p.scene.w == 0u) inter.force_opacity(forced_opacity::opaque);
+        inter.accept_any_intersection(true);
+        ray r(ro, rd, 0.0f, max_t);
+        auto res = inter.intersect(r, tlas, cutouts);
+        return res.type != intersection_type::none;
+    }
+
+    // What a shadow ray finds before max_t. Glass lets light straight through, tinted.
+    ShadowRay shadow(float3 ro, float3 rd, float max_t) {
+        ShadowRay out;
+        out.pass_through = float3(1.0f);
+        out.blocked = false;
+        out.glass = false;
+        if (p.scene.z == 0u) {
+            out.blocked = occluded_scene(ro, rd, max_t);
+            return out;
+        }
+        float3 origin = ro;
+        float left = max_t;
+        for (uint i = 0u; i < 16u; i++) {
+            Hit h = intersect_scene(origin, rd);
+            if (!h.hit || h.t >= left) return out;
+            if (h.transmission <= 0.0f) break;
+            float reflectance = fresnel_dielectric(fabs(dot(rd, h.ns)), 1.0f / max(h.ior, 1.0f));
+            if (h.thin_walled) {
+                reflectance = 2.0f * reflectance / (1.0f + reflectance);
+                out.pass_through *= h.base;
+            } else if (h.front_face) {
+                out.pass_through *= h.base;
+            } else {
+                out.pass_through *= exp(-h.absorption * h.t);
+            }
+            out.pass_through *= min(h.transmission, 1.0f) * (1.0f - reflectance);
+            out.glass = true;
+            if (max3v(out.pass_through) <= 1.0e-4f) break;
+            origin = h.p - h.ng * (1.0e-4f + h.t * 2.0e-6f);
+            left -= h.t;
+        }
+        out.pass_through = float3(0.0f);
+        out.blocked = true;
+        out.glass = false;
+        return out;
+    }
+
+    // ---- Softboxes and sky -------------------------------------------------------------------
+
+    EnvSample env_box_radiance(float3 w) {
+        EnvSample out;
+        out.lit = float3(0.0f);
+        out.card = float3(0.0f);
+        uint n = min(p.cfg.z, 16u);
+        for (uint i = 0u; i < n; i++) {
+            float3 r = box_radiance_at(p.boxes[i], w);
+            if (p.boxes[i].rad_flags.w > 0.5f) out.card += r;
+            else out.lit += r;
+        }
+        return out;
+    }
+
+    float env_pdf(float3 w) {
+        float sum = 0.0f;
+        uint n = min(p.cfg.z, 16u);
+        for (uint i = 0u; i < n; i++) {
+            sum += p.boxes[i].v_weight.w * box_pdf_at(p.boxes[i], w);
+        }
+        return sum;
+    }
+
+    float3 env_sample(float pick, float u, float v) {
+        uint n = min(p.cfg.z, 16u);
+        if (n == 0u) return float3(0.0f, 0.0f, 1.0f);
+        float acc = 0.0f;
+        uint chosen = n - 1u;
+        for (uint i = 0u; i < n; i++) {
+            acc += p.boxes[i].v_weight.w;
+            if (pick < acc) {
+                chosen = i;
+                break;
+            }
+        }
+        constant RtSoftbox& b = p.boxes[chosen];
+        return safe_norm(b.dir_hu.xyz
+            + b.u_hv.xyz * ((u * 2.0f - 1.0f) * b.dir_hu.w)
+            + b.v_weight.xyz * ((v * 2.0f - 1.0f) * b.u_hv.w));
+    }
+
+    // ---- Environment map ---------------------------------------------------------------------
+
+    float table_at(uint off, uint i) {
+        return scene_data[off + (i >> 2u)][i & 3u];
+    }
+
+    // The interval of a cumulative table containing u, and the position of u inside it.
+    float2 invert_cdf(uint off, uint first, uint intervals, float u) {
+        uint lo = 0u;
+        uint hi = intervals;
+        while (hi - lo > 1u) {
+            uint mid = (lo + hi) / 2u;
+            if (table_at(off, first + mid) <= u) lo = mid;
+            else hi = mid;
+        }
+        float a = table_at(off, first + lo);
+        float span = table_at(off, first + lo + 1u) - a;
+        float inside = 0.5f;
+        if (span > 0.0f) inside = clamp((u - a) / span, 0.0f, 0.999999f);
+        return float2(float(lo), inside);
+    }
+
+    float3 env_texel(int x, int y) {
+        int w = int(p.env_size.x);
+        int h = int(p.env_size.y);
+        int xi = ((x % w) + w) % w;
+        int yi = clamp(y, 0, h - 1);
+        return scene_data[p.env_tables.x + uint(yi * w + xi)].xyz;
+    }
+
+    float2 env_coords(float3 d) {
+        // Straight up or down has no heading, and atan2(0, 0) is not a number under fast math.
+        float heading = 0.0f;
+        if (d.x != 0.0f || d.y != 0.0f) heading = atan2(d.x, d.y);
+        float u = 0.5f + (heading + p.env_map.y) / TAU;
+        float v = acos(clamp(d.z, -1.0f, 1.0f)) / PI;
+        return float2(u - floor(u), clamp(v, 0.0f, 1.0f));
+    }
+
+    float3 env_map_radiance(float3 d) {
+        float2 uv = env_coords(d);
+        float x = uv.x * float(p.env_size.x) - 0.5f;
+        float y = uv.y * float(p.env_size.y) - 0.5f;
+        int x0 = int(floor(x));
+        int y0 = int(floor(y));
+        float tx = x - floor(x);
+        float ty = y - floor(y);
+        float3 top = mix(env_texel(x0, y0), env_texel(x0 + 1, y0), tx);
+        float3 bottom = mix(env_texel(x0, y0 + 1), env_texel(x0 + 1, y0 + 1), tx);
+        return mix(top, bottom, ty) * p.env_map.x;
+    }
+
+    float env_density(uint x, uint y, float v) {
+        uint at = y * (p.env_size.x + 1u) + x;
+        float pr = table_at(p.env_tables.y, y + 1u) - table_at(p.env_tables.y, y);
+        float pc = table_at(p.env_tables.z, at + 1u) - table_at(p.env_tables.z, at);
+        float st = sin(v * PI);
+        if (st <= 1.0e-6f) return 0.0f;
+        return pr * pc * float(p.env_size.x * p.env_size.y) / (2.0f * PI * PI * st);
+    }
+
+    float env_map_pdf(float3 d) {
+        if (p.env_tables.w == 0u) return 0.0f;
+        float2 uv = env_coords(d);
+        uint x = min(uint(uv.x * float(p.env_size.x)), p.env_size.x - 1u);
+        uint y = min(uint(uv.y * float(p.env_size.y)), p.env_size.y - 1u);
+        return env_density(x, y, uv.y);
+    }
+
+    DirPdf env_map_sample(float u1, float u2) {
+        float2 row = invert_cdf(p.env_tables.y, 0u, p.env_size.y, u1);
+        uint y = uint(row.x);
+        float2 col = invert_cdf(p.env_tables.z, y * (p.env_size.x + 1u), p.env_size.x, u2);
+        uint x = uint(col.x);
+        float u = (col.x + col.y) / float(p.env_size.x);
+        float v = (row.x + row.y) / float(p.env_size.y);
+        float around = (u - 0.5f) * TAU - p.env_map.y;
+        float theta = v * PI;
+        float st = sin(theta);
+        DirPdf out;
+        out.d = float3(st * sin(around), st * cos(around), cos(theta));
+        out.pdf = env_density(x, y, v);
+        return out;
+    }
+
+    float3 sky_radiance(float3 w) {
+        if (p.env_size.z != 0u) return env_map_radiance(w);
+        return mix(p.sky_horizon.xyz, p.sky_zenith.xyz, clamp(w.z, 0.0f, 1.0f));
+    }
+
+    // ---- Local lights ------------------------------------------------------------------------
+    // Each light is four float4s, laid out by `Light::words`.
+
+    float4 light_word(uint i, uint k) {
+        return scene_data[p.scene.x + i * 4u + k];
+    }
+
+    // Whether a ray can run into the light: only the rectangles.
+    bool light_hittable(uint i) {
+        return light_word(i, 0u).w > 2.5f;
+    }
+
+    bool light_needs_random(uint i) {
+        float kind = light_word(i, 0u).w;
+        return kind > 2.5f || light_word(i, 1u).w > 0.0f;
+    }
+
+    LightSample sample_light(uint i, float3 pt, float u1, float u2) {
+        float4 a = light_word(i, 0u);
+        float4 b = light_word(i, 1u);
+        float4 c = light_word(i, 2u);
+        float4 d = light_word(i, 3u);
+        if (a.w < 0.5f) {
+            float3 dir = a.xyz;
+            if (b.w > 0.0f) {
+                float cos_t = 1.0f - u1 * (1.0f - cos(b.w));
+                float sin_t = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
+                float phi = TAU * u2;
+                float3 t = basis_t(a.xyz);
+                float3 bt = cross(a.xyz, t);
+                dir = t * (sin_t * cos(phi)) + bt * (sin_t * sin(phi)) + a.xyz * cos_t;
+            }
+            return light_sample(safe_norm(dir), 1.0e30f, b.xyz, 0.0f);
+        }
+        if (a.w > 2.5f) {
+            float3 target_p = a.xyz + c.xyz * (2.0f * u1 - 1.0f) + d.xyz * (2.0f * u2 - 1.0f);
+            float3 to = target_p - pt;
+            float dist = length(to);
+            if (dist <= 1.0e-6f) return no_light();
+            float3 dir = to / dist;
+            float3 cr = cross(c.xyz, d.xyz);
+            float area = 4.0f * length(cr);
+            if (area <= 0.0f) return no_light();
+            float cos_light = -dot(dir, safe_norm(cr));
+            if (cos_light <= 1.0e-6f) return no_light();
+            float pdf = dist * dist / (area * cos_light);
+            return light_sample(dir, dist * 0.999f, b.xyz / pdf, pdf);
+        }
+        float3 to_center = a.xyz - pt;
+        float center_distance = length(to_center);
+        if (center_distance <= 1.0e-6f) return no_light();
+        float3 target_p = a.xyz;
+        if (b.w > 0.0f) {
+            float3 axis = to_center / center_distance;
+            float3 t = basis_t(axis);
+            float3 bt = cross(axis, t);
+            float r = b.w * sqrt(u1);
+            float phi = TAU * u2;
+            target_p = a.xyz + t * (r * cos(phi)) + bt * (r * sin(phi));
+        }
+        float3 to = target_p - pt;
+        float dist = length(to);
+        if (dist <= 1.0e-6f) return no_light();
+        float3 dir = to / dist;
+        float strength = falloff_at(d.x, d.y, d.z, center_distance);
+        if (a.w > 1.5f) {
+            float cos_angle = -dot(dir, c.xyz);
+            if (cos_angle < d.w) return no_light();
+            float cone = 1.0f;
+            if (c.w > d.w) cone = clamp((cos_angle - d.w) / (c.w - d.w), 0.0f, 1.0f);
+            if (d.x < 0.5f) cone *= cone;
+            strength *= cone;
+        }
+        float3 value = b.xyz * strength;
+        if (max3v(value) <= 0.0f) return no_light();
+        return light_sample(dir, dist, value, 0.0f);
+    }
+
+    // Where a ray meets the emitting side of an area light; t < 0 when it does not.
+    LightHit hit_light(uint i, float3 o, float3 d) {
+        LightHit none;
+        none.radiance = float3(0.0f);
+        none.t = -1.0f;
+        none.pdf = 0.0f;
+        float4 a = light_word(i, 0u);
+        if (a.w < 2.5f) return none;
+        float3 radiance = light_word(i, 1u).xyz;
+        float3 hu = light_word(i, 2u).xyz;
+        float3 hv = light_word(i, 3u).xyz;
+        float3 cr = cross(hu, hv);
+        float area = 4.0f * length(cr);
+        if (area <= 0.0f) return none;
+        float3 n = safe_norm(cr);
+        float cos_light = -dot(d, n);
+        if (cos_light <= 1.0e-6f) return none;
+        float t = dot(o - a.xyz, n) / cos_light;
+        if (t <= 1.0e-4f) return none;
+        float3 q = o + d * t - a.xyz;
+        float denom = dot(cr, cr);
+        float qa = dot(cross(q, hv), cr) / denom;
+        float qb = dot(cross(hu, q), cr) / denom;
+        if (fabs(qa) > 1.0f || fabs(qb) > 1.0f) return none;
+        LightHit out;
+        out.radiance = radiance;
+        out.t = t;
+        out.pdf = t * t / (area * cos_light);
+        return out;
+    }
+
+    // ---- Glass -------------------------------------------------------------------------------
+
+    // Light that a rough glass surface reflects from `l` toward `v`, times the cosine.
+    float glass_reflection(Hit h, float3 v, float3 l) {
+        float a = max(h.roughness * h.roughness, 0.002f);
+        float a2 = a * a;
+        float3 m = safe_norm(v + l);
+        float reflectance = fresnel_dielectric(dot(v, m), 1.0f / max(h.ior, 1.0f));
+        if (h.thin_walled) reflectance = 2.0f * reflectance / (1.0f + reflectance);
+        return d_ggx(m.z, a2) * reflectance * g1(v.z, a2) * g1(l.z, a2) / (4.0f * v.z);
+    }
+
+    GlassBounce sample_glass(thread const Hit& h, float3 v) {
+        GlassBounce none;
+        none.l = float3(0.0f);
+        none.weight = float3(0.0f);
+        none.reflected = false;
+        none.ok = false;
+        float a = max(h.roughness * h.roughness, 0.002f);
+        float x = rand();
+        float y = rand();
+        float3 m = visible_normal(v, a, x, y);
+        float ior = max(h.ior, 1.0f);
+        float eta = (h.thin_walled || h.front_face) ? (1.0f / ior) : ior;
+        float reflectance = fresnel_dielectric(dot(v, m), eta);
+        if (h.thin_walled) reflectance = 2.0f * reflectance / (1.0f + reflectance);
+        bool reflected = rand() < reflectance;
+        float3 mirror = m * (2.0f * dot(v, m)) - v;
+        float3 l = mirror;
+        float3 tint = float3(1.0f);
+        if (!reflected) {
+            if (h.thin_walled) {
+                l = float3(mirror.x, mirror.y, -mirror.z);
+                tint = h.base;
+            } else {
+                float c = dot(v, m);
+                float sin2_t = eta * eta * max(1.0f - c * c, 0.0f);
+                if (sin2_t >= 1.0f) return none;
+                l = safe_norm(m * (eta * c - sqrt(1.0f - sin2_t)) - v * eta);
+                // The colour tints light once, on its way into the solid.
+                if (h.front_face) tint = h.base;
+            }
+        }
+        if (reflected != (l.z > 0.0f) || l.z == 0.0f) return none;
+        GlassBounce out;
+        out.l = l;
+        out.weight = tint * g1(fabs(l.z), a * a);
+        out.reflected = reflected;
+        out.ok = true;
+        return out;
+    }
+
+    // ---- Path --------------------------------------------------------------------------------
+
+    Facing facing(thread const Hit& h, float3 tx, float3 ty, float3 start, float3 ld) {
+        float3 l = float3(dot(ld, tx), dot(ld, ty), dot(ld, h.ns));
+        float ng_dot = dot(ld, h.ng);
+        float sterm = p.flags.y;
+        float term_w = (ng_dot > 0.0f) ? 1.0f : 0.0f;
+        float lift = 0.0f;
+        if (sterm > 0.0f) {
+            float slope = max(1.0f - clamp(dot(h.ng, h.ns), 0.0f, 1.0f), 0.0f);
+            float cut = -sterm * slope * 0.65f;
+            if (ng_dot <= cut) term_w = 0.0f;
+            else if (ng_dot <= 0.0f) term_w = clamp((ng_dot - cut) / max(-cut, 1.0e-5f), 0.0f, 1.0f);
+            else term_w = 1.0f;
+            if (ng_dot < 0.15f) lift = sterm * slope * 0.012f;
+        }
+        Facing out;
+        out.l = l;
+        out.term_w = term_w;
+        out.origin = start + h.ng * lift;
+        out.ok = l.z > 0.0f && term_w > 0.0f;
+        return out;
+    }
+
+    PathOut trace_path(float3 o, float3 d) {
+        float3 out_c = float3(0.0f);
+        float3 through = float3(1.0f);
+        // Specular share of the last surface bounce: what reflection-only cards light, and what
+        // a sampled light found past glass may still add.
+        float3 glossy = float3(1.0f);
+        float last_pdf = 0.0f;
+        float3 g_alb = sky_radiance(d);
+        if (p.backdrop.w > 0.5f) g_alb = p.backdrop.xyz;
+        float3 g_nrm = float3(0.0f);
+        float g_depth = 100.0f;
+        bool guided = false;
+
+        uint max_depth = p.cfg.x;
+        uint bounce = 0u;
+        uint glass_events = 0u;
+        bool specular = true;
+        bool lit_vertex = false;
+        bool behind_glass = false;
+        // Light samples at the last bounce share their weight with a bounced ray, so a path
+        // goes one segment further to find what they sampled, and nothing else.
+        uint segments = max_depth + ((max_depth > 0u && p.env_size.w != 0u) ? 1u : 0u);
+        while (bounce < segments && glass_events <= 16u) {
+            bool closing = bounce == max_depth;
+            Hit h = intersect_scene(o, d);
+            // Shadow rays took the diffuse share of the sampled lights straight through glass,
+            // so past glass only their specular share is left for the bent ray to add.
+            bool counted = lit_vertex && behind_glass;
+            if (p.scene.y > 0u && bounce + glass_events > 0u) {
+                float3 path = counted ? glossy : through;
+                float reach = h.hit ? h.t : 1.0e30f;
+                for (uint i = 0u; i < p.scene.y; i++) {
+                    LightHit lh = hit_light(i, o, d);
+                    if (lh.t < 0.0f || lh.t >= reach) continue;
+                    float w = 1.0f;
+                    if (!specular) w = power_heuristic(last_pdf, lh.pdf);
+                    float3 c = path * lh.radiance * w;
+                    out_c += (bounce > 1u) ? clamp_lum(c, 6.0f) : c;
+                }
+            }
+            if (!h.hit) {
+                // A camera ray that hits nothing shows the colour behind the scene.
+                if (bounce + glass_events == 0u && p.backdrop.w > 0.5f) {
+                    out_c += p.backdrop.xyz;
+                    break;
+                }
+                float3 l = float3(0.0f);
+                if (p.env_size.z == 0u) {
+                    if (!closing) l = sky_radiance(d);
+                } else {
+                    float w = 1.0f;
+                    if (!specular && p.env_tables.w != 0u) w = power_heuristic(last_pdf, env_map_pdf(d));
+                    l = env_map_radiance(d) * w;
+                }
+                EnvSample env_lc = {float3(0.0f), float3(0.0f)};
+                if (!closing) env_lc = env_box_radiance(d);
+                float3 c = float3(0.0f);
+                if (max3v(env_lc.lit) > 0.0f || max3v(env_lc.card) > 0.0f) {
+                    float w = 1.0f;
+                    if (!specular) w = power_heuristic(last_pdf, env_pdf(d));
+                    if (counted) {
+                        c += glossy * (env_lc.lit * w);
+                    } else {
+                        l += env_lc.lit * w;
+                    }
+                    c += glossy * (env_lc.card * w);
+                }
+                // Nothing samples the gradient sky, so glass does not change what it adds.
+                float3 path = (counted && p.env_size.z != 0u) ? glossy : through;
+                c += path * l;
+                out_c += (bounce > 1u) ? clamp_lum(c, 6.0f) : c;
+                break;
+            }
+            // A back face of glass means the ray has just crossed the inside of the solid.
+            if (h.transmission > 0.0f && !h.thin_walled && !h.front_face) {
+                float3 left = exp(-h.absorption * h.t);
+                through *= left;
+                glossy *= left;
+            }
+            float3 n = h.ns;
+            float3 tx = basis_t(n);
+            float3 ty = cross(n, tx);
+            float3 wo = -d;
+            float3 v = float3(dot(wo, tx), dot(wo, ty), dot(wo, n));
+            if (v.z < 1.0e-4f) {
+                v.z = 1.0e-4f;
+                v = safe_norm(v);
+            }
+            if (!closing && max3v(h.emission) > 0.0f) {
+                out_c += through * h.emission;
+            }
+            if (h.unlit) {
+                if (!closing) {
+                    if (!guided) {
+                        g_alb = h.base;
+                        g_nrm = n;
+                        g_depth = h.t;
+                    }
+                    out_c += through * h.base;
+                }
+                break;
+            }
+            if (!closing && h.glow > 0.0f) {
+                float rim = 1.0f - v.z;
+                out_c += through * h.base * (h.glow * (0.25f + rim * rim));
+            }
+            if (h.transmission > 0.0f && (h.transmission >= 1.0f || rand() < h.transmission)) {
+                // The outside of glass also shines with the lights no reflected ray can hit.
+                if (!closing && (h.thin_walled || h.front_face)) {
+                    float3 from = h.p + h.ng * (1.0e-4f + h.t * 2.0e-6f);
+                    for (uint i = 0u; i < p.scene.y; i++) {
+                        if (light_hittable(i)) continue;
+                        float u1 = 0.0f;
+                        float u2 = 0.0f;
+                        if (light_needs_random(i)) {
+                            u1 = rand();
+                            u2 = rand();
+                        }
+                        LightSample ls = sample_light(i, from, u1, u2);
+                        if (!ls.ok) continue;
+                        float3 l = float3(dot(ls.dir, tx), dot(ls.dir, ty), dot(ls.dir, n));
+                        if (l.z <= 0.0f || dot(ls.dir, h.ng) <= 0.0f) continue;
+                        float3 val = ls.value * glass_reflection(h, v, l);
+                        if (max3v(val) <= 1.0e-6f) continue;
+                        ShadowRay sh = shadow(from, ls.dir, ls.distance);
+                        if (sh.blocked) continue;
+                        float3 c = through * val * sh.pass_through;
+                        out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
+                    }
+                }
+                GlassBounce next = sample_glass(h, v);
+                if (!next.ok) break;
+                d = safe_norm(tx * next.l.x + ty * next.l.y + n * next.l.z);
+                if (next.reflected != (dot(d, h.ng) > 0.0f)) break;
+                float3 off = h.ng * (1.0e-4f + h.t * 2.0e-6f);
+                o = next.reflected ? (h.p + off) : (h.p - off);
+                through *= next.weight;
+                glossy *= next.weight;
+                if (!next.reflected) behind_glass = true;
+                specular = true;
+                glass_events += 1u;
+                if (glass_events > 4u) {
+                    float q = min(max3v(through), 0.95f);
+                    if (rand() >= q) break;
+                    through *= 1.0f / q;
+                    glossy *= 1.0f / q;
+                }
+                continue;
+            }
+            if (closing) break;
+            if (!guided) {
+                guided = true;
+                g_alb = h.base;
+                g_nrm = n;
+                g_depth = h.t;
+            }
+            float spec_p = specular_probability(h, v);
+            float3 start = h.p + h.ng * (1.0e-4f + h.t * 2.0e-6f);
+
+            // Next-event estimation on softboxes.
+            if (p.cfg.z > 0u) {
+                float pick_l = rand();
+                float ul = rand();
+                float vl = rand();
+                float3 ld = env_sample(pick_l, ul, vl);
+                Facing f = facing(h, tx, ty, start, ld);
+                if (f.ok) {
+                    BsdfEval ev = eval_bsdf(h, spec_p, v, f.l, p.flags.x);
+                    float lp = env_pdf(ld);
+                    EnvSample env_lc = env_box_radiance(ld);
+                    float3 val = ((ev.diff + ev.spec) * env_lc.lit + ev.spec * env_lc.card) * f.term_w;
+                    if (lp > 0.0f && max3v(val) > 1.0e-6f) {
+                        ShadowRay sh = shadow(f.origin, ld, 1.0e30f);
+                        if (!sh.blocked) {
+                            float3 c = through * val * (power_heuristic(lp, ev.pdf) / lp);
+                            // Straight through glass only the diffuse share is taken; the
+                            // bounced ray, which bends, finds the specular one.
+                            if (sh.glass) {
+                                float3 seen = ev.diff * env_lc.lit * f.term_w;
+                                c = through * seen * sh.pass_through * (1.0f / lp);
+                            }
+                            out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
+                        }
+                    }
+                }
+            }
+
+            // Direct light from the environment map.
+            if (p.env_tables.w != 0u) {
+                float ul = rand();
+                float vl = rand();
+                DirPdf es = env_map_sample(ul, vl);
+                if (es.pdf > 0.0f) {
+                    Facing f = facing(h, tx, ty, start, es.d);
+                    if (f.ok) {
+                        BsdfEval ev = eval_bsdf(h, spec_p, v, f.l, p.flags.x);
+                        float3 val = (ev.diff + ev.spec) * env_map_radiance(es.d) * f.term_w;
+                        if (max3v(val) > 1.0e-6f) {
+                            ShadowRay sh = shadow(f.origin, es.d, 1.0e30f);
+                            if (!sh.blocked) {
+                                float3 c = through * val * (power_heuristic(es.pdf, ev.pdf) / es.pdf);
+                                if (sh.glass) {
+                                    float3 seen = ev.diff * env_map_radiance(es.d) * f.term_w;
+                                    c = through * seen * sh.pass_through * (1.0f / es.pdf);
+                                }
+                                out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Direct light from the local lights.
+            for (uint i = 0u; i < p.scene.y; i++) {
+                float u1 = 0.0f;
+                float u2 = 0.0f;
+                if (light_needs_random(i)) {
+                    u1 = rand();
+                    u2 = rand();
+                }
+                LightSample ls = sample_light(i, start, u1, u2);
+                if (!ls.ok) continue;
+                Facing f = facing(h, tx, ty, start, ls.dir);
+                if (!f.ok) continue;
+                BsdfEval ev = eval_bsdf(h, spec_p, v, f.l, p.flags.x);
+                float3 val = (ev.diff + ev.spec) * ls.value * f.term_w;
+                if (max3v(val) <= 1.0e-6f) continue;
+                ShadowRay sh = shadow(f.origin, ls.dir, ls.distance);
+                if (sh.blocked) continue;
+                float w = 1.0f;
+                if (ls.pdf > 0.0f && !sh.glass) w = power_heuristic(ls.pdf, ev.pdf);
+                float3 c = through * val * w;
+                if (sh.glass) {
+                    // A light that bounced rays can hit leaves its specular share to them.
+                    float3 seen = val;
+                    if (ls.pdf > 0.0f) seen = ev.diff * ls.value * f.term_w;
+                    c = through * seen * sh.pass_through;
+                }
+                out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
+            }
+
+            float pick_b = rand();
+            float ub = rand();
+            float vb = rand();
+            float3 lb = sample_dir(h.roughness, spec_p, v, pick_b, ub, vb);
+            BsdfEval evb = eval_bsdf(h, spec_p, v, lb, p.flags.x);
+            if (evb.pdf <= 1.0e-8f) break;
+            glossy = through * (evb.spec / evb.pdf);
+            through *= (evb.diff + evb.spec) / evb.pdf;
+            d = safe_norm(tx * lb.x + ty * lb.y + n * lb.z);
+            if (dot(d, h.ng) <= 0.0f) break;
+            o = start;
+            last_pdf = evb.pdf;
+            if (bounce >= 2u) {
+                float q = min(max3v(through), 0.95f);
+                if (rand() >= q) break;
+                through *= 1.0f / q;
+                glossy *= 1.0f / q;
+            }
+            specular = false;
+            lit_vertex = true;
+            behind_glass = false;
+            bounce += 1u;
+        }
+        PathOut out;
+        out.rad = out_c;
+        out.alb = g_alb;
+        out.nrm = g_nrm;
+        out.depth = g_depth;
+        return out;
+    }
+};
+
 kernel void metal_rt_main(
     uint2 gid [[thread_position_in_grid]],
     constant RtParams& p [[buffer(0)]],
@@ -311,7 +1281,9 @@ kernel void metal_rt_main(
     device const float2* uvs [[buffer(11)]],
     device const float4* tangents [[buffer(12)]],
     device const float4* tex_atlas [[buffer(13)]],
-    device const uint4* tex_table [[buffer(14)]]
+    device const uint4* tex_table [[buffer(14)]],
+    device const float4* scene_data [[buffer(15)]],
+    intersection_function_table<triangle_data, instancing> cutouts [[buffer(16)]]
 ) {
     uint px = gid.x;
     uint py = gid.y;
@@ -323,6 +1295,16 @@ kernel void metal_rt_main(
     uint first_s = p.size.z;
     uint count = p.size.w;
 
+    // With a noise threshold, the second half of `accum` holds every pixel's error estimate:
+    // the sum and sum of squares of a perceptual brightness, and whether it has converged.
+    float noise = p.flags.w;
+    uint stats_index = p.size.x * p.size.y + index;
+    float4 stats = float4(0.0f);
+    if (noise > 0.0f && first_s > 0u) {
+        stats = accum[stats_index];
+        if (stats.z > 0.5f) return;
+    }
+
     float3 fwd = p.cam_fwd.xyz;
     float3 right = p.cam_right.xyz;
     float3 up = p.cam_up.xyz;
@@ -330,16 +1312,11 @@ kernel void metal_rt_main(
     float aspect = p.cam_up.w;
     float aperture = p.cam_fwd.w;
     float focus_dist = p.cam_right.w;
-    uint box_count = min(p.cfg.z, 16u);
 
-    intersector<triangle_data, instancing> inter;
-    inter.assume_geometry_type(geometry_type::triangle);
-    inter.force_opacity(forced_opacity::opaque);
-
-    intersector<triangle_data, instancing> shadow_inter;
-    shadow_inter.assume_geometry_type(geometry_type::triangle);
-    shadow_inter.force_opacity(forced_opacity::opaque);
-    shadow_inter.accept_any_intersection(true);
+    Tracer tracer = {
+        p, tlas, positions, normals, indices, tri_mats, instances, materials,
+        uvs, tangents, tex_atlas, tex_table, scene_data, cutouts, 0u,
+    };
 
     float3 sum_rad = float3(0.0f);
     float3 sum_alb = float3(0.0f);
@@ -350,9 +1327,9 @@ kernel void metal_rt_main(
     uint base_hash = pcg_hash(px + pcg_hash(py + pcg_hash(p.cfg.y)));
     for (uint s = 0u; s < count; s++) {
         uint n_sample = first_s + s;
-        uint rng = pcg_hash(base_hash + pcg_hash(n_sample));
-        float jx = rng_next(rng);
-        float jy = rng_next(rng);
+        tracer.rng = pcg_hash(base_hash + pcg_hash(n_sample));
+        float jx = tracer.rand();
+        float jy = tracer.rand();
         float sx = (float(px) + 0.5f + tent(jx) * 0.75f) / w * 2.0f - 1.0f;
         float sy = 1.0f - (float(py) + 0.5f + tent(jy) * 0.75f) / h * 2.0f;
 
@@ -360,269 +1337,39 @@ kernel void metal_rt_main(
         float3 rd = safe_norm(fwd + right * (sx * half_t * aspect) + up * (sy * half_t));
         if (aperture > 0.0f) {
             float3 focus_p = ro + rd * (focus_dist / max(dot(rd, fwd), 1.0e-5f));
-            float lr = sqrt(rng_next(rng)) * aperture;
-            float la = TAU * rng_next(rng);
+            float lr = sqrt(tracer.rand()) * aperture;
+            float la = TAU * tracer.rand();
             ro += right * (lr * cos(la)) + up * (lr * sin(la));
             rd = safe_norm(focus_p - ro);
         }
 
-        float3 out_c = float3(0.0f);
-        float3 through = float3(1.0f);
-        float3 glossy = float3(1.0f);
-        float last_pdf = 0.0f;
-        float3 g_alb = mix(p.sky_horizon.xyz, p.sky_zenith.xyz, clamp(rd.z, 0.0f, 1.0f));
-        float3 g_nrm = float3(0.0f);
-        float g_depth = 100.0f;
-
-        for (uint bounce = 0u; bounce < p.cfg.x; bounce++) {
-            float ground_t = 1.0e30f;
-            if (rd.z < 0.0f && ro.z > p.flags.z) {
-                ground_t = (p.flags.z - ro.z) / rd.z;
-            }
-
-            Hit hit;
-            hit.hit = false;
-            hit.t = ground_t;
-
-            bool got_mesh = false;
-            uint best_inst = 0u;
-            uint best_prim = 0u;
-            float2 best_bc = float2(0.0f);
-
-            if (p.cfg.w > 0u) {
-                ray r(ro, rd, 0.0f, ground_t);
-                auto res = inter.intersect(r, tlas);
-                if (res.type == intersection_type::triangle && res.distance > 0.0f && res.distance < ground_t) {
-                    got_mesh = true;
-                    hit.t = res.distance;
-                    best_inst = res.instance_id;
-                    best_prim = res.primitive_id;
-                    best_bc = res.triangle_barycentric_coord;
-                }
-            }
-
-            if (got_mesh) {
-                RtInstance inst = instances[best_inst];
-                uint tri_base = inst.offsets.x + best_prim * 3u;
-                uint i0 = inst.offsets.y + indices[tri_base + 0u];
-                uint i1 = inst.offsets.y + indices[tri_base + 1u];
-                uint i2 = inst.offsets.y + indices[tri_base + 2u];
-                float3 p0 = positions[i0].xyz;
-                float3 p1 = positions[i1].xyz;
-                float3 p2 = positions[i2].xyz;
-                float u = best_bc.x;
-                float v = best_bc.y;
-                float3 ln = normals[i0].xyz * (1.0f - u - v) + normals[i1].xyz * u + normals[i2].xyz * v;
-                float3 lg = cross(p1 - p0, p2 - p0);
-                // Normal transform via inverse-transpose (`to_object.transpose_vector`).
-                float3 ng = safe_norm(float3(dot(inst.c0.xyz, lg), dot(inst.c1.xyz, lg), dot(inst.c2.xyz, lg)));
-                float3 ns = safe_norm(float3(dot(inst.c0.xyz, ln), dot(inst.c1.xyz, ln), dot(inst.c2.xyz, ln)));
-                if (dot(ng, rd) > 0.0f) ng = -ng;
-                if (dot(ns, ng) < 0.0f) ns = -ns;
-
-                uint slot = tri_mats[inst.offsets.z + best_prim];
-                RtMaterial m = materials[inst.offsets.w + slot];
-                float3 hp = ro + rd * hit.t;
-                float w0 = 1.0f - u - v;
-                float2 uv = uvs[i0] * w0 + uvs[i1] * u + uvs[i2] * v;
-                float3 base = apply_grain(m.base_rough.xyz, m.props.z, hp);
-                float rough = m.base_rough.w;
-                float metal = m.emission_metal.w;
-                float3 emission = m.emission_metal.xyz;
-                float f0 = m.props.x;
-                if (m.tex_ids.x >= 0) {
-                    base *= sample_tex(tex_atlas, tex_table, m.tex_ids.x, uv).xyz;
-                }
-                if (m.tex_ids.y >= 0) {
-                    float4 mr = sample_tex(tex_atlas, tex_table, m.tex_ids.y, uv);
-                    rough = clamp(mr.y, 0.02f, 1.0f);
-                    metal = clamp(mr.z, 0.0f, 1.0f);
-                    float lum = 0.2126f * base.x + 0.7152f * base.y + 0.0722f * base.z;
-                    f0 = 0.04f * (1.0f - metal) + clamp(lum, 0.04f, 1.0f) * metal;
-                }
-                if (m.tex_ids.w >= 0) {
-                    emission *= sample_tex(tex_atlas, tex_table, m.tex_ids.w, uv).xyz;
-                }
-                if (m.tex_ids.z >= 0) {
-                    float4 t0 = tangents[i0];
-                    float4 t1 = tangents[i1];
-                    float4 t2 = tangents[i2];
-                    float3 lt = t0.xyz * w0 + t1.xyz * u + t2.xyz * v;
-                    float3 tw = inst_world_tan(inst, lt);
-                    float det = dot(inst.c0.xyz, cross(inst.c1.xyz, inst.c2.xyz));
-                    float sign_w = (det < 0.0f) ? -t0.w : t0.w;
-                    float3 t_ortho = safe_norm(tw - ns * dot(ns, tw));
-                    float3 b_vec = cross(ns, t_ortho) * sign_w;
-                    float3 nm = sample_tex(tex_atlas, tex_table, m.tex_ids.z, uv).xyz;
-                    float strength = m.tex_params.x;
-                    float3 ts = float3((nm.x * 2.0f - 1.0f) * strength, (nm.y * 2.0f - 1.0f) * strength, max(nm.z * 2.0f - 1.0f, 0.05f));
-                    float3 pert = safe_norm(t_ortho * ts.x + b_vec * ts.y + ns * ts.z);
-                    if (dot(pert, ng) < 0.0f) pert = -pert;
-                    ns = pert;
-                }
-                hit.p = hp;
-                hit.ng = ng;
-                hit.ns = ns;
-                hit.base = base;
-                hit.emission = emission;
-                hit.roughness = rough;
-                hit.f0 = f0;
-                hit.glow = m.props.y;
-                hit.sheen = m.props.w;
-                hit.hit = true;
-            } else if (ground_t < 1.0e29f) {
-                float3 hp = ro + rd * ground_t;
-                float k = clamp(dot(hp, p.ground_grad.xyz) + 0.5f, 0.0f, 1.0f);
-                float ks = k * k * (3.0f - 2.0f * k);
-                hit.p = hp;
-                hit.ng = float3(0.0f, 0.0f, 1.0f);
-                hit.ns = float3(0.0f, 0.0f, 1.0f);
-                hit.base = apply_grain(mix(p.ground_base.xyz, p.ground_other.xyz, ks), p.ground_props.z, hp);
-                hit.emission = float3(0.0f);
-                hit.roughness = p.ground_base.w;
-                hit.f0 = p.ground_props.x;
-                hit.glow = p.ground_props.y;
-                hit.sheen = p.ground_props.w;
-                hit.hit = true;
-            }
-
-            if (!hit.hit) {
-                float3 l = mix(p.sky_horizon.xyz, p.sky_zenith.xyz, clamp(rd.z, 0.0f, 1.0f));
-                float3 lit = float3(0.0f);
-                float3 card = float3(0.0f);
-                float epdf = 0.0f;
-                for (uint i = 0u; i < box_count; i++) {
-                    float3 br = box_radiance_at(p.boxes[i], rd);
-                    if (p.boxes[i].rad_flags.w > 0.5f) card += br; else lit += br;
-                    epdf += p.boxes[i].v_weight.w * box_pdf_at(p.boxes[i], rd);
-                }
-                float3 c = float3(0.0f);
-                if (max(max(lit.x, lit.y), lit.z) > 0.0f || max(max(card.x, card.y), card.z) > 0.0f) {
-                    float wt = (bounce == 0u) ? 1.0f : power_heuristic(last_pdf, epdf);
-                    l += lit * wt;
-                    c += glossy * (card * wt);
-                }
-                c += through * l;
-                out_c += (bounce > 1u) ? clamp_lum(c, 6.0f) : c;
-                break;
-            }
-
-            if (bounce == 0u) {
-                g_alb = hit.base;
-                g_nrm = hit.ns;
-                g_depth = hit.t;
-            }
-
-            float3 n = hit.ns;
-            float3 tx = basis_t(n);
-            float3 ty = cross(n, tx);
-            float3 wo = -rd;
-            float3 v = float3(dot(wo, tx), dot(wo, ty), dot(wo, n));
-            if (v.z < 1.0e-4f) {
-                v.z = 1.0e-4f;
-                v = safe_norm(v);
-            }
-            if (max(max(hit.emission.x, hit.emission.y), hit.emission.z) > 0.0f) {
-                out_c += through * hit.emission;
-            }
-            if (hit.glow > 0.0f) {
-                float rim = 1.0f - v.z;
-                out_c += through * hit.base * (hit.glow * (0.25f + rim * rim));
-            }
-            float spec_p = clamp(fresnel_s(hit.f0, v.z) * 3.0f + 0.12f, 0.15f, 0.8f);
-            float3 start = hit.p + hit.ng * (1.0e-4f + hit.t * 2.0e-6f);
-
-            // Softbox NEE + MIS using hardware shadow ray.
-            if (box_count > 0u) {
-                float pick_l = rng_next(rng);
-                float ul = rng_next(rng);
-                float vl = rng_next(rng);
-                float acc = 0.0f;
-                uint chosen = box_count - 1u;
-                for (uint i = 0u; i < box_count; i++) {
-                    acc += p.boxes[i].v_weight.w;
-                    if (pick_l < acc) { chosen = i; break; }
-                }
-                constant RtSoftbox& sb = p.boxes[chosen];
-                float3 ld = safe_norm(sb.dir_hu.xyz + sb.u_hv.xyz * ((ul * 2.0f - 1.0f) * sb.dir_hu.w) + sb.v_weight.xyz * ((vl * 2.0f - 1.0f) * sb.u_hv.w));
-                float3 ll = float3(dot(ld, tx), dot(ld, ty), dot(ld, n));
-                float ng_dot = dot(ld, hit.ng);
-                float sterm = p.flags.y;
-                float term_w = (ng_dot > 0.0f) ? 1.0f : 0.0f;
-                if (sterm > 0.0f) {
-                    float slope = max(1.0f - clamp(dot(hit.ng, hit.ns), 0.0f, 1.0f), 0.0f);
-                    float cut = -sterm * slope * 0.65f;
-                    if (ng_dot <= cut) term_w = 0.0f;
-                    else if (ng_dot <= 0.0f) term_w = clamp((ng_dot - cut) / max(-cut, 1.0e-5f), 0.0f, 1.0f);
-                    else term_w = 1.0f;
-                }
-                if (ll.z > 0.0f && term_w > 0.0f) {
-                    float lift = 0.0f;
-                    if (sterm > 0.0f && ng_dot < 0.15f) {
-                        float slope = max(1.0f - clamp(dot(hit.ng, hit.ns), 0.0f, 1.0f), 0.0f);
-                        lift = sterm * slope * 0.012f;
-                    }
-                    float3 diff_v, spec_v;
-                    float bp;
-                    eval_bsdf(hit, spec_p, v, ll, p.flags.x, diff_v, spec_v, bp);
-                    float lp = 0.0f;
-                    float3 lit = float3(0.0f);
-                    float3 card = float3(0.0f);
-                    for (uint i = 0u; i < box_count; i++) {
-                        lp += p.boxes[i].v_weight.w * box_pdf_at(p.boxes[i], ld);
-                        float3 br = box_radiance_at(p.boxes[i], ld);
-                        if (p.boxes[i].rad_flags.w > 0.5f) card += br; else lit += br;
-                    }
-                    float3 val = ((diff_v + spec_v) * lit + spec_v * card) * term_w;
-                    if (lp > 0.0f && max(max(val.x, val.y), val.z) > 1.0e-6f) {
-                        bool blocked = (ld.z < 0.0f && (start.z + hit.ng.z * lift) > p.flags.z);
-                        if (!blocked && p.cfg.w > 0u) {
-                            ray sr(start + hit.ng * lift, ld, 0.0f, 1.0e30f);
-                            auto sres = shadow_inter.intersect(sr, tlas);
-                            blocked = (sres.type != intersection_type::none);
-                        }
-                        if (!blocked) {
-                            float3 c = through * val * (power_heuristic(lp, bp) / lp);
-                            out_c += (bounce > 0u) ? clamp_lum(c, 6.0f) : c;
-                        }
-                    }
-                }
-            }
-
-            float pick_b = rng_next(rng);
-            float ub = rng_next(rng);
-            float vb = rng_next(rng);
-            float3 lb = sample_dir(hit.roughness, spec_p, v, pick_b, ub, vb);
-            float3 diff_b, spec_b;
-            float pdf_b;
-            eval_bsdf(hit, spec_p, v, lb, p.flags.x, diff_b, spec_b, pdf_b);
-            if (pdf_b <= 1.0e-8f) break;
-            glossy = through * (spec_b / pdf_b);
-            through *= (diff_b + spec_b) / pdf_b;
-            rd = safe_norm(tx * lb.x + ty * lb.y + n * lb.z);
-            if (dot(rd, hit.ng) <= 0.0f) break;
-            ro = start;
-            last_pdf = pdf_b;
-            if (bounce >= 2u) {
-                float q = min(max(max(through.x, through.y), through.z), 0.95f);
-                if (rng_next(rng) >= q) break;
-                through *= 1.0f / q;
-                glossy *= 1.0f / q;
-            }
-        }
-
-        sum_rad += out_c;
-        sum_alb += g_alb;
-        sum_nrm += g_nrm;
-        sum_d += g_depth;
-        float lum = 0.2126f * out_c.x + 0.7152f * out_c.y + 0.0722f * out_c.z;
+        PathOut po = tracer.trace_path(ro, rd);
+        sum_rad += po.rad;
+        sum_alb += po.alb;
+        sum_nrm += po.nrm;
+        sum_d += po.depth;
+        float lum = 0.2126f * po.rad.x + 0.7152f * po.rad.y + 0.0722f * po.rad.z;
         sum_l2 += lum * lum;
+        float capped = min(lum, 4.0f);
+        float brightness = sqrt(capped / (1.0f + capped));
+        stats.x += brightness;
+        stats.y += brightness * brightness;
     }
 
-    float3 prev_r = (first_s > 0u) ? accum[index].xyz : float3(0.0f);
+    float4 prev_r = (first_s > 0u) ? accum[index] : float4(0.0f);
     float4 prev_a = (first_s > 0u) ? guide_a[index] : float4(0.0f);
     float4 prev_n = (first_s > 0u) ? guide_n[index] : float4(0.0f);
-    accum[index] = float4(prev_r + sum_rad, 1.0f);
+    float used = prev_r.w + float(count);
+    accum[index] = float4(prev_r.xyz + sum_rad, used);
     guide_a[index] = prev_a + float4(sum_alb, sum_d);
     guide_n[index] = prev_n + float4(sum_nrm, sum_l2);
+    if (noise > 0.0f) {
+        // As the CPU reference: from 96 samples, every 32.
+        if (used >= 96.0f && uint(used) % 32u == 0u) {
+            float mean = stats.x / used;
+            float variance = max(stats.y / used - mean * mean, 0.0f);
+            if (sqrt(variance / used) < noise) stats.z = 1.0f;
+        }
+        accum[stats_index] = stats;
+    }
 }

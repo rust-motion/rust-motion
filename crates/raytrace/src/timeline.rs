@@ -174,16 +174,43 @@ impl Timeline {
 
     /// Evaluates the normalized time (`0..1`) and seconds for `frame`.
     pub fn sample_time(&self, frame: u32) -> (f64, f64) {
+        self.sample_time_at(f64::from(frame))
+    }
+
+    /// [`Timeline::sample_time`] for a time between frames: 1.5 is half way from frame 1 to
+    /// frame 2. A seamless loop goes round past its end; any other timeline stops at its last
+    /// frame.
+    pub fn sample_time_at(&self, frame: f64) -> (f64, f64) {
         let total = self.frame_count();
         if total <= 1 {
             return (0.0, 0.0);
         }
         let u = if self.loop_seamless {
-            f64::from(frame % total) / f64::from(total)
+            frame.rem_euclid(f64::from(total)) / f64::from(total)
         } else {
-            f64::from(frame.min(total - 1)) / f64::from(total - 1)
+            frame.clamp(0.0, f64::from(total - 1)) / f64::from(total - 1)
         };
         (u, u * self.duration)
+    }
+
+    /// `position`, a time between frames, held before the first cut after `frame`. Where a shot
+    /// starts or ends the camera and the nodes jump, and a shutter that opened with the frame
+    /// does not reach past that.
+    pub fn before_next_cut(&self, frame: u32, position: f64) -> f64 {
+        let total = self.frame_count();
+        let (_, now) = self.sample_time(frame);
+        let cut = self
+            .shots
+            .iter()
+            .flat_map(|shot| [shot.from, shot.to])
+            .filter(|&at| at > now && at < self.duration)
+            .fold(f64::INFINITY, f64::min);
+        if total <= 1 || !cut.is_finite() {
+            return position;
+        }
+        let span = if self.loop_seamless { total } else { total - 1 };
+        let last = cut / self.duration * f64::from(span) - 1e-6;
+        position.min(last.max(f64::from(frame)))
     }
 
     /// Evaluates the combined camera and motion state at `frame`.

@@ -31,8 +31,8 @@ rust-motion-renderer
 rust-motion-tablet
 rust-motion-vector
 rust-motion-typeface
-rust-motion-raytrace
 rust-motion-rasterizer
+rust-motion-raytrace
 rust-motion-composition
 rust-motion-captions
 rust-motion-charts
