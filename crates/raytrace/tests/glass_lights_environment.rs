@@ -684,6 +684,16 @@ fn cutout_shadow_scene() -> Scene {
     b.finish(floor(0.0, matte(0.7)), sky(0.15))
 }
 
+/// Skips a GPU test, unless `RUST_MOTION_REQUIRE_GPU` says this run must have an adapter.
+#[cfg(feature = "gpu")]
+fn skip_gpu(what: &str, error: impl std::fmt::Display) {
+    assert!(
+        !std::env::var("RUST_MOTION_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0"),
+        "RUST_MOTION_REQUIRE_GPU is set but {what} cannot run: {error}"
+    );
+    println!("SKIPPED {what}: {error}");
+}
+
 /// Renders one scene with the CPU reference and a GPU backend and compares the developed images.
 #[cfg(feature = "gpu")]
 fn assert_backends_agree(name: &str, scene: &Scene, cam: &Camera) {
@@ -732,7 +742,7 @@ fn assert_backends_agree(name: &str, scene: &Scene, cam: &Camera) {
                 .expect("gpu-bvh renders");
             check("gpu-bvh", &image.rgb);
         }
-        Err(e) => println!("SKIPPED {name} on gpu-bvh: {e}"),
+        Err(e) => skip_gpu(&format!("{name} on gpu-bvh"), e),
     }
     #[cfg(all(target_os = "macos", feature = "metal-rt"))]
     match rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new() {
@@ -815,7 +825,7 @@ fn gpu_environment_lookups_survive_a_vertical_bounce() {
                 .expect("gpu-bvh renders");
             check("gpu-bvh", &image.rgb);
         }
-        Err(e) => println!("SKIPPED on gpu-bvh: {e}"),
+        Err(e) => skip_gpu("the vertical bounce test on gpu-bvh", e),
     }
     #[cfg(all(target_os = "macos", feature = "metal-rt"))]
     match rust_motion_raytrace::gpu::metal_rt::MetalRtSession::new() {
