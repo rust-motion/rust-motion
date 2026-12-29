@@ -1470,15 +1470,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = f32(p.size.x);
     let h = f32(p.size.y);
     let index = py * p.size.x + px;
+//#if ADAPTIVE
     // With a noise threshold, the second half of `accum` holds every pixel's error estimate:
     // the sum and sum of squares of a perceptual brightness, and whether it has converged.
     let noise = p.flags.w;
     let stats_index = p.size.x * p.size.y + index;
     var stats = vec4<f32>(0.0);
-    if (noise > 0.0 && p.size.z > 0u) {
+    if (p.size.z > 0u) {
         stats = accum[stats_index];
         if (stats.z > 0.5) { return; }
     }
+//#endif
     let first_s = p.size.z;
     let count = p.size.w;
 
@@ -1520,10 +1522,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum_d += po.depth;
         let lum = 0.2126 * po.rad.x + 0.7152 * po.rad.y + 0.0722 * po.rad.z;
         sum_l2 += lum * lum;
+//#if ADAPTIVE
         let capped = min(lum, 4.0);
         let brightness = sqrt(capped / (1.0 + capped));
         stats.x += brightness;
         stats.y += brightness * brightness;
+//#endif
     }
 
     let prev_r = select(vec4<f32>(0.0), accum[index], first_s > 0u);
@@ -1533,13 +1537,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     accum[index] = vec4<f32>(prev_r.xyz + sum_rad, used);
     guide_a[index] = prev_a + vec4<f32>(sum_alb, sum_d);
     guide_n[index] = prev_n + vec4<f32>(sum_nrm, sum_l2);
-    if (noise > 0.0) {
-        // As the CPU reference: from 96 samples, every 32.
-        if (used >= 96.0 && u32(used) % 32u == 0u) {
-            let mean = stats.x / used;
-            let variance = max(stats.y / used - mean * mean, 0.0);
-            if (sqrt(variance / used) < noise) { stats.z = 1.0; }
-        }
-        accum[stats_index] = stats;
+//#if ADAPTIVE
+    // As the CPU reference: from 96 samples, every 32.
+    if (used >= 96.0 && u32(used) % 32u == 0u) {
+        let mean = stats.x / used;
+        let variance = max(stats.y / used - mean * mean, 0.0);
+        if (sqrt(variance / used) < noise) { stats.z = 1.0; }
     }
+    accum[stats_index] = stats;
+//#endif
 }

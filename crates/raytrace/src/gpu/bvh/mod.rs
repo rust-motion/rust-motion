@@ -742,7 +742,7 @@ impl GpuBvhSession {
                  render a smaller size, without a noise threshold, or with --backend cpu",
             ));
         }
-        let pipeline = self.pipeline(Features::of(&flat.tables))?;
+        let pipeline = self.pipeline(Features::of(&flat.tables, set.noise > 0.0))?;
         Ok(self.trace(&pipeline, scene, flat, cam, set, guides))
     }
 
