@@ -39,7 +39,7 @@ impl WrapMode {
 }
 
 /// Linear RGBA texture buffer supporting deterministic bilinear filtering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextureImage {
     pub width: usize,
     pub height: usize,
@@ -224,7 +224,10 @@ pub struct LoweredMaterial {
     pub base_color: V3,
     pub roughness: f32,
     pub metallic: f32,
+    /// Normal-incidence reflectance of the dielectric surface.
     pub f0: f32,
+    pub transmission: f32,
+    pub ior: f32,
     pub emission: V3,
     pub base_color_tex: Option<usize>,
     pub metallic_roughness_tex: Option<usize>,
@@ -232,6 +235,8 @@ pub struct LoweredMaterial {
     pub normal_scale: f32,
     pub emissive_tex: Option<usize>,
     pub alpha_mode: AlphaMode,
+    /// Constant alpha of an [`AlphaMode::Mask`] cutout, multiplied by the base colour texture's.
+    pub alpha_factor: f32,
     pub sheen: f32,
     pub sss: f32,
     pub sss_radius: f32,
@@ -289,6 +294,7 @@ pub struct SurfaceSample {
     pub base_color: V3,
     pub roughness: f32,
     pub metallic: f32,
+    /// Normal-incidence reflectance of the dielectric surface.
     pub f0: f32,
     pub emission: V3,
     pub normal: V3,
@@ -296,6 +302,7 @@ pub struct SurfaceSample {
     pub sss: f32,
     pub sss_radius: f32,
     pub transmission: f32,
+    pub ior: f32,
 }
 
 /// Validation and evaluation errors returned by [`MaterialGraph`].
@@ -335,12 +342,23 @@ impl AsTexture for Arc<TextureImage> {
     }
 }
 
+/// An alpha cutout: surface points whose alpha is below `cutoff` are not there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlphaCutout {
+    pub cutoff: f32,
+    /// Constant alpha, multiplied by the texture's when there is one.
+    pub factor: f32,
+    /// Texture whose alpha channel is read at `TEXCOORD_0`.
+    pub texture: Option<usize>,
+}
+
 /// Typed DAG material graph inspired by Cycles' `ShaderGraph`.
 #[derive(Debug, Clone, Default)]
 pub struct MaterialGraph {
     pub name: String,
     pub nodes: Vec<MaterialNode>,
     pub output: Option<NodeRef>,
+    pub cutout: Option<AlphaCutout>,
 }
 
 impl MaterialGraph {
@@ -349,7 +367,16 @@ impl MaterialGraph {
             name: name.into(),
             nodes: Vec::new(),
             output: None,
+            cutout: None,
         }
+    }
+
+    /// Whether the output surface has a glass part.
+    pub(crate) fn transmits(&self) -> bool {
+        matches!(
+            self.output.and_then(|o| self.nodes.get(o.0)),
+            Some(MaterialNode::PrincipledBsdf { transmission, .. }) if *transmission > 0.0
+        )
     }
 
     pub fn push(&mut self, node: MaterialNode) -> NodeRef {
@@ -366,6 +393,11 @@ impl MaterialGraph {
     /// slots are present in `texture_count`, and static socket types match.
     pub fn validate(&self, texture_count: usize) -> Result<(), MaterialError> {
         let out = self.output.ok_or(MaterialError::MissingOutput)?;
+        if let Some(texture) = self.cutout.and_then(|c| c.texture) {
+            if texture >= texture_count {
+                return Err(MaterialError::MissingTexture(texture));
+            }
+        }
         let mut state = vec![0u8; self.nodes.len()]; // 0=unvisited, 1=visiting, 2=done
         let mut types = vec![None; self.nodes.len()];
         let out_ty = self.visit_check(out.0, texture_count, &mut state, &mut types)?;
@@ -545,10 +577,15 @@ impl MaterialGraph {
         else {
             return None;
         };
-        if *transmission > 0.0 {
-            return None;
-        }
         let (base_col, base_color_tex) = self.match_color_or_tex(*base_color)?;
+        // GPU shaders read cutout alpha from the base colour texture.
+        let (alpha_mode, alpha_factor) = match self.cutout {
+            None => (AlphaMode::Opaque, 1.0),
+            Some(c) if c.texture == base_color_tex => {
+                (AlphaMode::Mask { cutoff: c.cutoff }, c.factor)
+            }
+            Some(_) => return None,
+        };
         let (rough_val, rough_mr_tex) = self.match_float_or_channel(*roughness, ColorChannel::G)?;
         let (metal_val, metal_mr_tex) = match metallic {
             Some(m) => self.match_float_or_channel(*m, ColorChannel::B)?,
@@ -575,20 +612,22 @@ impl MaterialGraph {
             },
             None => (None, 1.0),
         };
-        let dielectric_f0 = ((*ior - 1.0) / (*ior + 1.0)).powi(2).clamp(0.01, 0.25);
-        let f0 = dielectric_f0 * (1.0 - metal_val) + base_col.lum().clamp(0.04, 1.0) * metal_val;
+        let f0 = ((*ior - 1.0) / (*ior + 1.0)).powi(2).clamp(0.01, 0.25);
         Some(LoweredMaterial {
             base_color: base_col,
             roughness: rough_val.clamp(0.02, 1.0),
             metallic: metal_val.clamp(0.0, 1.0),
             f0,
+            transmission: transmission.clamp(0.0, 1.0),
+            ior: ior.max(1.0),
             emission: emit_col,
             base_color_tex,
             metallic_roughness_tex,
             normal_tex,
             normal_scale,
             emissive_tex,
-            alpha_mode: AlphaMode::Opaque,
+            alpha_mode,
+            alpha_factor,
             sheen: sheen.clamp(0.0, 1.0),
             sss: sss.clamp(0.0, 1.0),
             sss_radius: sss_radius.max(0.0),
@@ -713,11 +752,15 @@ impl MaterialGraph {
             base: s.base_color,
             roughness: s.roughness,
             f0: s.f0,
+            metallic: s.metallic,
+            transmission: s.transmission,
+            ior: s.ior,
             glow: s.emission.lum().clamp(0.0, 4.0),
             grain: 0.0,
             sheen: s.sheen,
             sss: s.sss,
             sss_radius: s.sss_radius,
+            ..Material::default()
         })
     }
 
@@ -910,8 +953,7 @@ impl MaterialGraph {
                     },
                     None => normal.norm(),
                 };
-                let dielectric_f0 = ((*ior - 1.0) / (*ior + 1.0)).powi(2).clamp(0.01, 0.25);
-                let f0 = dielectric_f0 * (1.0 - metal) + base.lum().clamp(0.04, 1.0) * metal;
+                let f0 = ((*ior - 1.0) / (*ior + 1.0)).powi(2).clamp(0.01, 0.25);
                 Ok(SocketValue::Bsdf(SurfaceSample {
                     base_color: base,
                     roughness: rough,
@@ -923,6 +965,7 @@ impl MaterialGraph {
                     sss: sss.clamp(0.0, 1.0),
                     sss_radius: sss_radius.max(0.0),
                     transmission: transmission.clamp(0.0, 1.0),
+                    ior: ior.max(1.0),
                 }))
             }
         }

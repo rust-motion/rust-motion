@@ -1,6 +1,10 @@
-//! Instanced triangle meshes over a ground plane, lit by softboxes and a gradient sky.
+//! Instanced triangle meshes over a ground plane, lit by softboxes, local lights and a sky that
+//! is a gradient or an environment map.
 
 use crate::bvh::{Aabb, Bvh};
+use crate::dielectric;
+use crate::envmap::EnvMap;
+use crate::lights::Light;
 #[cfg(feature = "gpu")]
 use crate::material_graph::LoweredMaterial;
 use crate::material_graph::{MaterialGraph, TextureImage};
@@ -8,10 +12,12 @@ use crate::math::{v3, Affine, V3};
 use crate::rng::hash2;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy)]
+/// A flat surface description. Construct one from [`Material::default`] and override fields.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Material {
     pub base: V3,
     pub roughness: f32,
+    /// Normal-incidence reflectance of the dielectric surface.
     pub f0: f32,
     /// Light that leaks through thin, curved parts: a cheap stand-in for subsurface scattering.
     pub glow: f32,
@@ -24,7 +30,55 @@ pub struct Material {
     pub sss: f32,
     /// Mean free path / scattering radius for random-walk subsurface scattering (world units).
     pub sss_radius: f32,
+    /// Metal weight in `[0, 1]`: a metal reflects `base` as its specular colour and has no
+    /// diffuse part.
+    pub metallic: f32,
+    /// Fraction of the surface that behaves as glass, in `[0, 1]`. `base` tints the light that
+    /// passes through.
+    pub transmission: f32,
+    /// Index of refraction used by the glass part.
+    pub ior: f32,
+    /// Absorption coefficient per metre inside a glass solid (Beer-Lambert); zero is clear.
+    pub absorption: V3,
+    /// A glass surface with no volume behind it, such as a window pane: light passes straight
+    /// through without refracting or being absorbed.
+    pub thin_walled: bool,
+    /// Shows `base` as it is, taking no light from the scene.
+    pub unlit: bool,
 }
+
+impl Default for Material {
+    fn default() -> Self {
+        Material {
+            base: V3::splat(0.5),
+            roughness: 0.5,
+            f0: 0.04,
+            glow: 0.0,
+            grain: 0.0,
+            sheen: 0.0,
+            sss: 0.0,
+            sss_radius: 0.0,
+            metallic: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            absorption: V3::ZERO,
+            thin_walled: false,
+            unlit: false,
+        }
+    }
+}
+
+/// A shadow ray that was not blocked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Shadow {
+    /// Nothing in the way.
+    Clear,
+    /// Only glass in the way, which lets this fraction through.
+    Glass(V3),
+}
+
+/// Surfaces a shadow ray may cross before it counts as blocked.
+const MAX_SHADOW_INTERFACES: usize = 16;
 
 /// Trilinear value noise in [0, 1].
 fn noise(p: V3) -> f32 {
@@ -42,6 +96,12 @@ fn noise(p: V3) -> f32 {
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let x = |j, k| mix(at(0, j, k), at(1, j, k), tx);
     mix(mix(x(0, 0), x(1, 0), ty), mix(x(0, 1), x(1, 1), ty), tz)
+}
+
+/// Metal lets no light through: only the dielectric share of a surface can transmit.
+fn opaque_where_metal(mut material: Material) -> Material {
+    material.transmission *= 1.0 - material.metallic.clamp(0.0, 1.0);
+    material
 }
 
 fn grained(mut m: Material, p: V3) -> Material {
@@ -70,6 +130,7 @@ mod tests {
             sheen: 0.0,
             sss: 0.0,
             sss_radius: 0.0,
+            ..Material::default()
         };
         for p in [
             v3(0.0, 0.0, 0.0),
@@ -232,7 +293,15 @@ impl Mesh {
     }
 
     /// Returns (t, triangle, u, v) of the nearest hit, or the first one when `any` is set.
-    fn hit(&self, o: V3, d: V3, t_max: f32, any: bool) -> Option<(f32, usize, f32, f32)> {
+    /// Hits for which `accept(source triangle, u, v)` is false are passed through.
+    fn hit(
+        &self,
+        o: V3,
+        d: V3,
+        t_max: f32,
+        any: bool,
+        accept: impl Fn(u32, f32, f32) -> bool,
+    ) -> Option<(f32, usize, f32, f32)> {
         let mut best = None;
         self.bvh.walk(o, d, t_max, |first, count, mut t_max| {
             for (i, tri) in (first..).zip(&self.tris[first..first + count]) {
@@ -255,7 +324,7 @@ impl Mesh {
                     continue;
                 }
                 let t = tri.e2.dot(q) * inv;
-                if t > 0.0 && t < t_max {
+                if t > 0.0 && t < t_max && accept(tri.source, u, v) {
                     t_max = t;
                     best = Some((t, i, u, v));
                     if any {
@@ -278,6 +347,8 @@ pub(crate) struct Instance {
     /// Optional per-material-slot index into [`Scene::material_graphs`]. Empty for legacy
     /// procedural scenes so M1 golden digests and overhead stay unchanged.
     pub material_graphs: Vec<Option<usize>>,
+    /// Whether any slot is an alpha cutout, so that intersection has to test the texture.
+    pub has_cutout: bool,
 }
 
 /// A rectangular softbox infinitely far away, with a soft edge.
@@ -363,6 +434,11 @@ pub struct Environment {
     pub horizon: V3,
     pub boxes: Vec<Softbox>,
     pub(crate) weights: Vec<f32>,
+    /// An environment map that replaces the gradient sky.
+    pub map: Option<Arc<EnvMap>>,
+    /// The colour behind the scene: what a camera ray sees when it hits nothing. It lights
+    /// nothing and no surface reflects it. `None` shows the sky.
+    pub backdrop: Option<V3>,
 }
 
 impl Environment {
@@ -377,6 +453,24 @@ impl Environment {
             horizon,
             weights: power.iter().map(|p| p / total).collect(),
             boxes,
+            map: None,
+            backdrop: None,
+        }
+    }
+
+    /// Shows a flat colour behind the scene without changing how it is lit.
+    pub fn with_backdrop(self, colour: V3) -> Environment {
+        Environment {
+            backdrop: Some(colour),
+            ..self
+        }
+    }
+
+    /// Replaces the gradient sky with an environment map.
+    pub fn with_map(self, map: impl Into<Arc<EnvMap>>) -> Environment {
+        Environment {
+            map: Some(map.into()),
+            ..self
         }
     }
 
@@ -385,9 +479,12 @@ impl Environment {
         self.horizon.lerp(self.zenith, t)
     }
 
-    /// The sky alone, which is found by BSDF sampling only.
+    /// The sky alone: the environment map when there is one, else the gradient.
     pub fn sky_radiance(&self, w: V3) -> V3 {
-        self.sky(w)
+        match &self.map {
+            Some(map) => map.radiance(w),
+            None => self.sky(w),
+        }
     }
 
     /// The softboxes, which are also sampled directly, split into (lighting, reflection only).
@@ -431,6 +528,19 @@ pub struct Ground {
     pub gradient: V3,
 }
 
+impl Ground {
+    /// No ground plane: rays that miss the instances reach the sky.
+    pub fn none() -> Ground {
+        Ground {
+            // No ray reaches a plane this far down.
+            z: f32::NEG_INFINITY,
+            material: Material::default(),
+            other: V3::ZERO,
+            gradient: V3::ZERO,
+        }
+    }
+}
+
 pub struct Hit {
     pub t: f32,
     pub p: V3,
@@ -439,6 +549,8 @@ pub struct Hit {
     pub ns: V3,
     pub uv: [f32; 2],
     pub tangent: [f32; 4],
+    /// Whether the ray arrived on the side the triangle faces (from outside a closed solid).
+    pub front_face: bool,
     pub material_slot: u16,
     /// Direct surface emission from a [`MaterialGraph`] (zero for legacy flat materials).
     pub emission: V3,
@@ -453,6 +565,10 @@ pub struct Scene {
     pub(crate) textures: Vec<Arc<TextureImage>>,
     pub ground: Ground,
     pub env: Environment,
+    /// Local lights, sampled from every surface point.
+    pub lights: Vec<Light>,
+    /// Whether any instance has a glass part.
+    transmissive: bool,
 }
 
 pub struct SceneBuilder {
@@ -460,6 +576,7 @@ pub struct SceneBuilder {
     instances: Vec<Instance>,
     material_graphs: Vec<MaterialGraph>,
     textures: Vec<Arc<TextureImage>>,
+    lights: Vec<Light>,
 }
 
 impl Default for SceneBuilder {
@@ -475,7 +592,12 @@ impl SceneBuilder {
             instances: Vec::new(),
             material_graphs: Vec::new(),
             textures: Vec::new(),
+            lights: Vec::new(),
         }
+    }
+    /// Adds a local light.
+    pub fn light(&mut self, light: Light) {
+        self.lights.push(light);
     }
     pub fn mesh(&mut self, data: MeshData) -> usize {
         self.meshes.push(Mesh::new(data));
@@ -524,9 +646,26 @@ impl SceneBuilder {
             to_object: to_world.inverse(),
             materials,
             material_graphs,
+            has_cutout: false,
         });
     }
-    pub fn finish(self, ground: Ground, env: Environment) -> Scene {
+    pub fn finish(mut self, ground: Ground, env: Environment) -> Scene {
+        let graphs = &self.material_graphs;
+        for inst in &mut self.instances {
+            inst.has_cutout = inst
+                .material_graphs
+                .iter()
+                .flatten()
+                .any(|&g| graphs.get(g).is_some_and(|g| g.cutout.is_some()));
+        }
+        let transmissive = self.instances.iter().any(|inst| {
+            inst.materials.iter().any(|m| m.transmission > 0.0)
+                || inst
+                    .material_graphs
+                    .iter()
+                    .flatten()
+                    .any(|&g| graphs.get(g).is_some_and(MaterialGraph::transmits))
+        });
         let boxes: Vec<Aabb> = self
             .instances
             .iter()
@@ -551,6 +690,8 @@ impl SceneBuilder {
             textures: self.textures,
             ground,
             env,
+            lights: self.lights,
+            transmissive,
         }
     }
 }
@@ -595,6 +736,53 @@ impl Scene {
     ) -> Option<LoweredMaterial> {
         let gid = inst.material_graphs.get(slot).copied().flatten()?;
         self.material_graphs.get(gid)?.lower_principled()
+    }
+
+    /// Whether any surface in the scene lets light through.
+    pub fn has_transmission(&self) -> bool {
+        self.transmissive || self.ground.material.transmission > 0.0
+    }
+
+    /// Whether any surface in the scene has an alpha cutout.
+    pub fn has_cutouts(&self) -> bool {
+        self.instances.iter().any(|i| i.has_cutout)
+    }
+
+    /// Whether a light sample at a surface shares its weight with a bounced ray: there is an
+    /// environment map with light in it, or an area light.
+    pub(crate) fn bounced_rays_find_lights(&self) -> bool {
+        self.env.map.as_ref().is_some_and(|map| map.has_light())
+            || self.lights.iter().any(Light::hittable)
+    }
+
+    /// Whether the alpha cutout of a slot keeps the point `(u, v)` of source triangle `tri`.
+    fn keeps(&self, inst: &Instance, mesh: &Mesh, tri: u32, u: f32, v: f32) -> bool {
+        if !inst.has_cutout {
+            return true;
+        }
+        let (idx, slot) = mesh.data.tris[tri as usize];
+        let Some(cutout) = inst
+            .material_graphs
+            .get(slot as usize)
+            .copied()
+            .flatten()
+            .and_then(|g| self.material_graphs.get(g))
+            .and_then(|g| g.cutout)
+        else {
+            return true;
+        };
+        let mut alpha = cutout.factor;
+        if let Some(texture) = cutout.texture.and_then(|t| self.textures.get(t)) {
+            if mesh.data.uv.len() == mesh.data.pos.len() {
+                let [a, b, c] = idx.map(|i| mesh.data.uv[i as usize]);
+                let w = 1.0 - u - v;
+                alpha *= texture.sample(
+                    a[0] * w + b[0] * u + c[0] * v,
+                    a[1] * w + b[1] * u + c[1] * v,
+                )[3];
+            }
+        }
+        alpha >= cutout.cutoff
     }
 
     /// Returns the stable name of each instance in order.
@@ -664,7 +852,9 @@ impl Scene {
                 let id = self.tlas.order[i] as usize;
                 let inst = &self.instances[id];
                 let (lo, ld) = (inst.to_object.point(o), inst.to_object.vector(d));
-                if let Some((t, tri, u, v)) = self.meshes[inst.mesh].hit(lo, ld, t_max, false) {
+                let mesh = &self.meshes[inst.mesh];
+                let accept = |tri, u, v| self.keeps(inst, mesh, tri, u, v);
+                if let Some((t, tri, u, v)) = mesh.hit(lo, ld, t_max, false, accept) {
                     t_max = t;
                     best = Some((t, id, tri, u, v));
                 }
@@ -681,7 +871,10 @@ impl Scene {
             let n = mesh.data.nrm[i0] * w0 + mesh.data.nrm[i1] * u + mesh.data.nrm[i2] * v;
             let mut ng = inst.to_object.transpose_vector(tri.e1.cross(tri.e2)).norm();
             let mut ns = inst.to_object.transpose_vector(n).norm();
-            if ng.dot(d) > 0.0 {
+            // A mirrored instance turns its triangles inside out.
+            let facing = ng.dot(d) <= 0.0;
+            let front_face = facing == (inst.to_world.determinant() >= 0.0);
+            if !facing {
                 ng = -ng;
             }
             if ns.dot(ng) < 0.0 {
@@ -727,6 +920,9 @@ impl Scene {
                         material.base = sample.base_color;
                         material.roughness = sample.roughness;
                         material.f0 = sample.f0;
+                        material.metallic = sample.metallic;
+                        material.transmission = sample.transmission;
+                        material.ior = sample.ior;
                         material.glow = 0.0;
                         material.sheen = sample.sheen;
                         material.sss = sample.sss;
@@ -747,9 +943,10 @@ impl Scene {
                 ns,
                 uv,
                 tangent,
+                front_face,
                 material_slot: slot,
                 emission,
-                material,
+                material: opaque_where_metal(material),
             });
         }
         if t_ground < f32::MAX {
@@ -767,24 +964,32 @@ impl Scene {
                 ns: n,
                 uv: [p.x, p.y],
                 tangent: [1.0, 0.0, 0.0, 1.0],
+                front_face: d.z <= 0.0,
                 material_slot: 0,
                 emission: V3::ZERO,
-                material: grained(material, p),
+                material: opaque_where_metal(grained(material, p)),
             });
         }
         None
     }
 
     pub fn occluded(&self, o: V3, d: V3) -> bool {
-        if d.z < 0.0 && o.z > self.ground.z {
+        self.occluded_within(o, d, f32::MAX)
+    }
+
+    /// Whether anything lies on the ray closer than `max_t`.
+    pub fn occluded_within(&self, o: V3, d: V3, max_t: f32) -> bool {
+        if d.z < 0.0 && o.z > self.ground.z && (self.ground.z - o.z) / d.z < max_t {
             return true;
         }
         let mut blocked = false;
-        self.tlas.walk(o, d, f32::MAX, |first, count, t_max| {
+        self.tlas.walk(o, d, max_t, |first, count, t_max| {
             for i in first..first + count {
                 let inst = &self.instances[self.tlas.order[i] as usize];
                 let (lo, ld) = (inst.to_object.point(o), inst.to_object.vector(d));
-                if self.meshes[inst.mesh].hit(lo, ld, t_max, true).is_some() {
+                let mesh = &self.meshes[inst.mesh];
+                let accept = |tri, u, v| self.keeps(inst, mesh, tri, u, v);
+                if mesh.hit(lo, ld, t_max, true, accept).is_some() {
                     blocked = true;
                     return -1.0;
                 }
@@ -792,5 +997,61 @@ impl Scene {
             t_max
         });
         blocked
+    }
+
+    /// The fraction of light that reaches `o` along `d` from `max_t` away.
+    ///
+    /// Glass is treated as letting light straight through, tinted and dimmed by its reflectance
+    /// and absorption, which leaves out refraction and caustics.
+    pub fn transmittance(&self, o: V3, d: V3, max_t: f32) -> V3 {
+        match self.shadow(o, d, max_t) {
+            Some(Shadow::Clear) => V3::splat(1.0),
+            Some(Shadow::Glass(pass)) => pass,
+            None => V3::ZERO,
+        }
+    }
+
+    /// What a shadow ray finds before `max_t`. `None` means it is blocked.
+    pub(crate) fn shadow(&self, o: V3, d: V3, max_t: f32) -> Option<Shadow> {
+        if !self.has_transmission() {
+            return (!self.occluded_within(o, d, max_t)).then_some(Shadow::Clear);
+        }
+        let mut through = V3::splat(1.0);
+        let mut crossed = false;
+        let (mut origin, mut left) = (o, max_t);
+        for _ in 0..MAX_SHADOW_INTERFACES {
+            let found = self.intersect(origin, d).filter(|hit| hit.t < left);
+            let Some(hit) = found else {
+                return Some(if crossed {
+                    Shadow::Glass(through)
+                } else {
+                    Shadow::Clear
+                });
+            };
+            let m = hit.material;
+            if m.transmission <= 0.0 {
+                return None;
+            }
+            let cos = d.dot(hit.ns).abs();
+            let mut reflectance = dielectric::fresnel(cos, 1.0 / m.ior.max(1.0));
+            if m.thin_walled {
+                reflectance = dielectric::thin_pane_fresnel(reflectance);
+                through *= m.base;
+            } else if hit.front_face {
+                through *= m.base;
+            } else {
+                // The ray was inside the solid it is now leaving.
+                through *= dielectric::absorb(m.absorption, hit.t);
+            }
+            through *= m.transmission.min(1.0) * (1.0 - reflectance);
+            crossed = true;
+            if through.max_comp() <= 1e-4 {
+                return None;
+            }
+            let step = 1e-4 + hit.t * 2e-6;
+            origin = hit.p - hit.ng * step;
+            left -= hit.t;
+        }
+        None
     }
 }

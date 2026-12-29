@@ -374,14 +374,24 @@ pub fn compile_timeline_frame(
     let dist = offset.len().max(1e-4);
     let base_around = libm::atan2f(offset.x, offset.z);
     let base_above = libm::asinf((offset.y / dist).clamp(-1.0, 1.0));
-    let new_dist = (dist * cam_dist_scale.max(0.25)).max(0.5);
+    // A move brings the camera no closer than 0.5 and tilts it no further than 1.35 radians,
+    // unless it starts there: a small scene and a top view keep their framing.
+    let closest = if dist >= 0.5 { 0.5 } else { dist * 0.25 };
+    let new_dist = (dist * cam_dist_scale.max(0.25)).max(closest);
     let new_around = base_around + cam_around_deg.to_radians();
-    let new_above = (base_above + cam_above_deg.to_radians()).clamp(-1.35, 1.35);
+    let tilt = base_above.abs().max(1.35);
+    let new_above = (base_above + cam_above_deg.to_radians()).clamp(-tilt, tilt);
     let (sa, ca) = (libm::sinf(new_around), libm::cosf(new_around));
     let (se, ce) = (libm::sinf(new_above), libm::cosf(new_above));
     let mut camera = CameraPose::from(base_camera);
     camera.eye = camera.target + v3(sa * ce * new_dist, se * new_dist, ca * ce * new_dist);
     camera.focus = new_dist;
+    // The camera turns about the vertical as a whole. Without its up direction turning too, a
+    // view from straight above would not change.
+    let turn = cam_around_deg.to_radians();
+    let (st, ct) = (libm::sinf(turn), libm::cosf(turn));
+    let up = camera.up;
+    camera.up = v3(up.x * ct + up.z * st, up.y, up.z * ct - up.x * st);
 
     Ok(EvaluatedFrame {
         frame,

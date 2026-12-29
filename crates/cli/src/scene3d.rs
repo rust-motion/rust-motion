@@ -9,7 +9,7 @@
 
 use crate::args::{
     Scene3dBackend, Scene3dCameraMove, Scene3dCommands, Scene3dPreset, Scene3dRenderArgs,
-    Scene3dTier, Scene3dToneMap, EXIT_GENERAL_ERROR, EXIT_VALIDATION_ERROR,
+    Scene3dRenderer, Scene3dTier, Scene3dToneMap, EXIT_GENERAL_ERROR, EXIT_VALIDATION_ERROR,
 };
 use crate::scene_document;
 use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
@@ -17,14 +17,15 @@ use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
 use rust_motion_raytrace::FrameState;
 use rust_motion_raytrace::{
     analyze_rgb, art, parse_any_document, render_artwork, Artwork, CameraMotion, CameraMove,
-    DocumentError, DocumentFamily, ExtDocument, FrameReport, ParsedDocument, SampleOverrides, Shot,
-    Tier, Timeline, ToneMap,
+    DocumentError, DocumentFamily, EnvMap, ExtDocument, FrameReport, ParsedDocument,
+    SampleOverrides, Shot, Tier, Timeline, ToneMap,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(feature = "gpu")]
@@ -190,7 +191,7 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
         scale: args.scale,
         width: args.width,
         height: args.height,
-        tonemap: Some(tonemap_of(args.tonemap)),
+        tonemap: Some(tonemap_or_neutral(args.tonemap)),
         exposure: None,
         multi_ggx: args.multi_ggx.then_some(true),
         shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
@@ -213,6 +214,9 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
             args.seed.unwrap_or(artwork.seed),
         );
         validate_render_budget(rw, rh)?;
+        if let Some(map) = &args.env_map {
+            apply_env_map(&mut artwork, map, args)?;
+        }
         artwork.grade.exposure *= args.exposure;
         artwork.camera.aperture *= args.aperture;
         let (rendered, device_label) = match args.backend {
@@ -254,6 +258,9 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
                 args.seed.unwrap_or(artwork.seed),
             );
             validate_render_budget(rw, rh)?;
+            if let Some(map) = &args.env_map {
+                apply_env_map(&mut artwork, map, args)?;
+            }
             artwork.grade.exposure *= args.exposure;
             artwork.camera.aperture *= args.aperture;
             let (rendered, device_label) = match args.backend {
@@ -288,6 +295,12 @@ fn run_inspect(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dF
             Ok(())
         }
         ParsedDocument::Gpu(ext) => {
+            if args.env_map.is_some() {
+                return Err(Scene3dFailure::validation(
+                    ENV_MAP_NEEDS_PATH_TRACER,
+                    "invalid_value",
+                ));
+            }
             run_inspect_gpu_doc(args, *ext, name, tier, overrides, started, json_mode)
         }
     }
@@ -315,7 +328,7 @@ fn run_inspect_gpu_preset(
         seed,
         exposure: args.exposure,
         denoise: is_toy_preset(preset) && args.denoise,
-        tonemap: tonemap_of(args.tonemap),
+        tonemap: tonemap_or_neutral(args.tonemap),
     };
     let session = GpuSession::for_preset(gpu_preset_of(preset)).map_err(gpu_failure)?;
     let state = FrameState::default();
@@ -364,7 +377,7 @@ fn run_inspect_gpu_doc(
         exposure: args.exposure,
         denoise: matches!(doc.family, DocumentFamily::Toys | DocumentFamily::Megacity)
             && args.denoise,
-        tonemap: tonemap_of(args.tonemap),
+        tonemap: tonemap_or_neutral(args.tonemap),
     };
     let session = GpuSession::for_document(&doc).map_err(gpu_failure)?;
     let state = FrameState::default();
@@ -549,7 +562,13 @@ fn tonemap_of(t: Scene3dToneMap) -> ToneMap {
         Scene3dToneMap::Neutral => ToneMap::Neutral,
         Scene3dToneMap::Agx => ToneMap::Agx,
         Scene3dToneMap::AgxPunchy => ToneMap::AgxPunchy,
+        Scene3dToneMap::Standard => ToneMap::Standard,
     }
+}
+
+/// The curve of a render that has none of its own.
+fn tonemap_or_neutral(tonemap: Option<Scene3dToneMap>) -> ToneMap {
+    tonemap.map_or(ToneMap::Neutral, tonemap_of)
 }
 
 fn round_even(n: usize) -> usize {
@@ -643,8 +662,29 @@ fn validate_render_args(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> 
             "invalid_value",
         ));
     }
+    if args
+        .env_intensity
+        .is_some_and(|v| !v.is_finite() || v < 0.0)
+    {
+        return Err(Scene3dFailure::validation(
+            "--env-intensity must be a finite value >= 0",
+            "invalid_value",
+        ));
+    }
+    if args.env_rotation.is_some_and(|v| !v.is_finite()) {
+        return Err(Scene3dFailure::validation(
+            "--env-rotation must be a finite number of degrees",
+            "invalid_value",
+        ));
+    }
     if let Some(preset) = args.preset {
         if is_gpu_preset(preset) {
+            if args.env_map.is_some() {
+                return Err(Scene3dFailure::validation(
+                    ENV_MAP_NEEDS_PATH_TRACER,
+                    "invalid_value",
+                ));
+            }
             if args.noise.is_some()
                 || args.depth.is_some()
                 || args.multi_ggx
@@ -1234,9 +1274,22 @@ fn encode_sequence_to_mp4(
         .map_err(|e| Scene3dFailure::io(format!("MP4 finalize failed: {e}")))
 }
 
+/// Version 2 documents and presets have no preview renderer.
+fn refuse_preview_renderer(args: &Scene3dRenderArgs) -> Result<(), Scene3dFailure> {
+    if args.renderer == Some(Scene3dRenderer::Preview) {
+        return Err(Scene3dFailure::validation(
+            "--renderer preview draws version 1 scene documents; version 2 documents and presets \
+             are path traced",
+            "invalid_value",
+        ));
+    }
+    Ok(())
+}
+
 fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFailure> {
     validate_render_args(args)?;
     if let Some(preset) = args.preset {
+        refuse_preview_renderer(args)?;
         if is_gpu_preset(preset) {
             return run_gpu_preset_render(args, preset, json_mode);
         }
@@ -1248,8 +1301,12 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
     let text = fs::read_to_string(path)
         .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
     if !scene_document::is_path_tracer_document(&text) {
-        return run_still_render(args, path, &text, json_mode);
+        return match args.renderer {
+            Some(Scene3dRenderer::Path) => run_scene_path_render(args, path, &text, json_mode),
+            _ => run_still_render(args, path, &text, json_mode),
+        };
     }
+    refuse_preview_renderer(args)?;
     let (raw_text, parsed) = read_document(path)?;
     let name = path
         .file_stem()
@@ -1275,10 +1332,17 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
                 &raw_text,
                 timeline,
                 build_elapsed,
+                WorldUp::Camera,
                 json_mode,
             )
         }
         ParsedDocument::Gpu(ext) => {
+            if args.env_map.is_some() {
+                return Err(Scene3dFailure::validation(
+                    ENV_MAP_NEEDS_PATH_TRACER,
+                    "invalid_value",
+                ));
+            }
             if args.noise.is_some()
                 || args.depth.is_some()
                 || args.multi_ggx
@@ -1309,6 +1373,50 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
     }
 }
 
+/// Path traces a version 1 scene document: a still, a frame sequence or a video.
+fn run_scene_path_render(
+    args: &Scene3dRenderArgs,
+    path: &Path,
+    text: &str,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    if args.aperture != 1.0 {
+        return Err(Scene3dFailure::validation(
+            "--aperture has no effect on a version 1 scene document, whose camera has no lens",
+            "invalid_value",
+        ));
+    }
+    if args.denoise && args.backend == Scene3dBackend::Cpu {
+        return Err(Scene3dFailure::validation(
+            "--denoise needs --backend gpu-bvh or metal-rt",
+            "invalid_value",
+        ));
+    }
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
+    let build_start = Instant::now();
+    let scene = scene_document::path_scene(text, scene_document::scene_folder(path))
+        .map_err(scene_failure)?;
+    let timeline = build_effective_timeline(None, args);
+    run_cpu_render_inner(
+        args,
+        scene.artwork,
+        name.to_string(),
+        &scene.source_tag,
+        timeline,
+        build_start.elapsed(),
+        WorldUp::Z,
+        json_mode,
+    )
+}
+
+fn scene_failure(failure: scene_document::DrawError) -> Scene3dFailure {
+    Scene3dFailure {
+        exit_code: EXIT_VALIDATION_ERROR,
+        message: failure.message,
+        code: failure.code,
+    }
+}
+
 /// Draws a version 1 scene document to one PNG with the CPU rasterizer.
 fn run_still_render(
     args: &Scene3dRenderArgs,
@@ -1317,10 +1425,12 @@ fn run_still_render(
     json_mode: bool,
 ) -> Result<(), Scene3dFailure> {
     // Every other option belongs to the path tracer, so none may differ from its default.
-    if *args != Scene3dRenderArgs::plain(args.document.clone(), args.out.clone()) {
+    let mut plain = Scene3dRenderArgs::plain(args.document.clone(), args.out.clone());
+    plain.renderer = args.renderer;
+    if *args != plain {
         return Err(Scene3dFailure::validation(
-            "a version 1 scene document takes only --out; the other render options are for \
-             version 2 documents and presets",
+            "the preview of a version 1 scene document takes only --out; the other render \
+             options need --renderer path",
             "invalid_value",
         ));
     }
@@ -1342,13 +1452,8 @@ fn run_still_render(
             "invalid_value",
         ));
     }
-    let picture = scene_document::draw(text, scene_document::scene_folder(path), None).map_err(
-        |failure| Scene3dFailure {
-            exit_code: EXIT_VALIDATION_ERROR,
-            message: failure.message,
-            code: failure.code,
-        },
-    )?;
+    let picture = scene_document::draw(text, scene_document::scene_folder(path), None)
+        .map_err(scene_failure)?;
     // Drawn before anything is written, so a refused scene leaves an existing file as it was.
     ensure_parent_dir(&out)?;
     fs::write(&out, &picture.png)
@@ -1488,11 +1593,7 @@ impl AnimBackendSession {
                         &grade,
                         *denoise,
                     )
-                    .map_err(|msg| Scene3dFailure {
-                        exit_code: EXIT_GENERAL_ERROR,
-                        message: msg.to_string(),
-                        code: Some("material_graph_unsupported"),
-                    })?;
+                    .map_err(gpu_render_failure)?;
                 Ok(rust_motion_raytrace::Rendered {
                     rgb: out.rgb,
                     width: out.width,
@@ -1637,21 +1738,13 @@ fn render_scene_gpu_bvh(
             let session = GpuBvhSession::new(AccelBackend::GpuBvh).map_err(gpu_failure)?;
             session
                 .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
-                .map_err(|msg| Scene3dFailure {
-                    exit_code: EXIT_GENERAL_ERROR,
-                    message: msg.to_string(),
-                    code: Some("material_graph_unsupported"),
-                })?
+                .map_err(gpu_render_failure)?
         }
         Scene3dBackend::Optix => {
             let session = GpuBvhSession::new(AccelBackend::Optix).map_err(gpu_failure)?;
             session
                 .try_render_scene(&artwork.scene, &artwork.camera, &settings, &grade, denoise)
-                .map_err(|msg| Scene3dFailure {
-                    exit_code: EXIT_GENERAL_ERROR,
-                    message: msg.to_string(),
-                    code: Some("material_graph_unsupported"),
-                })?
+                .map_err(gpu_render_failure)?
         }
         Scene3dBackend::Cpu => unreachable!(),
     };
@@ -1681,6 +1774,27 @@ fn render_scene_gpu_bvh(
     })
 }
 
+const ENV_MAP_NEEDS_PATH_TRACER: &str =
+    "--env-map applies to CPU path-traced documents, hearts and quill";
+
+/// Puts the `--env-map` image around the scene, and returns what identifies it.
+fn apply_env_map(
+    artwork: &mut Artwork,
+    path: &Path,
+    args: &Scene3dRenderArgs,
+) -> Result<String, Scene3dFailure> {
+    let bytes = fs::read(path)
+        .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
+    let mut map = EnvMap::load(path)
+        .map_err(|e| Scene3dFailure::validation(e.to_string(), "invalid_value"))?;
+    let degrees = args.env_rotation.unwrap_or(0.0);
+    map.intensity = args.env_intensity.unwrap_or(1.0);
+    map.rotation = degrees.to_radians();
+    let tag = format!("env-map:{}:{}:{degrees}", sha256_hex(&bytes), map.intensity);
+    artwork.scene.env.map = Some(Arc::new(map));
+    Ok(tag)
+}
+
 fn run_cpu_preset_render(
     args: &Scene3dRenderArgs,
     preset: Scene3dPreset,
@@ -1701,8 +1815,18 @@ fn run_cpu_preset_render(
         &format!("preset:{name}"),
         timeline,
         build_elapsed,
+        WorldUp::Camera,
         json_mode,
     )
+}
+
+/// Which way is up in the world of an artwork, for camera moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorldUp {
+    /// Camera moves apply to the camera as it is (version 2 documents and presets).
+    Camera,
+    /// +Z, the world of a version 1 scene document.
+    Z,
 }
 
 fn run_cpu_render_inner(
@@ -1712,11 +1836,18 @@ fn run_cpu_render_inner(
     source_tag: &str,
     timeline: Option<Timeline>,
     build_elapsed: std::time::Duration,
+    world_up: WorldUp,
     json_mode: bool,
 ) -> Result<(), Scene3dFailure> {
     let started = Instant::now();
     artwork.grade.exposure *= args.exposure;
     artwork.camera.aperture *= args.aperture;
+    // The map is part of what a resumed animation must match, so it joins the source tag.
+    let source_tag = match &args.env_map {
+        Some(path) => format!("{source_tag}\n{}", apply_env_map(&mut artwork, path, args)?),
+        None => source_tag.to_string(),
+    };
+    let source_tag = source_tag.as_str();
 
     let tier = tier_of(args.tier);
     let overrides = SampleOverrides {
@@ -1726,7 +1857,7 @@ fn run_cpu_render_inner(
         scale: args.scale,
         width: args.width,
         height: args.height,
-        tonemap: Some(tonemap_of(args.tonemap)),
+        tonemap: args.tonemap.map(tonemap_of),
         exposure: None,
         multi_ggx: args.multi_ggx.then_some(true),
         shadow_terminator: (args.shadow_terminator > 0.0).then_some(args.shadow_terminator),
@@ -1878,7 +2009,7 @@ fn run_cpu_render_inner(
         use_denoise,
         overrides.depth,
         overrides.noise,
-        tonemap_of(args.tonemap),
+        args.tonemap.map_or(artwork.grade.tonemap, tonemap_of),
         args.multi_ggx,
         args.shadow_terminator,
         &tl,
@@ -1910,7 +2041,10 @@ fn run_cpu_render_inner(
     // Build reusable backend session (and pre-flattened BVH for gpu-bvh) ONCE per animation.
     let mut anim_session = AnimBackendSession::new(args.backend, &artwork, use_denoise)?;
 
-    let base_cam = artwork.camera;
+    let base_cam = match world_up {
+        WorldUp::Camera => artwork.camera,
+        WorldUp::Z => rust_motion_raytrace::scene_document::to_timeline_camera(artwork.camera),
+    };
     let mut rendered_count = 0u32;
     let mut skipped_count = 0u32;
     let render_start = Instant::now();
@@ -1932,7 +2066,11 @@ fn run_cpu_render_inner(
         let evaluated =
             rust_motion_raytrace::compile_timeline_frame(&tl, frame, base_cam, &node_names)
                 .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
-        artwork.camera = evaluated.camera.into();
+        let camera = evaluated.camera.into();
+        artwork.camera = match world_up {
+            WorldUp::Camera => camera,
+            WorldUp::Z => rust_motion_raytrace::scene_document::from_timeline_camera(camera),
+        };
         let moved = rust_motion_raytrace::apply_evaluated_nodes(
             &mut artwork.scene,
             &base_transforms,
@@ -2115,6 +2253,19 @@ fn gpu_failure(error: GpuError) -> Scene3dFailure {
     }
 }
 
+/// A scene that `gpu-bvh` cannot draw keeps the code it had; other failures are GPU failures.
+#[cfg(feature = "gpu")]
+fn gpu_render_failure(error: GpuError) -> Scene3dFailure {
+    match error {
+        GpuError::Unsupported(message) => Scene3dFailure {
+            exit_code: EXIT_GENERAL_ERROR,
+            message: message.to_string(),
+            code: Some("material_graph_unsupported"),
+        },
+        other => gpu_failure(other),
+    }
+}
+
 #[cfg(feature = "gpu")]
 fn run_gpu_preset_render(
     args: &Scene3dRenderArgs,
@@ -2200,7 +2351,7 @@ fn run_gpu_common(
         scale: args.scale,
         width: args.width,
         height: args.height,
-        tonemap: Some(tonemap_of(args.tonemap)),
+        tonemap: Some(tonemap_or_neutral(args.tonemap)),
         exposure: None,
         multi_ggx: None,
         shadow_terminator: None,
@@ -2223,7 +2374,7 @@ fn run_gpu_common(
         seed,
         exposure: args.exposure,
         denoise,
-        tonemap: tonemap_of(args.tonemap),
+        tonemap: tonemap_or_neutral(args.tonemap),
     };
     let session = match &kind {
         GpuRenderKind::Preset(p) => GpuSession::for_preset(*p),
@@ -2335,7 +2486,7 @@ fn run_gpu_common(
         denoise,
         None,
         None,
-        tonemap_of(args.tonemap),
+        tonemap_or_neutral(args.tonemap),
         false,
         0.0,
         &tl,

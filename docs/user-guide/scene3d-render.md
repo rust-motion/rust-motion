@@ -104,6 +104,41 @@ cargo run -p rust-motion-cli --features gpu -- scene3d render examples/3d/dioram
   --spp 32 --denoise --tonemap agx-punchy -o out/diorama-v4.png
 ```
 
+## Materials, lights and environment
+
+The path tracer draws the same scene on `cpu`, `gpu-bvh` and `metal-rt`, and tests compare the
+GPU backends with the CPU reference.
+
+| Feature | What it does | How a scene gets it |
+|---|---|---|
+| Glass | Rough dielectric with refraction, total internal reflection, highlights from the lights and absorption inside a solid; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
+| Metal | Reflects its own colour, without a diffuse layer; opaque whatever its transmission | `Material::metallic`; glTF `metallicFactor` |
+| Cutout | Points whose alpha is below the cutoff are not there, for camera and shadow rays | `MaterialGraph::cutout`; glTF `alphaMode: MASK` |
+| Unlit | Shows the base colour as it is | `Material::unlit` |
+| Local lights | Point, spot, directional and rectangular area lights | `SceneBuilder::light` |
+| Environment map | Replaces the gradient sky and is importance sampled | `--env-map`, or `Environment::with_map` |
+
+Version 2 documents do not have words for glass, cutouts or local lights yet. They come from glTF
+files and the Rust API.
+
+`--env-map` takes an equirectangular image for `hearts`, `quill` and version 2 CPU documents, up
+to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG or JPEG is decoded
+from sRGB. +Z is up, the top row is the zenith and the middle column looks along +Y.
+`--env-intensity` multiplies the map and `--env-rotation` turns it about the up axis, in degrees.
+The softboxes of the look stay in the scene.
+
+```bash
+cargo run --release -p rust-motion-cli -- scene3d render --preset hearts \
+  --env-map sky.hdr --env-intensity 0.6 --env-rotation 90 -o out/hearts-sky.png
+```
+
+Limits: shadows through glass are straight and tinted, so there are no caustics; glass solids are
+taken to be closed and not nested in one another; `alphaMode: BLEND` is not traced. A glTF
+material with a `transmissionTexture` stays opaque, and a file that requires
+`KHR_materials_transmission` for one is refused. On Windows without a GPU driver, `gpu-bvh` runs
+on the software adapter (WARP), which cannot compile glass, environment maps or cutouts; use
+`--backend cpu` there.
+
 ## Quick start
 
 From the repository root:
@@ -149,7 +184,8 @@ cargo run --release -p rust-motion-cli --features gpu -- scene3d render --preset
 (`sketch`, `preview`, `final`) is a host setting; it is never stored in a document.
 
 These options apply to version 2 documents and presets. The same command also draws version 1
-[scene documents](scene3d-documents.md) with the CPU rasterizer, and those take only `--out`.
+[scene documents](scene3d-documents.md) with the CPU rasterizer, which takes only `--out`; with
+`--renderer path` they are [path traced](scene3d-documents.md#path-tracing) and take these options.
 
 ### Tiers and measured speed
 
@@ -291,6 +327,9 @@ Other typed codes: `missing_field`, `invalid_value`, `invalid_color`, `duplicate
 
 Implemented:
 
+- Glass, metals, cutouts, local lights and environment maps on all three path-tracing backends
+  (see [Materials, lights and environment](#materials-lights-and-environment)).
+
 - `rust-motion-raytrace`: CPU reference path tracer (GGX coat + Lambert, softbox NEE/MIS,
   thin-lens camera), post, M1 document parser, `hearts`/`quill` artworks, and behind the optional
   `gpu` feature the four wgpu SDF tracer presets (jelly, glass, cluster, creature).
@@ -327,7 +366,8 @@ All four GPU SDF artworks now have editable coordinate-free version 2 JSON docum
 - [`examples/3d/cyberdeck.json`](../../examples/3d/cyberdeck.json) — `cyberdeck` (`crt_retro`:
   3D wireframe corridor, volumetric cumulus clouds, 8 live curved CRT monitors and backlit console)
 
-`scene3d render` also accepts `--tonemap neutral|agx|agx-punchy` (Blender 4.x AgX) across all
+`scene3d render` also accepts `--tonemap neutral|agx|agx-punchy|standard` (Blender 4.x AgX;
+`standard` applies no curve, and is the default for a version 1 scene document) across all
 renderers, plus `--multi-ggx` and `--shadow-terminator <0..1>` on the CPU path tracer. Tier-scaled
 MP4 outputs automatically round odd dimensions up to even values for H.264 YUV420.
 

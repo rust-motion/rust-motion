@@ -80,6 +80,27 @@ impl MediaRoot {
         }
     }
 
+    /// Where a new file named by `path` goes: its folder is resolved as [`MediaRoot::resolve`]
+    /// does, and has to exist. The file itself need not. Something may already be there, so the
+    /// caller has to create the file without overwriting.
+    ///
+    /// # Errors
+    ///
+    /// The path names no file or leaves the folder, or its folder cannot be resolved.
+    pub fn resolve_new(&self, path: &str) -> Result<PathBuf, MediaRootError> {
+        let path = Path::new(path);
+        if holds_a_path_in_a_name(path) {
+            return Err(MediaRootError::Outside);
+        }
+        let name = path.file_name().ok_or(MediaRootError::Outside)?;
+        let folder = path
+            .parent()
+            .and_then(Path::to_str)
+            .filter(|folder| !folder.is_empty())
+            .unwrap_or(".");
+        Ok(self.resolve(folder)?.join(name))
+    }
+
     /// `path` relative to the folder, judged by its text alone; `None` when it leaves the folder.
     fn below(&self, path: &Path) -> Option<PathBuf> {
         if path.is_absolute() {
@@ -379,6 +400,46 @@ mod tests {
         }
         let missing = root.resolve("sub/missing");
         assert!(matches!(missing, Err(MediaRootError::Io(_))), "{missing:?}");
+    }
+
+    #[test]
+    fn a_media_root_places_a_new_file_only_in_its_folders() {
+        let (_base, root) = rooted();
+        assert_eq!(
+            root.resolve_new("new.png").unwrap(),
+            root.path().join("new.png")
+        );
+        assert_eq!(
+            root.resolve_new("sub/new.png").unwrap(),
+            root.path().join("sub").join("new.png")
+        );
+        for path in ["../outside/new.png", "..", "", "sub/.."] {
+            assert!(root.resolve_new(path).is_err(), "{path}");
+        }
+        // A folder that is not there is not made.
+        assert!(matches!(
+            root.resolve_new("missing/new.png"),
+            Err(MediaRootError::Io(_))
+        ));
+        // What exists is named like anything else: writing it is the caller's to refuse.
+        assert_eq!(
+            root.resolve_new("inside").unwrap(),
+            root.path().join("inside")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_file_cannot_be_named_as_a_place_on_a_drive() {
+        let folder = std::path::absolute(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = MediaRoot::new(&folder).unwrap();
+        let Prefix::VerbatimDisk(drive) = prefix(root.path()) else {
+            panic!("not on a drive: {}", root.path().display());
+        };
+        let drive = drive as char;
+        for path in [format!("./{drive}:new.png"), format!("src/{drive}:new.png")] {
+            assert!(root.resolve_new(&path).is_err(), "{path}");
+        }
     }
 
     #[test]

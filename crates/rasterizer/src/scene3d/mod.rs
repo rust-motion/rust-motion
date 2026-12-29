@@ -32,6 +32,7 @@ pub use geometry::Geometry3D;
 pub use instancing::{AudioModulationConfig, InstanceTransform, InstancingBuffer};
 pub use light::{Light3DType, Scene3DLight};
 pub use material::{MatCapMaterial, Material3D, PbrMaterial, UnlitMaterial, WireframeMaterial};
+pub use mesh_data::{triangulate, Triangles};
 pub use node::Node3D;
 pub use scene::{RenderItem3D, Scene3D, Scene3DBackground};
 pub use software_render::render_scene3d_software;
