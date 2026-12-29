@@ -229,7 +229,7 @@ jobs:
       # millions of paths.
       - name: Path tracer differential tests
         if: runner.os != 'Windows'
-        run: cargo test --locked --release -p rust-motion-raytrace --features ${{ runner.os == 'macOS' && 'metal-rt' || 'gpu' }} --test glass_lights_environment --test adaptive --test metal_rt_memory -- --nocapture
+        run: cargo test --locked --release -p rust-motion-raytrace --features ${{ runner.os == 'macOS' && 'metal-rt' || 'gpu' }} --test glass_lights_environment --test adaptive --test gpu_sampler --test metal_rt_memory -- --nocapture
 
       # CPU, WGPU and (on macOS) Metal against the same fixtures and hand-computed pixels.
       - name: Renderer conformance

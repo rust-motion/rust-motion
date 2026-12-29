@@ -144,10 +144,52 @@ bool cutout_intersection(
     return alpha >= cutoff;
 }
 
-static inline uint pcg_hash(uint v) {
-    uint s = v * 747796405u + 2891336453u;
-    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return (w >> 22u) ^ w;
+// Shuffled, Owen-scrambled Sobol sampling, as the CPU reference (`rng.rs`) samples: every call
+// takes the next two-dimensional point of the sequence, with keys of its own for this pixel and
+// dimension, so that the samples of a pixel cover each decision evenly.
+static inline uint mix_bits(uint v) {
+    uint x = v ^ (v >> 16u);
+    x = x * 0x21f0aaadu;
+    x ^= x >> 15u;
+    x = x * 0x735a2d97u;
+    return x ^ (x >> 15u);
+}
+
+static inline uint mix_pair(uint a, uint b) {
+    return mix_bits(a ^ (mix_bits(b) + 0x9e3779b9u));
+}
+
+// Owen's nested scramble of a binary fraction, given with its first digit in bit 0. Every step
+// only carries upward (adding, multiplying by an odd number, xor with a multiple of an even one),
+// so each digit is flipped by the digits before it and no others. Scrambling by such hashes is
+// Laine and Karras's idea (2011); the steps here are our own. The even multipliers come from the
+// key, without which the first few digits are not flipped evenly over keys.
+static inline uint nested_scramble(uint v, uint key) {
+    uint a = mix_bits(key);
+    uint b = mix_bits(a);
+    uint x = v + key;
+    x ^= x * (a << 1u);
+    x += b;
+    x ^= x * (b << 1u);
+    x += a >> 7u;
+    x ^= x * ((a >> 13u) << 1u);
+    x += b >> 11u;
+    x ^= x * ((b >> 9u) << 1u);
+    x = x * (b | 1u);
+    x ^= x * 0x43e1555au;
+    return x;
+}
+
+// The generator matrix of Sobol's second dimension is Pascal's triangle modulo 2. This returns
+// its point with the first digit in bit 0.
+static inline uint sobol_second(uint index) {
+    uint parity = index;
+    parity ^= (parity >> 1u) & 0x55555555u;
+    parity ^= (parity >> 2u) & 0x33333333u;
+    parity ^= (parity >> 4u) & 0x0f0f0f0fu;
+    parity ^= (parity >> 8u) & 0x00ff00ffu;
+    parity ^= (parity >> 16u) & 0x0000ffffu;
+    return parity;
 }
 
 static inline uint hash2(uint a, uint b) {
@@ -468,11 +510,28 @@ struct Tracer {
     device const uint4* tex_table;
     device const float4* scene_data;
     intersection_function_table<triangle_data, instancing> cutouts;
-    uint rng;
+    uint sampler_index;
+    uint sampler_key;
+    uint sampler_dim;
+
+    void start_sample(uint pixel, uint index) {
+        sampler_index = index;
+        sampler_key = mix_pair(p.cfg.y, pixel);
+        sampler_dim = 0u;
+    }
+
+    float2 rand2() {
+        uint key = mix_pair(sampler_key, sampler_dim);
+        sampler_dim += 1u;
+        uint index = reverse_bits(nested_scramble(reverse_bits(sampler_index), mix_pair(key, 0u)));
+        // The first dimension of Sobol's sequence is the reversed index.
+        uint x = reverse_bits(nested_scramble(index, mix_pair(key, 1u)));
+        uint y = reverse_bits(nested_scramble(sobol_second(index), mix_pair(key, 2u)));
+        return float2(float(x >> 8u), float(y >> 8u)) * (1.0f / 16777216.0f);
+    }
 
     float rand() {
-        rng = pcg_hash(rng);
-        return float(rng >> 8u) * (1.0f / 16777216.0f);
+        return rand2().x;
     }
 
     // ---- Geometry ----------------------------------------------------------------------------
@@ -935,9 +994,8 @@ struct Tracer {
         none.reflected = false;
         none.ok = false;
         float a = max(h.roughness * h.roughness, 0.002f);
-        float x = rand();
-        float y = rand();
-        float3 m = visible_normal(v, a, x, y);
+        float2 xy = rand2();
+        float3 m = visible_normal(v, a, xy.x, xy.y);
         float ior = max(h.ior, 1.0f);
         float eta = (h.thin_walled || h.front_face) ? (1.0f / ior) : ior;
         float reflectance = fresnel_dielectric(dot(v, m), eta);
@@ -1104,13 +1162,9 @@ struct Tracer {
                     float3 from = h.p + h.ng * (1.0e-4f + h.t * 2.0e-6f);
                     for (uint i = 0u; i < p.scene.y; i++) {
                         if (light_hittable(i)) continue;
-                        float u1 = 0.0f;
-                        float u2 = 0.0f;
-                        if (light_needs_random(i)) {
-                            u1 = rand();
-                            u2 = rand();
-                        }
-                        LightSample ls = sample_light(i, from, u1, u2);
+                        float2 uv_l = float2(0.0f);
+                        if (light_needs_random(i)) uv_l = rand2();
+                        LightSample ls = sample_light(i, from, uv_l.x, uv_l.y);
                         if (!ls.ok) continue;
                         float3 l = float3(dot(ls.dir, tx), dot(ls.dir, ty), dot(ls.dir, n));
                         if (l.z <= 0.0f || dot(ls.dir, h.ng) <= 0.0f) continue;
@@ -1154,9 +1208,8 @@ struct Tracer {
             // Next-event estimation on softboxes.
             if (p.cfg.z > 0u) {
                 float pick_l = rand();
-                float ul = rand();
-                float vl = rand();
-                float3 ld = env_sample(pick_l, ul, vl);
+                float2 uv_l = rand2();
+                float3 ld = env_sample(pick_l, uv_l.x, uv_l.y);
                 Facing f = facing(h, tx, ty, start, ld);
                 if (f.ok) {
                     BsdfEval ev = eval_bsdf(h, spec_p, v, f.l, p.flags.x);
@@ -1181,9 +1234,8 @@ struct Tracer {
 
             // Direct light from the environment map.
             if (p.env_tables.w != 0u) {
-                float ul = rand();
-                float vl = rand();
-                DirPdf es = env_map_sample(ul, vl);
+                float2 uv_l = rand2();
+                DirPdf es = env_map_sample(uv_l.x, uv_l.y);
                 if (es.pdf > 0.0f) {
                     Facing f = facing(h, tx, ty, start, es.d);
                     if (f.ok) {
@@ -1206,13 +1258,9 @@ struct Tracer {
 
             // Direct light from the local lights.
             for (uint i = 0u; i < p.scene.y; i++) {
-                float u1 = 0.0f;
-                float u2 = 0.0f;
-                if (light_needs_random(i)) {
-                    u1 = rand();
-                    u2 = rand();
-                }
-                LightSample ls = sample_light(i, start, u1, u2);
+                float2 uv_l = float2(0.0f);
+                if (light_needs_random(i)) uv_l = rand2();
+                LightSample ls = sample_light(i, start, uv_l.x, uv_l.y);
                 if (!ls.ok) continue;
                 Facing f = facing(h, tx, ty, start, ls.dir);
                 if (!f.ok) continue;
@@ -1234,9 +1282,8 @@ struct Tracer {
             }
 
             float pick_b = rand();
-            float ub = rand();
-            float vb = rand();
-            float3 lb = sample_dir(h.roughness, spec_p, v, pick_b, ub, vb);
+            float2 uv_b = rand2();
+            float3 lb = sample_dir(h.roughness, spec_p, v, pick_b, uv_b.x, uv_b.y);
             BsdfEval evb = eval_bsdf(h, spec_p, v, lb, p.flags.x);
             if (evb.pdf <= 1.0e-8f) break;
             glossy = through * (evb.spec / evb.pdf);
@@ -1315,7 +1362,7 @@ kernel void metal_rt_main(
 
     Tracer tracer = {
         p, tlas, positions, normals, indices, tri_mats, instances, materials,
-        uvs, tangents, tex_atlas, tex_table, scene_data, cutouts, 0u,
+        uvs, tangents, tex_atlas, tex_table, scene_data, cutouts, 0u, 0u, 0u,
     };
 
     float3 sum_rad = float3(0.0f);
@@ -1324,21 +1371,19 @@ kernel void metal_rt_main(
     float sum_d = 0.0f;
     float sum_l2 = 0.0f;
 
-    uint base_hash = pcg_hash(px + pcg_hash(py + pcg_hash(p.cfg.y)));
     for (uint s = 0u; s < count; s++) {
-        uint n_sample = first_s + s;
-        tracer.rng = pcg_hash(base_hash + pcg_hash(n_sample));
-        float jx = tracer.rand();
-        float jy = tracer.rand();
-        float sx = (float(px) + 0.5f + tent(jx) * 0.75f) / w * 2.0f - 1.0f;
-        float sy = 1.0f - (float(py) + 0.5f + tent(jy) * 0.75f) / h * 2.0f;
+        tracer.start_sample(index, first_s + s);
+        float2 jitter = tracer.rand2();
+        float sx = (float(px) + 0.5f + tent(jitter.x) * 0.75f) / w * 2.0f - 1.0f;
+        float sy = 1.0f - (float(py) + 0.5f + tent(jitter.y) * 0.75f) / h * 2.0f;
 
         float3 ro = p.cam_eye.xyz;
         float3 rd = safe_norm(fwd + right * (sx * half_t * aspect) + up * (sy * half_t));
         if (aperture > 0.0f) {
             float3 focus_p = ro + rd * (focus_dist / max(dot(rd, fwd), 1.0e-5f));
-            float lr = sqrt(tracer.rand()) * aperture;
-            float la = TAU * tracer.rand();
+            float2 lens = tracer.rand2();
+            float lr = sqrt(lens.x) * aperture;
+            float la = TAU * lens.y;
             ro += right * (lr * cos(la)) + up * (lr * sin(la));
             rd = safe_norm(focus_p - ro);
         }

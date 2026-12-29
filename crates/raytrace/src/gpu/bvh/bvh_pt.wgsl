@@ -156,17 +156,76 @@ fn inst_world_tan(inst: Instance, v: vec3<f32>) -> vec3<f32> {
     return safe_norm(c0 * v.x + c1 * v.y + c2 * v.z);
 }
 
-var<private> rng_state: u32;
+// Shuffled, Owen-scrambled Sobol sampling, as the CPU reference (`rng.rs`) samples: every call
+// takes the next two-dimensional point of the sequence, with keys of its own for this pixel and
+// dimension, so that the samples of a pixel cover each decision evenly.
+var<private> sampler_index: u32;
+var<private> sampler_key: u32;
+var<private> sampler_dim: u32;
 
-fn pcg_hash(v: u32) -> u32 {
-    let s = v * 747796405u + 2891336453u;
-    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return (w >> 22u) ^ w;
+fn mix_bits(v: u32) -> u32 {
+    var x = v ^ (v >> 16u);
+    x = x * 0x21f0aaadu;
+    x ^= x >> 15u;
+    x = x * 0x735a2d97u;
+    return x ^ (x >> 15u);
+}
+
+fn mix_pair(a: u32, b: u32) -> u32 {
+    return mix_bits(a ^ (mix_bits(b) + 0x9e3779b9u));
+}
+
+// Owen's nested scramble of a binary fraction, given with its first digit in bit 0. Every step
+// only carries upward (adding, multiplying by an odd number, xor with a multiple of an even one),
+// so each digit is flipped by the digits before it and no others. Scrambling by such hashes is
+// Laine and Karras's idea (2011); the steps here are our own. The even multipliers come from the
+// key, without which the first few digits are not flipped evenly over keys.
+fn nested_scramble(v: u32, key: u32) -> u32 {
+    let a = mix_bits(key);
+    let b = mix_bits(a);
+    var x = v + key;
+    x ^= x * (a << 1u);
+    x += b;
+    x ^= x * (b << 1u);
+    x += a >> 7u;
+    x ^= x * ((a >> 13u) << 1u);
+    x += b >> 11u;
+    x ^= x * ((b >> 9u) << 1u);
+    x = x * (b | 1u);
+    x ^= x * 0x43e1555au;
+    return x;
+}
+
+// The generator matrix of Sobol's second dimension is Pascal's triangle modulo 2. This returns
+// its point with the first digit in bit 0.
+fn sobol_second(index: u32) -> u32 {
+    var parity = index;
+    parity ^= (parity >> 1u) & 0x55555555u;
+    parity ^= (parity >> 2u) & 0x33333333u;
+    parity ^= (parity >> 4u) & 0x0f0f0f0fu;
+    parity ^= (parity >> 8u) & 0x00ff00ffu;
+    parity ^= (parity >> 16u) & 0x0000ffffu;
+    return parity;
+}
+
+fn start_sample(pixel: u32, index: u32) {
+    sampler_index = index;
+    sampler_key = mix_pair(p.cfg.y, pixel);
+    sampler_dim = 0u;
+}
+
+fn rand2() -> vec2<f32> {
+    let key = mix_pair(sampler_key, sampler_dim);
+    sampler_dim += 1u;
+    let index = reverseBits(nested_scramble(reverseBits(sampler_index), mix_pair(key, 0u)));
+    // The first dimension of Sobol's sequence is the reversed index.
+    let x = reverseBits(nested_scramble(index, mix_pair(key, 1u)));
+    let y = reverseBits(nested_scramble(sobol_second(index), mix_pair(key, 2u)));
+    return vec2<f32>(f32(x >> 8u), f32(y >> 8u)) * (1.0 / 16777216.0);
 }
 
 fn rand() -> f32 {
-    rng_state = pcg_hash(rng_state);
-    return f32(rng_state >> 8u) * (1.0 / 16777216.0);
+    return rand2().x;
 }
 
 fn hash2(a: u32, b: u32) -> u32 {
@@ -948,9 +1007,8 @@ struct GlassBounce {
 
 fn sample_glass(h: Hit, v: vec3<f32>) -> GlassBounce {
     let a = max(h.roughness * h.roughness, 0.002);
-    let x = rand();
-    let y = rand();
-    let m = visible_normal(v, a, x, y);
+    let xy = rand2();
+    let m = visible_normal(v, a, xy.x, xy.y);
     let ior = max(h.ior, 1.0);
     let eta = select(ior, 1.0 / ior, h.thin_walled || h.front_face);
     var reflectance = fresnel_dielectric(dot(v, m), eta);
@@ -1316,9 +1374,8 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             if (turn == 0u) {
                 if (glass_event || p.cfg.z == 0u) { continue; }
                 let pick_l = rand();
-                let ul = rand();
-                let vl = rand();
-                ld = env_sample(pick_l, ul, vl);
+                let uv_l = rand2();
+                ld = env_sample(pick_l, uv_l.x, uv_l.y);
                 lp = env_pdf(ld);
                 if (lp <= 0.0) { continue; }
                 let env_lc = env_box_radiance(ld);
@@ -1328,9 +1385,8 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             } else if (turn == 1u) {
 //#if ENVMAP
                 if (glass_event || p.env_tables.w == 0u) { continue; }
-                let ul = rand();
-                let vl = rand();
-                let es = env_map_sample(ul, vl);
+                let uv_l = rand2();
+                let es = env_map_sample(uv_l.x, uv_l.y);
                 if (es.pdf <= 0.0) { continue; }
                 ld = es.d;
                 lp = es.pdf;
@@ -1343,13 +1399,11 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
 //#if LIGHTS
                 let i = turn - 2u;
                 if (glass_event && light_hittable(i)) { continue; }
-                var u1 = 0.0;
-                var u2 = 0.0;
+                var uv_l = vec2<f32>(0.0);
                 if (light_needs_random(i)) {
-                    u1 = rand();
-                    u2 = rand();
+                    uv_l = rand2();
                 }
-                let ls = sample_light(i, start, u1, u2);
+                let ls = sample_light(i, start, uv_l.x, uv_l.y);
                 if (!ls.ok) { continue; }
                 ld = ls.dir;
                 reach = ls.distance;
@@ -1426,9 +1480,8 @@ fn trace_path(o_in: vec3<f32>, d_in: vec3<f32>) -> PathOut {
             g_depth = h.t;
         }
         let pick_b = rand();
-        let ub = rand();
-        let vb = rand();
-        let lb = sample_dir(h.roughness, spec_p, v, pick_b, ub, vb);
+        let uv_b = rand2();
+        let lb = sample_dir(h.roughness, spec_p, v, pick_b, uv_b.x, uv_b.y);
         let evb = eval_bsdf(h, spec_p, v, lb);
         if (evb.pdf <= 1.0e-8) {
             break;
@@ -1496,20 +1549,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum_d = 0.0;
     var sum_l2 = 0.0;
 
-    let base_hash = pcg_hash(px + pcg_hash(py + pcg_hash(p.cfg.y)));
     for (var s = 0u; s < count; s++) {
-        let n = first_s + s;
-        rng_state = pcg_hash(base_hash + pcg_hash(n));
-        let jx = rand();
-        let jy = rand();
-        let sx = (f32(px) + 0.5 + tent(jx) * 0.75) / w * 2.0 - 1.0;
-        let sy = 1.0 - (f32(py) + 0.5 + tent(jy) * 0.75) / h * 2.0;
+        start_sample(index, first_s + s);
+        let jitter = rand2();
+        let sx = (f32(px) + 0.5 + tent(jitter.x) * 0.75) / w * 2.0 - 1.0;
+        let sy = 1.0 - (f32(py) + 0.5 + tent(jitter.y) * 0.75) / h * 2.0;
         var ro = p.cam_eye.xyz;
         var rd = safe_norm(fwd + right * (sx * half_t * aspect) + up * (sy * half_t));
         if (aperture > 0.0) {
             let focus_p = ro + rd * (focus_dist / max(dot(rd, fwd), 1.0e-5));
-            let lr = sqrt(rand()) * aperture;
-            let la = TAU * rand();
+            let lens = rand2();
+            let lr = sqrt(lens.x) * aperture;
+            let la = TAU * lens.y;
             ro += right * (lr * cos(la)) + up * (lr * sin(la));
             rd = safe_norm(focus_p - ro);
         }
