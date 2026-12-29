@@ -811,7 +811,8 @@ pub enum Scene3dBackend {
 /// Arguments for `rust-motion scene3d render`.
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct Scene3dRenderArgs {
-    /// Path to a scene document JSON (version 1 or 2). Omit when using --preset.
+    /// Path to a scene document JSON (version 1 or 2), or to a `.glb` or self-contained `.gltf`
+    /// model, which is path traced. Omit when using --preset.
     #[arg(required_unless_present = "preset", conflicts_with = "preset")]
     pub document: Option<PathBuf>,
 
@@ -932,6 +933,10 @@ pub struct Scene3dRenderArgs {
     #[arg(long, value_enum, default_value_t = Scene3dBackend::Cpu)]
     pub backend: Scene3dBackend,
 
+    /// Animation clip of a glTF model to pose or play (default 0, when it has one).
+    #[arg(long, value_name = "INDEX")]
+    pub clip: Option<usize>,
+
     /// Output path: `.png` for a still, `.mp4`/`.m4v`/`.mov` for video, or a directory/`frame_%04d.png` for a frame sequence.
     #[arg(long, short, alias = "output")]
     pub out: Option<PathBuf>,
@@ -957,6 +962,7 @@ impl Scene3dRenderArgs {
             tonemap: None,
             multi_ggx: false,
             shadow_terminator: 0.0,
+            clip: None,
             duration: None,
             fps: None,
             loop_seamless: false,

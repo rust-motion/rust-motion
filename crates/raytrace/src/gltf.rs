@@ -1788,7 +1788,6 @@ fn build_material(
         sheen: 0.0,
         sss: 0.0,
         sss_radius: 0.0,
-        ..Material::default()
     };
 
     Ok(GltfMaterial {

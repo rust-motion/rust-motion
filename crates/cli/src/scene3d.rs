@@ -16,9 +16,9 @@ use rust_motion_rasterizer::render::{HwAccel, NativeMp4Writer};
 #[cfg(feature = "gpu")]
 use rust_motion_raytrace::FrameState;
 use rust_motion_raytrace::{
-    analyze_rgb, art, parse_any_document, render_artwork, Artwork, CameraMotion, CameraMove,
-    DocumentError, DocumentFamily, EnvMap, ExtDocument, FrameReport, ParsedDocument,
-    SampleOverrides, Shot, Tier, Timeline, ToneMap,
+    analyze_rgb, art, load_glb, load_gltf_json, parse_any_document, render_artwork, Artwork,
+    CameraMotion, CameraMove, DocumentError, DocumentFamily, EnvMap, ExtDocument, FrameReport,
+    Grade, ParsedDocument, SampleOverrides, Scene, Shot, Tier, Timeline, ToneMap,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1298,6 +1298,15 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
     let path = args.document.as_ref().ok_or_else(|| {
         Scene3dFailure::validation("provide a document or --preset", "invalid_value")
     })?;
+    if is_model_file(path) {
+        return run_model_render(args, path, json_mode);
+    }
+    if args.clip.is_some() {
+        return Err(Scene3dFailure::validation(
+            "--clip applies to a .glb or .gltf model",
+            "invalid_value",
+        ));
+    }
     let text = fs::read_to_string(path)
         .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
     if !scene_document::is_path_tracer_document(&text) {
@@ -1333,6 +1342,7 @@ fn run_render(args: &Scene3dRenderArgs, json_mode: bool) -> Result<(), Scene3dFa
                 timeline,
                 build_elapsed,
                 WorldUp::Camera,
+                None,
                 json_mode,
             )
         }
@@ -1405,6 +1415,130 @@ fn run_scene_path_render(
         timeline,
         build_start.elapsed(),
         WorldUp::Z,
+        None,
+        json_mode,
+    )
+}
+
+/// The largest model file that is read.
+const MAX_MODEL_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What a model is drawn at unless `--width`, `--height` or `--scale` say otherwise.
+const MODEL_SIZE: (usize, usize) = (1280, 720);
+
+/// Builds the scene of one animation frame, at `seconds` into it.
+type Pose<'a> = dyn FnMut(f32) -> Result<Scene, Scene3dFailure> + 'a;
+
+fn is_model_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("glb") || e.eq_ignore_ascii_case("gltf"))
+}
+
+/// Path traces a glTF model from its default view, with its materials and lights in the studio
+/// environment. An animated model is posed at the start of its clip, or played into a video or
+/// frames.
+fn run_model_render(
+    args: &Scene3dRenderArgs,
+    path: &Path,
+    json_mode: bool,
+) -> Result<(), Scene3dFailure> {
+    if args.renderer == Some(Scene3dRenderer::Preview) {
+        return Err(Scene3dFailure::validation(
+            "--renderer preview draws version 1 scene documents; a glTF model is path traced",
+            "invalid_value",
+        ));
+    }
+    if args.aperture != 1.0 {
+        return Err(Scene3dFailure::validation(
+            "--aperture has no effect on a glTF model, which is viewed without a lens",
+            "invalid_value",
+        ));
+    }
+    if args.denoise && args.backend == Scene3dBackend::Cpu {
+        return Err(Scene3dFailure::validation(
+            "--denoise needs --backend gpu-bvh or metal-rt",
+            "invalid_value",
+        ));
+    }
+    let build_start = Instant::now();
+    let metadata = fs::metadata(path)
+        .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
+    if !metadata.is_file() || metadata.len() > MAX_MODEL_BYTES {
+        return Err(Scene3dFailure::validation(
+            format!("{}: a model is a file of at most 512 MiB", path.display()),
+            "asset",
+        ));
+    }
+    let bytes = fs::read(path)
+        .map_err(|e| Scene3dFailure::io(format!("cannot read {}: {e}", path.display())))?;
+    let asset = if bytes.starts_with(b"glTF") {
+        load_glb(&bytes)
+    } else {
+        std::str::from_utf8(&bytes)
+            .map_err(rust_motion_raytrace::GltfError::from)
+            .and_then(load_gltf_json)
+    }
+    .map_err(|e| Scene3dFailure::validation(format!("{}: {e}", path.display()), "asset"))?;
+    let count = asset.animations.len();
+    let clip = match args.clip {
+        Some(clip) if clip >= count => {
+            return Err(Scene3dFailure::validation(
+                format!("--clip {clip}: the model has {count} animation clips"),
+                "invalid_value",
+            ));
+        }
+        Some(clip) => Some(clip),
+        None => (count > 0).then_some(0),
+    };
+    let posed = |seconds: f32| {
+        asset
+            .build_scene(clip, seconds)
+            .map_err(|e| Scene3dFailure::validation(format!("{}: {e}", path.display()), "asset"))
+    };
+    let artwork = Artwork {
+        scene: posed(0.0)?,
+        camera: asset.default_camera(),
+        grade: Grade {
+            exposure: 1.0,
+            bloom: 0.0,
+            vignette: 0.0,
+            saturation: 1.0,
+            tonemap: ToneMap::Neutral,
+        },
+        width: MODEL_SIZE.0,
+        height: MODEL_SIZE.1,
+        seed: 0,
+    };
+
+    // Writing a video or frames of an animated model plays one pass of its clip.
+    let mut args = args.clone();
+    if args.duration.is_none() && args.out.as_deref().is_some_and(|out| !is_png_ext(out)) {
+        args.duration = clip.map(|clip| f64::from(asset.animations[clip].duration));
+    }
+    let mut timeline = build_effective_timeline(None, &args);
+    // The clip is the motion; the camera only moves when asked to.
+    if let (Some(timeline), Some(_), None) = (&mut timeline, clip, args.camera_move) {
+        for shot in &mut timeline.shots {
+            shot.camera = None;
+        }
+    }
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .to_string();
+    let source_tag = format!("gltf:{}:clip={clip:?}", sha256_hex(&bytes));
+    let mut pose = posed;
+    run_cpu_render_inner(
+        &args,
+        artwork,
+        name,
+        &source_tag,
+        timeline,
+        build_start.elapsed(),
+        WorldUp::Z,
+        clip.is_some().then_some(&mut pose as &mut Pose<'_>),
         json_mode,
     )
 }
@@ -1816,6 +1950,7 @@ fn run_cpu_preset_render(
         timeline,
         build_elapsed,
         WorldUp::Camera,
+        None,
         json_mode,
     )
 }
@@ -1837,6 +1972,7 @@ fn run_cpu_render_inner(
     timeline: Option<Timeline>,
     build_elapsed: std::time::Duration,
     world_up: WorldUp,
+    mut pose: Option<&mut Pose<'_>>,
     json_mode: bool,
 ) -> Result<(), Scene3dFailure> {
     let started = Instant::now();
@@ -2034,9 +2170,12 @@ fn run_cpu_render_inner(
     let node_names: Vec<&str> = node_names_owned.iter().map(String::as_str).collect();
     rust_motion_raytrace::validate_timeline_targets(&tl, &node_names)
         .map_err(|e| Scene3dFailure::validation(e.to_string(), "unknown_target"))?;
-    let base_transforms: Vec<rust_motion_raytrace::Affine> = (0..artwork.scene.instance_count())
-        .filter_map(|i| artwork.scene.instance_transform(i))
-        .collect();
+    let transforms_of = |scene: &Scene| -> Vec<rust_motion_raytrace::Affine> {
+        (0..scene.instance_count())
+            .filter_map(|i| scene.instance_transform(i))
+            .collect()
+    };
+    let mut base_transforms = transforms_of(&artwork.scene);
 
     // Build reusable backend session (and pre-flattened BVH for gpu-bvh) ONCE per animation.
     let mut anim_session = AnimBackendSession::new(args.backend, &artwork, use_denoise)?;
@@ -2062,6 +2201,17 @@ fn run_cpu_render_inner(
         {
             skipped_count += 1;
             continue;
+        }
+        if let Some(pose) = pose.as_mut() {
+            let mut scene = pose((f64::from(frame) / tl.fps) as f32)?;
+            // The environment may have been replaced by --env-map.
+            std::mem::swap(&mut scene.env, &mut artwork.scene.env);
+            artwork.scene = scene;
+            base_transforms = transforms_of(&artwork.scene);
+            #[cfg(feature = "gpu")]
+            if let AnimBackendSession::GpuBvh { flattened, .. } = &mut anim_session {
+                **flattened = rust_motion_raytrace::gpu::flatten_scene(&artwork.scene);
+            }
         }
         let evaluated =
             rust_motion_raytrace::compile_timeline_frame(&tl, frame, base_cam, &node_names)

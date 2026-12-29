@@ -114,12 +114,36 @@ GPU backends with the CPU reference.
 | Glass | Rough dielectric with refraction, total internal reflection, highlights from the lights and absorption inside a solid; a thin wall lets light straight through | `Material::transmission`, `ior`, `absorption`, `thin_walled`; glTF `KHR_materials_transmission`, `_ior`, `_volume` |
 | Metal | Reflects its own colour, without a diffuse layer; opaque whatever its transmission | `Material::metallic`; glTF `metallicFactor` |
 | Cutout | Points whose alpha is below the cutoff are not there, for camera and shadow rays | `MaterialGraph::cutout`; glTF `alphaMode: MASK` |
-| Unlit | Shows the base colour as it is | `Material::unlit` |
-| Local lights | Point, spot, directional and rectangular area lights | `SceneBuilder::light` |
+| Unlit | Shows the base colour as it is | `Material::unlit`; glTF `KHR_materials_unlit` |
+| Emission | Surfaces that glow, as bright as asked | glTF `emissiveFactor` with `KHR_materials_emissive_strength` |
+| Texture placement | Offsets, turns and scales each texture, and the cutout with it | glTF `KHR_texture_transform` |
+| Local lights | Point, spot, directional and rectangular area lights | `SceneBuilder::light`; glTF `KHR_lights_punctual` |
 | Environment map | Replaces the gradient sky and is importance sampled | `--env-map`, or `Environment::with_map` |
 
 Version 2 documents do not have words for glass, cutouts or local lights yet. They come from glTF
 files and the Rust API.
+
+## glTF models
+
+`scene3d render` path traces a `.glb` file, or a `.gltf` file whose buffers and images are
+embedded as `data:` URIs, from a view that frames it, with its materials and lights in a studio
+environment. The size is 1280×720 unless `--width`, `--height` or `--scale` say otherwise.
+
+```bash
+# A still; an animated model is posed at the start of its clip
+rust-motion scene3d render model.glb --backend metal-rt -o out/model.png
+
+# One pass of the clip as a video, from a camera that stays put
+rust-motion scene3d render model.glb --clip 0 --backend metal-rt -o out/model.mp4
+```
+
+A video or a frame sequence of a model plays one pass of its animation clip (`--clip`, 0 by
+default) unless `--duration` says otherwise; the camera only moves when `--camera-move` asks. A
+model without animation turns under `--duration`, as the presets do.
+
+`KHR_lights_punctual` intensities are divided by 683 (lumens per watt), as Blender's importer
+does, and the lights are added to the studio environment. Textures are read from `TEXCOORD_0`
+only. Vertex colours are not read.
 
 `--env-map` takes an equirectangular image for `hearts`, `quill` and version 2 CPU documents, up
 to 8192 pixels a side. A Radiance `.hdr` file is read as linear light; a PNG or JPEG is decoded
