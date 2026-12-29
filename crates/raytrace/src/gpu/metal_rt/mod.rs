@@ -27,7 +27,7 @@ use crate::scene::Scene;
 use metal::{
     AccelerationStructure, AccelerationStructureGeometryDescriptor,
     AccelerationStructureTriangleGeometryDescriptor, Array, Buffer, CommandQueue, CompileOptions,
-    ComputePipelineDescriptor, ComputePipelineState, Device,
+    ComputePipelineDescriptor, ComputePipelineState, Device, FunctionHandle,
     InstanceAccelerationStructureDescriptor, IntersectionFunctionTable,
     IntersectionFunctionTableDescriptor, LinkedFunctions,
     MTLAccelerationStructureInstanceDescriptor, MTLAccelerationStructureInstanceOptions,
@@ -202,6 +202,8 @@ struct MetalRtCache {
     guide_a_buf: Buffer,
     guide_n_buf: Buffer,
     params_buf: Buffer,
+    /// Holds `cutout_intersection`; this cache's buffers are bound into it before every render.
+    cutout_table: IntersectionFunctionTable,
 }
 
 /// Reusable Apple Silicon hardware ray-tracing session (`MTLAccelerationStructure`).
@@ -212,8 +214,8 @@ pub struct MetalRtSession {
     device: Device,
     queue: CommandQueue,
     pipeline: ComputePipelineState,
-    /// Holds `cutout_intersection`; its buffers are bound before every render.
-    cutout_table: IntersectionFunctionTable,
+    /// `cutout_intersection`, for the function table of each cache.
+    cutout: FunctionHandle,
     depsgraph: SceneDepsGraph,
     /// Boxed to keep the session small for callers that hold it in an enum.
     cache: Option<Box<MetalRtCache>>,
@@ -248,19 +250,15 @@ impl MetalRtSession {
         let pipeline = device
             .new_compute_pipeline_state(&descriptor)
             .map_err(GpuError::Device)?;
-        let table_descriptor = IntersectionFunctionTableDescriptor::new();
-        table_descriptor.set_function_count(1);
-        let cutout_table =
-            pipeline.new_intersection_function_table_with_descriptor(&table_descriptor);
-        let handle = pipeline
+        let cutout = pipeline
             .function_handle_with_function(&cutout)
-            .ok_or_else(|| GpuError::Device("no handle for cutout_intersection".to_owned()))?;
-        cutout_table.set_function(handle, 0);
+            .ok_or_else(|| GpuError::Device("no handle for cutout_intersection".to_owned()))?
+            .to_owned();
         Ok(Self {
             device,
             queue,
             pipeline,
-            cutout_table,
+            cutout,
             depsgraph: SceneDepsGraph::new(),
             cache: None,
             adapter,
@@ -337,7 +335,7 @@ impl MetalRtSession {
             device: self.device.clone(),
             queue: self.queue.clone(),
             pipeline: self.pipeline.clone(),
-            cutout_table: self.cutout_table.clone(),
+            cutout: self.cutout.clone(),
             depsgraph: SceneDepsGraph::new(),
             cache: None,
             adapter: self.adapter.clone(),
@@ -475,7 +473,7 @@ impl MetalRtSession {
             &cache.tex_table_buf,
         ];
         for (index, buffer) in (0u64..).zip(table_buffers) {
-            self.cutout_table.set_buffer(index, Some(buffer), 0);
+            cache.cutout_table.set_buffer(index, Some(buffer), 0);
         }
 
         let grid = MTLSize::new(width.into(), height.into(), 1);
@@ -513,7 +511,7 @@ impl MetalRtSession {
             enc.set_buffer(13, Some(&cache.tex_atlas_buf), 0);
             enc.set_buffer(14, Some(&cache.tex_table_buf), 0);
             enc.set_buffer(15, Some(&cache.scene_data_buf), 0);
-            enc.set_intersection_function_table(16, Some(&self.cutout_table));
+            enc.set_intersection_function_table(16, Some(&cache.cutout_table));
             for blas in &cache.blases {
                 enc.use_resource(blas.as_ref(), MTLResourceUsage::Read);
             }
@@ -817,7 +815,15 @@ impl MetalRtSession {
             MTLResourceOptions::StorageModeShared,
         );
 
+        let table_descriptor = IntersectionFunctionTableDescriptor::new();
+        table_descriptor.set_function_count(1);
+        let cutout_table = self
+            .pipeline
+            .new_intersection_function_table_with_descriptor(&table_descriptor);
+        cutout_table.set_function(&self.cutout, 0);
+
         MetalRtCache {
+            cutout_table,
             pos_buf,
             nrm_buf,
             uv_buf,

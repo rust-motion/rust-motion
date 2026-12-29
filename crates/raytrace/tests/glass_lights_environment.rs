@@ -767,19 +767,11 @@ fn lights_scene() -> Scene {
     b.finish(floor(-0.4, matte(0.6)), sky(0.02))
 }
 
-/// A cutout and a pane between a light and the floor.
+/// A material graph of `color`, cut out where the alpha of `texture` is below one half.
 #[cfg(feature = "gpu")]
-fn cutout_shadow_scene() -> Scene {
-    let mut b = SceneBuilder::new();
-    let checks: Vec<[f32; 4]> = (0..64)
-        .map(|i| {
-            let on = (i % 8 + i / 8) % 2 == 0;
-            [1.0, 1.0, 1.0, f32::from(u8::from(on))]
-        })
-        .collect();
-    let texture = b.add_texture(TextureImage::new(8, 8, checks).expect("texture"));
-    let mut graph = MaterialGraph::new("grille");
-    let factor = graph.push(MaterialNode::ConstantColor(v3(0.9, 0.3, 0.2)));
+fn cutout_graph(b: &mut SceneBuilder, texture: usize, color: V3) -> usize {
+    let mut graph = MaterialGraph::new("cutout");
+    let factor = graph.push(MaterialNode::ConstantColor(color));
     let uv = graph.push(MaterialNode::TexCoord);
     let image = graph.push(MaterialNode::ImageTexture {
         texture,
@@ -808,7 +800,21 @@ fn cutout_shadow_scene() -> Scene {
         factor: 1.0,
         texture: Some(texture),
     });
-    let graph = b.add_material_graph(graph);
+    b.add_material_graph(graph)
+}
+
+/// A cutout and a pane between a light and the floor.
+#[cfg(feature = "gpu")]
+fn cutout_shadow_scene() -> Scene {
+    let mut b = SceneBuilder::new();
+    let checks: Vec<[f32; 4]> = (0..64)
+        .map(|i| {
+            let on = (i % 8 + i / 8) % 2 == 0;
+            [1.0, 1.0, 1.0, f32::from(u8::from(on))]
+        })
+        .collect();
+    let texture = b.add_texture(TextureImage::new(8, 8, checks).expect("texture"));
+    let graph = cutout_graph(&mut b, texture, v3(0.9, 0.3, 0.2));
     let grille = b.mesh(quad(
         v3(-0.6, 0.0, 0.6),
         v3(0.5, 0.0, 0.0),
@@ -1068,6 +1074,68 @@ fn gpu_backends_match_the_cpu_with_a_single_bounce() {
 #[test]
 fn gpu_backends_match_the_cpu_on_glints() {
     assert_backends_agree("glints", &glint_scene(), &wide_camera(v3(0.0, -2.6, 1.4)));
+}
+
+/// One session renders two cutout scenes from two threads, and each keeps its own holes.
+#[cfg(all(target_os = "macos", feature = "metal-rt"))]
+#[test]
+fn metal_rt_renders_at_the_same_time_keep_their_own_cutouts() {
+    use rust_motion_raytrace::gpu::metal_rt::MetalRtSession;
+    use rust_motion_raytrace::{Grade, ToneMap};
+
+    let Some(session) = session_or_skip("concurrent renders on metal-rt", MetalRtSession::new())
+    else {
+        return;
+    };
+    // A card with its left or its right half cut away.
+    let scene = |left: bool| {
+        let texels = (0..16)
+            .map(|i| [1.0, 1.0, 1.0, f32::from(u8::from((i % 4 < 2) == left))])
+            .collect();
+        let mut b = SceneBuilder::new();
+        let texture = b.add_texture(TextureImage::new(4, 4, texels).expect("texture"));
+        let graph = cutout_graph(&mut b, texture, v3(0.9, 0.2, 0.1));
+        let card = b.mesh(quad(V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)));
+        b.instance_with_graphs("card", card, still(), vec![matte(0.5)], vec![Some(graph)]);
+        b.finish(Ground::none(), sky(0.5))
+    };
+    let settings = Settings {
+        width: 64,
+        height: 64,
+        spp: 64,
+        noise: 0.0,
+        depth: 2,
+        seed: 3,
+        multi_ggx: false,
+        shadow_terminator: 0.0,
+    };
+    let grade = Grade {
+        exposure: 1.0,
+        bloom: 0.0,
+        vignette: 0.0,
+        saturation: 1.0,
+        tonemap: ToneMap::Neutral,
+    };
+    let cam = wide_camera(v3(0.0, -3.0, 0.0));
+    let render = |scene: &Scene| {
+        session
+            .try_render_scene(scene, &cam, &settings, &grade, false)
+            .expect("metal-rt renders")
+            .rgb
+    };
+    let scenes = [scene(true), scene(false)];
+    let alone = [render(&scenes[0]), render(&scenes[1])];
+    assert_ne!(alone[0], alone[1]);
+    std::thread::scope(|threads| {
+        for (scene, alone) in scenes.iter().zip(&alone) {
+            let render = &render;
+            threads.spawn(move || {
+                for _ in 0..40 {
+                    assert_eq!(&render(scene), alone, "another render's cutouts were used");
+                }
+            });
+        }
+    });
 }
 
 /// A bounce straight up has no heading in the environment map. The GPU returned a NaN there,
